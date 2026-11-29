@@ -1,12 +1,12 @@
 //! Token budgets for MCP search-tool responses (#1058).
 //!
-//! The five search tools (`xerj_search`, `xerj_hybrid_search`,
-//! `xerj_semantic_search`, `xerj_vector_search`, `xerj_code_search`) are thin
-//! proxies: until now they returned whatever the engine sent, so an agent
-//! that asked for 50 hits got all 50 verbatim, context cost unknown and
-//! unbounded. `max_tokens` generalises the char-level cap `xerj_code_search`
-//! already had (its `full` argument — max chars *per passage*) to a token
-//! budget over the **whole response**.
+//! Six individual search tools share this output budget: `xerj_def`,
+//! `xerj_search`, `xerj_hybrid_search`, `xerj_semantic_search`,
+//! `xerj_vector_search` and `xerj_code_search`. `max_tokens` covers their
+//! successful search payload, including keys and syntax. Errors and the
+//! mandatory `xerj_search` staleness hint remain outside that budget.
+//! The batch adapter shares the tokenizer and default but preserves every
+//! item outcome using its own whole-response budgeting algorithm.
 //!
 //! ## The one tokenizer
 //!
@@ -47,7 +47,7 @@ use serde_json::{json, Value};
 use unicode_segmentation::UnicodeSegmentation;
 
 /// How the budget counts tokens, named in tool descriptions so an agent knows
-/// what a "token" is before spending one. Kept as a constant so the five
+/// what a "token" is before spending one. Kept as a constant so the shared
 /// descriptions cannot drift.
 pub const TOKENIZER_NAME: &str = "XERJ's StandardTokenizer (UAX #29 word boundaries)";
 
@@ -59,6 +59,15 @@ pub const TOKENIZER_ID: &str = "standard-uax29-words";
 /// (header + accounting note) fits, so the tool refuses rather than return a
 /// budget it cannot honor.
 pub const MIN_MAX_TOKENS: usize = 32;
+
+/// Budget applied when the caller passes no `max_tokens` (#2491).
+///
+/// Six individual search tools, the batch tool and `xerj batch-search` apply
+/// this UAX #29 word budget to successful output. Long identifiers and
+/// punctuation can occupy many bytes while counting as few words: this is
+/// neither a byte cap nor a model-context/BPE limit. Callers may request any
+/// value at or above [`MIN_MAX_TOKENS`]; errors remain untruncated.
+pub const DEFAULT_MAX_TOKENS: usize = 8_000;
 
 /// Tokens reserved for the `_token_budget` accounting block before any hit is
 /// admitted. The block's fixed fields (keys + counts) measure ~14 word tokens;
@@ -81,9 +90,12 @@ const TRUNCATION_MARKER: &str = "\n[truncated at the max_tokens budget]";
 /// floor is an error, never a silent drop — the `opt_typed` policy: an agent
 /// that asked for a budget and silently got none would trust a response whose
 /// size it cannot predict.
+///
+/// Absent or null means [`DEFAULT_MAX_TOKENS`] (#2491). The `Option` shape is
+/// retained for internal response paths that bypass budgeting explicitly.
 pub fn opt_max_tokens(args: &Value) -> Result<Option<usize>, String> {
     match args.get("max_tokens") {
-        None | Some(Value::Null) => Ok(None),
+        None | Some(Value::Null) => Ok(Some(DEFAULT_MAX_TOKENS)),
         Some(v) => match v.as_u64() {
             Some(n) if n as usize >= MIN_MAX_TOKENS => Ok(Some(n as usize)),
             _ => Err(format!(
@@ -222,7 +234,12 @@ fn spans_overlap<T: PartialEq>(a: &(T, u64, u64), b: &(T, u64, u64)) -> bool {
 /// are the cheapest thing we emit.
 fn locator_stub(hit: &Value) -> Value {
     let mut stub = serde_json::Map::new();
-    for k in ["_index", "_id"] {
+    for k in ["_index", "_id", "id"] {
+        if let Some(v) = hit.get(k).filter(|v| !v.is_null()) {
+            stub.insert(k.to_string(), v.clone());
+        }
+    }
+    for k in ["score", "_score"] {
         if let Some(v) = hit.get(k).filter(|v| !v.is_null()) {
             stub.insert(k.to_string(), v.clone());
         }
@@ -254,24 +271,28 @@ fn locator_stub(hit: &Value) -> Value {
     Value::Object(stub)
 }
 
-/// Budget an engine `_search` JSON response to `max_tokens` tokens. Returns
+/// Budget an engine `_search` or `_recall` JSON response to `max_tokens` tokens. Returns
 /// text (never a JSON error): parses, dedupes overlapping file:line passages
 /// against passages actually shown, keeps hits greedily in rank order,
 /// demotes the rest to locator stubs, and appends a `_token_budget`
 /// accounting block. Nothing binding → the engine text verbatim. Non-JSON
-/// bodies, JSON without a `hits.hits` array (aggregation-only), or an
+/// bodies, JSON without a hits array (aggregation-only), or an
 /// envelope that alone cannot fit fall back to [`truncate_to_budget`] — the
 /// invariant outranks pretty truncation.
 pub fn budget_json_response(engine_text: &str, max_tokens: usize) -> String {
     let Ok(resp) = serde_json::from_str::<Value>(engine_text) else {
         return truncate_to_budget(engine_text, max_tokens);
     };
-    let Some(hits) = resp
-        .get("hits")
-        .and_then(|h| h.get("hits"))
-        .and_then(Value::as_array)
-        .cloned()
-    else {
+    let is_direct_hits = resp.get("hits").and_then(Value::as_array).is_some();
+    let hits_opt = if is_direct_hits {
+        resp.get("hits").and_then(Value::as_array).cloned()
+    } else {
+        resp.get("hits")
+            .and_then(|h| h.get("hits"))
+            .and_then(Value::as_array)
+            .cloned()
+    };
+    let Some(hits) = hits_opt else {
         // Aggregation-only / ack shapes: nothing to demote by hit, so cut at
         // a word boundary instead.
         if count_tokens(engine_text) <= max_tokens {
@@ -286,7 +307,11 @@ pub fn budget_json_response(engine_text: &str, max_tokens: usize) -> String {
     // The envelope with an empty hit list is the unavoidable cost; it is
     // admitted first, then hits fill what is left.
     let mut header = resp.clone();
-    if let Some(arr) = header
+    if is_direct_hits {
+        if let Some(arr) = header.get_mut("hits").and_then(Value::as_array_mut) {
+            arr.clear();
+        }
+    } else if let Some(arr) = header
         .get_mut("hits")
         .and_then(|h| h.get_mut("hits"))
         .and_then(Value::as_array_mut)
@@ -298,7 +323,11 @@ pub fn budget_json_response(engine_text: &str, max_tokens: usize) -> String {
         // Even an empty response cannot fit. Drop the hit list entirely; if
         // that is still not enough, word-truncate.
         let mut bare = header;
-        if let Some(hits_obj) = bare.get_mut("hits").and_then(Value::as_object_mut) {
+        if is_direct_hits {
+            if let Some(obj) = bare.as_object_mut() {
+                obj.remove("hits");
+            }
+        } else if let Some(hits_obj) = bare.get_mut("hits").and_then(Value::as_object_mut) {
             hits_obj.remove("hits");
         }
         return truncate_to_budget(&compact(&bare), max_tokens);
@@ -344,7 +373,12 @@ pub fn budget_json_response(engine_text: &str, max_tokens: usize) -> String {
     // 2. Assemble, measure once, then report our own final size (the insert
     //    costs a fixed TOKENS_USED_INSERT, covered by NOTE_RESERVE).
     let mut out = header;
-    if let Some(arr) = out
+    let hits_full = full.len();
+    if is_direct_hits {
+        if let Some(arr) = out.get_mut("hits").and_then(Value::as_array_mut) {
+            *arr = full;
+        }
+    } else if let Some(arr) = out
         .get_mut("hits")
         .and_then(|h| h.get_mut("hits"))
         .and_then(Value::as_array_mut)
@@ -354,7 +388,7 @@ pub fn budget_json_response(engine_text: &str, max_tokens: usize) -> String {
     let accounting = json!({
         "tokenizer": TOKENIZER_ID,
         "max_tokens": max_tokens,
-        "hits_full": out.pointer("/hits/hits").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0),
+        "hits_full": hits_full,
         "hits_locator_only": locators,
         "deduped_overlapping": deduped,
         "hits_dropped": dropped,
@@ -623,8 +657,15 @@ mod tests {
 
     #[test]
     fn opt_max_tokens_validates() {
-        assert_eq!(opt_max_tokens(&json!({})), Ok(None));
-        assert_eq!(opt_max_tokens(&json!({ "max_tokens": null })), Ok(None));
+        assert_eq!(
+            opt_max_tokens(&json!({})),
+            Ok(Some(DEFAULT_MAX_TOKENS)),
+            "an omitted budget must fall back to the default, not to unbounded"
+        );
+        assert_eq!(
+            opt_max_tokens(&json!({ "max_tokens": null })),
+            Ok(Some(DEFAULT_MAX_TOKENS))
+        );
         assert_eq!(opt_max_tokens(&json!({ "max_tokens": 500 })), Ok(Some(500)));
         for bad in [
             json!({ "max_tokens": 0 }),
@@ -637,6 +678,57 @@ mod tests {
             let msg = opt_max_tokens(&bad).unwrap_err();
             assert!(msg.contains(">= 32"), "the floor must be named: {msg}");
         }
+    }
+
+    /// #2491: a search that passes no `max_tokens` used to return whatever the
+    /// engine produced, and a response past the host's tool-output limit was
+    /// spilled to a temp file instead of shown to the agent. Absent now means
+    /// `DEFAULT_MAX_TOKENS`, so the same call stays within this word budget.
+    #[test]
+    fn an_unbudgeted_search_response_is_bounded_by_default() {
+        // A response larger than the default word budget: 400 hits
+        // carrying 400 lines of body each.
+        let resp = search_response(
+            (1..=400)
+                .map(|i| code_hit(&format!("repo/src/module_{i}.rs"), 10 * i, 400))
+                .collect(),
+        );
+        let unbounded = count_tokens(&resp);
+        assert!(
+            unbounded > DEFAULT_MAX_TOKENS,
+            "the fixture must be big enough to need the default cap: {unbounded}"
+        );
+
+        let budget = opt_max_tokens(&json!({}))
+            .expect("absent max_tokens is not an error")
+            .expect("absent max_tokens must apply the default budget");
+        assert_eq!(budget, DEFAULT_MAX_TOKENS);
+
+        let out = budget_json_response(&resp, budget);
+        let used = count_tokens(&out);
+        assert!(
+            used <= DEFAULT_MAX_TOKENS,
+            "default budget {DEFAULT_MAX_TOKENS} exceeded: {used}\n---\n{out}\n---"
+        );
+        // Bounded by dropping content, not by dropping the answer: the
+        // accounting block has to say what went, or the agent cannot tell a
+        // short corpus from a truncated one.
+        assert!(
+            out.contains("_token_budget"),
+            "the response must account for what the budget cut:\n{out}"
+        );
+    }
+
+    #[test]
+    fn word_budget_does_not_claim_a_byte_limit() {
+        let resp = search_response(vec![json!({
+            "_index": "docs", "_id": "long", "_source": {
+                "body": "x".repeat(100_000)
+            }
+        })]);
+        assert!(resp.len() > 100_000);
+        assert!(count_tokens(&resp) < DEFAULT_MAX_TOKENS);
+        assert_eq!(budget_json_response(&resp, DEFAULT_MAX_TOKENS), resp);
     }
 
     // ── JSON surface: per-tool budget enforcement ──────────────────────────
@@ -781,6 +873,45 @@ mod tests {
             "no spans → no dedup"
         );
         assert!(v["_token_budget"]["hits_full"].as_u64().unwrap() < 10);
+    }
+
+    /// xerj_memory_recall shape: direct `hits` array with {id, text, score}
+    /// and namespace, rather than standard ES nested `hits.hits`.
+    #[test]
+    fn memory_recall_budget_holds_and_demotes_to_locators() {
+        let hits: Vec<Value> = (0..8)
+            .map(|i| {
+                json!({
+                    "id": format!("mem-{i}"),
+                    "score": 0.95 - (i as f64 * 0.05),
+                    "text": format!("Important agent episodic memory entry {i} containing detailed observations and decisions. ").repeat(5)
+                })
+            })
+            .collect();
+        let resp = json!({
+            "hits": hits,
+            "namespace": "agent"
+        })
+        .to_string();
+
+        assert_never_exceeds(&resp, &[32, 64, 120, 250, 10_000], true);
+
+        let out = budget_json_response(&resp, 200);
+        let v: Value = serde_json::from_str(&out).expect("still valid JSON");
+        assert_eq!(v["namespace"], "agent");
+        let tb = &v["_token_budget"];
+        assert_eq!(tb["max_tokens"], 200);
+        assert_eq!(tb["tokenizer"], TOKENIZER_ID);
+
+        let full = tb["hits_full"].as_u64().unwrap();
+        assert!(full > 0 && full < 8, "budget keeps some memories: {full}");
+        let locators = tb["hits_locator_only"].as_array().unwrap();
+        assert!(!locators.is_empty(), "over-budget memories become locators");
+        assert!(locators[0].get("id").is_some());
+        assert!(
+            locators[0].get("text").is_none(),
+            "locator carries no memory text"
+        );
     }
 
     /// xerj_hybrid_search shape: fused hits from several sub-queries can

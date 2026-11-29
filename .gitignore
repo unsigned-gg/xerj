@@ -115,6 +115,7 @@ landing/resources/xerj-sales-kit.zip
 !/README.ar.md
 !/README.es.md
 !/README.ko.md
+!/README.tr.md
 !CLA.md
 !LICENSE
 !LICENSE.md
@@ -127,6 +128,7 @@ landing/resources/xerj-sales-kit.zip
 # Re-include the public architecture doc (Markdown is ignored by default above).
 !docs/ARCHITECTURE.md
 !ROADMAP.md
+!/ROADMAP.zh-CN.md
 !docs/**/*.md
 
 # Re-include the shipped tooling's own docs. `tools/xerj-code/SKILL.md` is part
@@ -188,6 +190,13 @@ __pycache__/
 # would silently drop this file and nothing would say so.
 !scripts/seo/README.md
 
+# sitemap.xml is a deploy artifact, not a source file: `Deploy site (Cloudflare
+# Pages)` runs `gen_sitemap.py --write` on a full checkout and uploads it with
+# the rest of landing/. Keeping it in git meant every landing edit that forgot
+# to re-run the generator turned main red and added a two-line <lastmod>
+# conflict to the PR. Run the generator locally to inspect it; do not commit it.
+landing/sitemap.xml
+
 # Working record for agent sessions. Never committed: the captures and
 # research notes under .dogfood/ are the session's scratch record, not
 # repository material, and the blanket *.md rule above does not cover
@@ -200,7 +209,7 @@ __pycache__/
 # .dogfood/seo/evidence/, so it follows the captures out of the tree.
 scripts/seo/evidence/
 
-# MCP Registry bundle build output (deploy/mcp-registry/build-mcpb.py)
+# MCP Registry bundle build output (scripts/mcp/build_mcpb.py)
 /dist/
 
 # Local cargo xtask pinned tools and validation receipts
@@ -211,3 +220,16 @@ engine/.tools/
 .blackwall/
 .dagrun/
 
+# nix build output link (flake.nix)
+/result
+
+# Re-include: Claude plugin skills and slash commands are markdown by format
+# (plugins/<name>/skills/<skill>/SKILL.md, plugins/<name>/commands/*.md).
+!plugins/*/skills/**/*.md
+!plugins/*/commands/*.md
+
+# Advisory hook documentation and reproducible verification (#2642).
+!tools/search-hints/*.md
+
+# Writing review API documentation
+!docs/writing-review.md

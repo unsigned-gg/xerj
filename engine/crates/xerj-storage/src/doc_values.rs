@@ -957,6 +957,97 @@ impl Column {
             Column::Presence(column) => roaring_retained_bytes(&column.present),
         }
     }
+
+    /// A copy of this column holding only `rows` (ascending physical row
+    /// ids), renumbered `0..rows.len()`. Every derived structure is rebuilt
+    /// from the kept rows: the numeric sorted index and stats, the keyword
+    /// dictionary (terms seen only in dropped rows leave it, so ordinals stay
+    /// dense and `per_ord_count` has no zero entries), and the presence
+    /// bitmap. Rows past `doc_count` are treated as null.
+    pub fn retain_rows(&self, rows: &[u32]) -> Result<Column> {
+        Ok(match self {
+            Column::Numeric(n) => {
+                Column::Numeric(NumericColumn::from_iter(rows.iter().map(|&r| n.get(r))))
+            }
+            Column::Keyword(k) => Column::Keyword(k.retain_rows(rows)?),
+            Column::Presence(p) => {
+                let mut present = RoaringBitmap::new();
+                for (new_row, &r) in rows.iter().enumerate() {
+                    if p.contains(r) {
+                        present.insert(new_row as u32);
+                    }
+                }
+                Column::Presence(PresenceColumn {
+                    doc_count: rows.len() as u32,
+                    present,
+                })
+            }
+        })
+    }
+}
+
+impl KeywordColumn {
+    /// See [`Column::retain_rows`]. The kept terms keep their relative
+    /// (lexicographic) order, so the rebuilt FST inserts in sorted order.
+    pub fn retain_rows(&self, rows: &[u32]) -> Result<KeywordColumn> {
+        const ABSENT: u32 = u32::MAX;
+        let mut used = vec![false; self.terms.len()];
+        for &r in rows {
+            if let Some(ord) = self.ord_for(r) {
+                if let Some(u) = used.get_mut(ord as usize) {
+                    *u = true;
+                }
+            }
+        }
+        let mut remap = vec![ABSENT; self.terms.len()];
+        let mut terms: Vec<String> = Vec::new();
+        for (ord, keep) in used.iter().enumerate() {
+            if *keep {
+                remap[ord] = terms.len() as u32;
+                terms.push(self.terms[ord].clone());
+            }
+        }
+        let mut fst_bytes: Vec<u8> = Vec::new();
+        {
+            let mut builder = MapBuilder::new(&mut fst_bytes)
+                .map_err(|e| StorageError::Other(anyhow::anyhow!("dv kw fst builder: {e}")))?;
+            for (i, term) in terms.iter().enumerate() {
+                builder
+                    .insert(term.as_bytes(), i as u64)
+                    .map_err(|e| StorageError::Other(anyhow::anyhow!("dv kw fst insert: {e}")))?;
+            }
+            builder
+                .finish()
+                .map_err(|e| StorageError::Other(anyhow::anyhow!("dv kw fst finish: {e}")))?;
+        }
+        let mut null_bitmap = RoaringBitmap::new();
+        let mut ords = Vec::with_capacity(rows.len());
+        let mut per_ord_count = vec![0u32; terms.len()];
+        for (new_row, &r) in rows.iter().enumerate() {
+            match self
+                .ord_for(r)
+                .and_then(|o| remap.get(o as usize).copied())
+                .filter(|&o| o != ABSENT)
+            {
+                Some(o) => {
+                    ords.push(o);
+                    per_ord_count[o as usize] += 1;
+                }
+                None => {
+                    null_bitmap.insert(new_row as u32);
+                    ords.push(0);
+                }
+            }
+        }
+        Ok(KeywordColumn {
+            doc_count: rows.len() as u32,
+            terms,
+            fst_bytes,
+            null_bitmap,
+            ords,
+            per_ord_count,
+        })
+    }
 }
 
 fn usize_to_u64(value: usize) -> u64 {
@@ -1119,6 +1210,68 @@ pub fn decode_columns(bytes: &[u8]) -> Result<BTreeMap<String, Column>> {
     Ok(out)
 }
 
+/// Upper estimate of the heap [`decode_columns`] retains for a sidecar of
+/// `doc_count` rows, read from the column headers alone (no payload is
+/// decompressed). Lets a caller reserve memory before paying the decode
+/// (#2427): a numeric column decodes to 24 B/row (value plus sorted
+/// index) whatever its packed size, a keyword column to its ordinals and
+/// per-term counts plus up to 3x its decompressed dictionary (each term
+/// becomes an owned `String`). Header damage stops the walk; the columns
+/// counted so far are returned.
+pub fn estimate_decoded_bytes(bytes: &[u8], doc_count: u64) -> u64 {
+    fn le_u32(bytes: &[u8], at: usize) -> Option<u32> {
+        Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+    }
+    fn le_u64(bytes: &[u8], at: usize) -> Option<u64> {
+        Some(u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?))
+    }
+    if le_u32(bytes, 0) != Some(MAGIC) {
+        return 0;
+    }
+    let Some(num_columns) = le_u32(bytes, 4) else {
+        return 0;
+    };
+    let mut at = 8usize;
+    let mut total = 0u64;
+    for _ in 0..num_columns {
+        let Some(&kind_byte) = bytes.get(at) else {
+            break;
+        };
+        let Some(name_len) = le_u32(bytes, at + 1) else {
+            break;
+        };
+        let payload_at = at + 5 + name_len as usize;
+        let Some(payload_len) = le_u64(bytes, payload_at) else {
+            break;
+        };
+        let start = payload_at + 8;
+        let Some(payload) = usize::try_from(payload_len)
+            .ok()
+            .and_then(|len| bytes.get(start..start.checked_add(len)?))
+        else {
+            break;
+        };
+        at = start + payload.len();
+        let decompressed = if kind_byte & KIND_FLAG_ZSTD != 0 {
+            zstd::zstd_safe::get_frame_content_size(payload)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| payload_len.saturating_mul(8))
+        } else {
+            le_u32(payload, 0).map_or(0, u64::from)
+        };
+        total = total.saturating_add(match kind_byte & KIND_MASK {
+            KIND_NUMERIC => doc_count.saturating_mul(24).saturating_add(decompressed),
+            KIND_KEYWORD => doc_count
+                .saturating_mul(8)
+                .saturating_add(decompressed.saturating_mul(3)),
+            KIND_PRESENCE => decompressed.saturating_mul(2),
+            _ => 0,
+        });
+    }
+    total
+}
+
 fn io_to_storage(e: std::io::Error) -> StorageError {
     StorageError::Other(anyhow::anyhow!("doc-values io: {e}"))
 }
@@ -1126,6 +1279,96 @@ fn io_to_storage(e: std::io::Error) -> StorageError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A live-row view drops the given rows and rebuilds every derived
+    /// structure, as if the column had been written from the kept rows.
+    #[test]
+    fn retain_rows_matches_a_column_built_from_the_kept_rows() {
+        let nums = [Some(5i64), None, Some(1), Some(9), Some(3)];
+        let kws = [Some("b"), Some("a"), None, Some("c"), Some("a")];
+        let keep = [0u32, 2, 4];
+
+        let n = Column::Numeric(NumericColumn::from_iter(nums));
+        let Column::Numeric(got) = n.retain_rows(&keep).unwrap() else {
+            panic!("numeric");
+        };
+        let want = NumericColumn::from_iter(keep.iter().map(|&r| nums[r as usize]));
+        assert_eq!(got.doc_count, 3);
+        assert_eq!(got.sorted, want.sorted);
+        assert_eq!(got.live_count, want.live_count);
+        assert_eq!(got.live_sum, want.live_sum);
+        assert_eq!((got.live_min, got.live_max), (want.live_min, want.live_max));
+
+        let k = Column::Keyword(
+            KeywordColumn::from_iter(kws.iter().map(|v| v.map(str::to_string))).unwrap(),
+        );
+        let Column::Keyword(got) = k.retain_rows(&keep).unwrap() else {
+            panic!("keyword");
+        };
+        assert_eq!(got.doc_count, 3);
+        assert_eq!(got.terms, vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(got.per_ord_count, vec![1, 1]);
+        assert_eq!(got.ord_for(0), got.ord_for_term("b"));
+        assert_eq!(got.ord_for(1), None);
+        assert_eq!(got.ord_for(2), got.ord_for_term("a"));
+        assert_eq!(got.ord_for_term("c"), None);
+        assert_eq!(got.doc_freq("a"), 1);
+
+        let mut p = PresenceColumn::empty();
+        p.insert(1);
+        p.insert(4);
+        p.set_doc_count(5);
+        let Column::Presence(got) = Column::Presence(p).retain_rows(&keep).unwrap() else {
+            panic!("presence");
+        };
+        assert_eq!(got.doc_count, 3);
+        assert_eq!(got.present.iter().collect::<Vec<_>>(), vec![2]);
+    }
+
+    /// #2427: the header-only estimate must cover what the decode retains,
+    /// so a reservation taken from it before decoding is not an undercount.
+    #[test]
+    fn estimate_decoded_bytes_covers_the_decoded_columns_2427() {
+        let n = 50_000u64;
+        let mut columns = BTreeMap::new();
+        columns.insert(
+            "bytes".to_string(),
+            Column::Numeric(NumericColumn::from_iter(
+                (0..n).map(|i| Some((i * 7919) as i64)),
+            )),
+        );
+        columns.insert(
+            "status".to_string(),
+            Column::Keyword(
+                KeywordColumn::from_iter((0..n).map(|i| Some(format!("term-{}", i % 4093))))
+                    .unwrap(),
+            ),
+        );
+        columns.insert(
+            "ids".to_string(),
+            Column::Keyword(
+                KeywordColumn::from_iter((0..n).map(|i| Some(format!("doc-{i:012}")))).unwrap(),
+            ),
+        );
+        let bytes = encode_columns(&columns);
+        let decoded: u64 = decode_columns(&bytes)
+            .unwrap()
+            .values()
+            .map(Column::estimated_retained_bytes)
+            .sum();
+        let estimate = estimate_decoded_bytes(&bytes, n);
+        assert!(
+            estimate >= decoded,
+            "estimate {estimate} B < decoded {decoded} B"
+        );
+        assert!(
+            estimate <= decoded.saturating_mul(4),
+            "estimate {estimate} B is far above decoded {decoded} B"
+        );
+        assert_eq!(estimate_decoded_bytes(b"not a sidecar", n), 0);
+        // A torn sidecar counts only the columns whose payload is whole.
+        assert!(estimate_decoded_bytes(&bytes[..bytes.len() - 1], n) < estimate);
+    }
 
     #[test]
     fn numeric_roundtrip() {

@@ -112,6 +112,139 @@ pub(crate) async fn with_semantic_lifecycle_hook<F: std::future::Future>(
         .await
 }
 
+#[cfg(test)]
+fn semantic_lifecycle_hook_installed(target: &str) -> bool {
+    SEMANTIC_LIFECYCLE_HOOK
+        .try_with(|(hook_target, _)| hook_target == "*" || hook_target == target)
+        .unwrap_or(false)
+}
+
+#[cfg(not(test))]
+fn semantic_lifecycle_hook_installed(_target: &str) -> bool {
+    false
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only count of explicit-id batch publications (#2427).
+    static EXPLICIT_ID_BATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Publish semantically prepared sources as one batch (#2427). A failed
+/// preparation fails only its own item; an empty id gets a generated one.
+async fn publish_prepared_batch(
+    idx: &crate::index::Index,
+    index_name: &str,
+    prepared: Vec<(usize, String, Result<Value>)>,
+    items: &mut [Option<BulkItemResult>],
+) -> bool {
+    let mut errors = false;
+    let mut docs = Vec::with_capacity(prepared.len());
+    for (item_idx, id, prepared) in prepared {
+        let failure = match prepared {
+            Ok(source) => {
+                let id = if id.is_empty() {
+                    uuid::Uuid::new_v4().to_string()
+                } else {
+                    id
+                };
+                match serde_json::to_vec(&source) {
+                    Ok(bytes) => {
+                        docs.push((item_idx, id, std::sync::Arc::<[u8]>::from(bytes)));
+                        continue;
+                    }
+                    Err(e) => (id, 500, e.to_string()),
+                }
+            }
+            Err(e) => (id, engine_error_http_status(&e), e.to_string()),
+        };
+        let (id, status, error) = failure;
+        items[item_idx] = Some(BulkItemResult {
+            action: "index".into(),
+            index: index_name.to_string(),
+            id,
+            status,
+            result: None,
+            error: Some(error),
+            get_source: None,
+        });
+        errors = true;
+    }
+    errors | publish_explicit_id_batch(idx, index_name, docs, items).await
+}
+
+/// Publish `index` actions that carry an `_id` as one batch and fill their
+/// item slots in request order. Returns whether any item failed (#2427).
+async fn publish_explicit_id_batch(
+    idx: &crate::index::Index,
+    index_name: &str,
+    docs: Vec<(usize, String, std::sync::Arc<[u8]>)>,
+    items: &mut [Option<BulkItemResult>],
+) -> bool {
+    if docs.is_empty() {
+        return false;
+    }
+    #[cfg(test)]
+    EXPLICIT_ID_BATCHES.with(|count| count.set(count.get() + 1));
+    let mut errors = false;
+    let mut slots = Vec::with_capacity(docs.len());
+    let batch = docs
+        .into_iter()
+        .map(|(item_idx, id, bytes)| {
+            slots.push((item_idx, id.clone()));
+            (id, bytes)
+        })
+        .collect();
+    match idx.index_batch_explicit_ids_raw(batch).await {
+        Ok(results) => {
+            for ((item_idx, id), result) in slots.into_iter().zip(results) {
+                items[item_idx] = Some(match result {
+                    Ok(resp) => BulkItemResult {
+                        action: "index".into(),
+                        index: index_name.to_string(),
+                        id: resp.id,
+                        // 201 for a new doc, 200 for an overwrite (ES).
+                        status: if resp.result == "updated" { 200 } else { 201 },
+                        result: Some(resp.result),
+                        error: None,
+                        get_source: None,
+                    },
+                    Err(e) => {
+                        errors = true;
+                        BulkItemResult {
+                            action: "index".into(),
+                            index: index_name.to_string(),
+                            id,
+                            status: engine_error_http_status(&e),
+                            result: None,
+                            error: Some(e.to_string()),
+                            get_source: None,
+                        }
+                    }
+                });
+            }
+        }
+        Err(e) => {
+            // Whole-batch failure (write block, breaker, back-pressure):
+            // every item gets the same status, as on the auto-id batch.
+            let status = engine_error_http_status(&e);
+            for (item_idx, id) in slots {
+                items[item_idx] = Some(BulkItemResult {
+                    action: "index".into(),
+                    index: index_name.to_string(),
+                    id,
+                    status,
+                    result: None,
+                    error: Some(e.to_string()),
+                    get_source: None,
+                });
+            }
+            errors = true;
+        }
+    }
+    errors
+}
+
 // ── Types ─────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -419,6 +552,91 @@ fn action_line_kind(line: &str) -> &'static str {
         Some("delete") => "delete",
         _ => "index",
     }
+}
+
+/// One embedding field of an index: its text field, the field its vectors
+/// go to, and their width.
+struct SemanticEmbedSpec {
+    field: String,
+    target: String,
+    dims: u64,
+}
+
+async fn semantic_embed_specs(idx: &crate::index::Index) -> Vec<SemanticEmbedSpec> {
+    idx.schema()
+        .await
+        .fields
+        .iter()
+        .filter_map(|field| {
+            let embedding = field.embedding.as_ref()?;
+            Some(SemanticEmbedSpec {
+                field: field.name.clone(),
+                target: embedding
+                    .target_field
+                    .clone()
+                    .unwrap_or_else(|| format!("{}_vector", field.name)),
+                dims: field
+                    .options
+                    .dimensions
+                    .unwrap_or(xerj_ai::local::DEFAULT_DIMS) as u64,
+            })
+        })
+        .collect()
+}
+
+/// Bytes the embedding step will allocate for `sources` (#2427): every
+/// embedding field whose text is present and whose vector the caller did
+/// not supply is charged [`crate::governor::semantic_embed_reserve_bytes`]
+/// on that text's length, the same jobs `apply_semantic_embeddings_batch`
+/// builds.
+fn semantic_group_reserve_bytes(specs: &[SemanticEmbedSpec], sources: &[Value]) -> u64 {
+    sources
+        .iter()
+        .filter_map(Value::as_object)
+        .flat_map(|object| {
+            specs.iter().filter_map(move |spec| {
+                if object.get(&spec.target).is_some_and(|v| !v.is_null()) {
+                    return None;
+                }
+                let text = object.get(&spec.field)?.as_str()?;
+                Some(crate::governor::semantic_embed_reserve_bytes(
+                    text.len() as u64,
+                    spec.dims,
+                ))
+            })
+        })
+        .fold(0u64, u64::saturating_add)
+}
+
+/// Reserve the embedding expansion of one target-index group after its
+/// documents are parsed and before they are embedded (#2427), waiting up to
+/// [`crate::governor::SEMANTIC_EMBED_ADMISSION_WAIT`] for room. `Ok(None)`
+/// when there is no governor or nothing to embed. The reservation is held
+/// until the group's documents are published to the memtable, which then
+/// charges them itself. The bulk path drops its parse reservation before
+/// this step, so without it the packed vectors of every in-flight bulk were
+/// allocated with nothing charged.
+async fn reserve_semantic_group(
+    idx: &crate::index::Index,
+    sources: &[Value],
+) -> std::result::Result<Option<crate::governor::AnalyzeReservation>, EngineError> {
+    let Some(governor) = crate::governor::global() else {
+        return Ok(None);
+    };
+    let specs = semantic_embed_specs(idx).await;
+    let bytes = semantic_group_reserve_bytes(&specs, sources);
+    if bytes == 0 {
+        return Ok(None);
+    }
+    governor
+        .reserve_semantic_embed(bytes, crate::governor::SEMANTIC_EMBED_ADMISSION_WAIT)
+        .await
+        .map(Some)
+        .map_err(|error| {
+            // Same drain request as the other ingest 429s (#2321).
+            crate::engine::request_memory_pressure_drain();
+            EngineError::Common(error)
+        })
 }
 
 /// One refusal item per paired action, in body order (#2427). Used when the
@@ -1381,6 +1599,22 @@ pub async fn process_bulk_with_opts(
         has
     };
 
+    // `dynamic: strict` anywhere in the mapping (#3514): the per-item loop
+    // refuses a document that introduces a field, so such an index is
+    // diverted from the turbo path, which never parses the body.
+    let mut index_needs_strict_dynamic: HashMap<String, bool> = HashMap::new();
+    let index_has_strict_dynamic = |target: &str, cache: &mut HashMap<String, bool>| -> bool {
+        if let Some(b) = cache.get(target) {
+            return *b;
+        }
+        let has = engine
+            .index_mappings
+            .get(target)
+            .is_some_and(|m| xerj_common::mapping_dynamic::mapping_has_strict(&m));
+        cache.insert(target.to_string(), has);
+        has
+    };
+
     // Same gate for dynamic-templates with `copy_to`: the ingest
     // loop below materialises the copy into the doc body so the
     // stored source reflects it. The turbo path skips doc parsing,
@@ -1485,6 +1719,34 @@ pub async fn process_bulk_with_opts(
             props
         };
 
+    // A bulk body is an ordered log: ES applies its items in request order,
+    // so `delete 1` followed by `index 1` leaves the doc present, and
+    // `index 1 {v:1}`, `delete 1`, `index 1 {v:2}` leaves `{v:2}`. The
+    // partition below runs its groups as phases (semantic, then turbo
+    // index, then everything else), which reorders items across groups.
+    // That is harmless while each `(index, _id)` lives in one group, but a
+    // key that a non-turbo action (delete / update / create / CAS / routed
+    // index) also touches would see its plain `index` items jump ahead and
+    // the later delete win — the doc is gone and every item said success.
+    // Collect those keys up front and keep all of their items on the
+    // sequential path, which executes in request order.
+    let sequential_keys: std::collections::HashSet<(String, String)> = parsed
+        .iter()
+        .filter(|a| {
+            a.action_type != "index"
+                || a.if_seq_no.is_some()
+                || a.if_primary_term.is_some()
+                || a.routing.is_some()
+                || a.dynamic_templates.is_some()
+                || a.pipeline.is_some()
+        })
+        .filter_map(|a| {
+            a.doc_id
+                .as_ref()
+                .map(|id| (a.target_index.clone(), id.clone()))
+        })
+        .collect();
+
     for mut action in parsed {
         // ── Numeric / boolean type enforcement (issue #781) ──────────────
         //
@@ -1558,6 +1820,8 @@ pub async fn process_bulk_with_opts(
         let has_dynamic_copy =
             index_has_dynamic_copy(&action.target_index, &mut index_needs_dynamic_copy);
         let has_embedding = index_has_embedding(&action.target_index, &mut index_needs_embedding);
+        let has_strict_dynamic =
+            index_has_strict_dynamic(&action.target_index, &mut index_needs_strict_dynamic);
         let has_plain_metadata = action.action_type == "index"
             && action.if_seq_no.is_none()
             && action.if_primary_term.is_none()
@@ -1565,7 +1829,12 @@ pub async fn process_bulk_with_opts(
             && action.dynamic_templates.is_none()
             && action.pipeline.is_none()
             && !has_strict_date
-            && !has_dynamic_copy;
+            && !has_dynamic_copy
+            && !has_strict_dynamic
+            && (sequential_keys.is_empty()
+                || !action.doc_id.as_ref().is_some_and(|id| {
+                    sequential_keys.contains(&(action.target_index.clone(), id.clone()))
+                }));
         let is_plain_index = has_plain_metadata && !has_embedding;
         if is_plain_index {
             match action.doc_id {
@@ -1724,6 +1993,31 @@ pub async fn process_bulk_with_opts(
         #[cfg(test)]
         let _ = semantic_lifecycle_hook(&index_name, SemanticLifecyclePoint::Parsed);
 
+        // #2427: charge the embedding expansion before it is allocated. Held
+        // to the end of this group, after its documents are published.
+        let _embed_reservation = match reserve_semantic_group(&idx, &valid_sources).await {
+            Ok(reservation) => reservation,
+            Err(e) => {
+                let status = engine_error_http_status(&e);
+                let reason = e.to_string();
+                drop(valid_sources);
+                drop(valid_memory);
+                for (item_idx, id) in valid_meta {
+                    items[item_idx] = Some(BulkItemResult {
+                        action: "index".into(),
+                        index: index_name.clone(),
+                        id: id.unwrap_or_default(),
+                        status,
+                        result: None,
+                        error: Some(reason.clone()),
+                        get_source: None,
+                    });
+                }
+                errors = true;
+                continue;
+            }
+        };
+
         // Backend-owned chunk strings, tokenizer tensors, and inference
         // scratch are not yet logically attributed. Their effect remains
         // visible only as allocator/RSS physical delta; it is not zero.
@@ -1732,6 +2026,20 @@ pub async fn process_bulk_with_opts(
         embed_ms += t_embed.elapsed().as_millis() as u64;
         #[cfg(test)]
         let _ = semantic_lifecycle_hook(&index_name, SemanticLifecyclePoint::Prepared);
+        // #2427: without ingest-memory tracing nothing is accounted per
+        // document, so publish the prepared group as one batch instead of
+        // one `index_document_prepared` call per document. The tracing mode
+        // (and its lifecycle tests) keeps the sequential path so each
+        // prepared document's ownership is still released as it publishes.
+        if valid_memory.is_none() && !semantic_lifecycle_hook_installed(&index_name) {
+            let docs = valid_meta
+                .into_iter()
+                .zip(prepared)
+                .map(|((item_idx, id), prepared)| (item_idx, id.unwrap_or_default(), prepared))
+                .collect();
+            errors |= publish_prepared_batch(&idx, &index_name, docs, &mut items).await;
+            continue;
+        }
         let mut valid_memory = valid_memory.map(Vec::into_iter);
         for ((item_idx, id), prepared_source) in valid_meta.into_iter().zip(prepared) {
             let memory = valid_memory.as_mut().and_then(Iterator::next);
@@ -1908,70 +2216,85 @@ pub async fn process_bulk_with_opts(
             }
         };
 
-        // Index each doc via the per-doc path. index_document() handles
-        // WAL write, storage memtable (_source), AND FTS memtable
-        // (search + aggregations) in one call — no separate raw insert.
-        for (item_idx, doc_id, doc_bytes) in batch {
-            // The parse stage already validated these bytes (syntax +
-            // object-ness), so this parse cannot fail in practice — but
-            // never fall back to indexing an EMPTY doc: a `{}` here would
-            // be silent data loss reported as success. Fail the item loud.
-            let source = match serde_json::from_slice::<Value>(&doc_bytes) {
-                Ok(v) => v,
+        // #2427: publish the whole explicit-id group as one batch. The
+        // per-document `index_document` loop this replaces held the WAL lock,
+        // copied the source into the storage memtable, and opened a
+        // publication bracket once per document; eight concurrent bulks
+        // used about two cores. `index_batch_explicit_ids_raw` keeps the
+        // per-doc answers (`created`/`updated`, `_version`, date errors).
+        //
+        // An index created from a native schema can carry embedding fields
+        // without a `semantic_text` mapping, so the partition above calls it
+        // plain. `index_document` embedded those documents itself; prepare
+        // them here in one shared pass before the batch publication.
+        if !idx.semantic_vector_fields().await.is_empty() {
+            let mut meta = Vec::with_capacity(batch.len());
+            let mut sources = Vec::with_capacity(batch.len());
+            for (item_idx, doc_id, doc_bytes) in batch {
+                match serde_json::from_slice::<Value>(&doc_bytes) {
+                    Ok(source) => {
+                        meta.push((item_idx, doc_id));
+                        sources.push(source);
+                    }
+                    Err(e) => {
+                        items[item_idx] = Some(BulkItemResult {
+                            action: "index".into(),
+                            index: index_name.clone(),
+                            id: doc_id,
+                            status: 400,
+                            result: None,
+                            error: Some(format!("failed to parse: invalid document JSON: {e}")),
+                            get_source: None,
+                        });
+                        errors = true;
+                    }
+                }
+            }
+            // #2427: the same embedding reservation as the semantic groups.
+            let _embed_reservation = match reserve_semantic_group(&idx, &sources).await {
+                Ok(reservation) => reservation,
                 Err(e) => {
-                    items[item_idx] = Some(BulkItemResult {
-                        action: "index".into(),
-                        index: index_name.clone(),
-                        id: doc_id,
-                        status: 400,
-                        result: None,
-                        error: Some(format!("failed to parse: invalid document JSON: {e}")),
-                        get_source: None,
-                    });
+                    let status = engine_error_http_status(&e);
+                    let reason = e.to_string();
+                    drop(sources);
+                    for (item_idx, doc_id) in meta {
+                        items[item_idx] = Some(BulkItemResult {
+                            action: "index".into(),
+                            index: index_name.clone(),
+                            id: doc_id,
+                            status,
+                            result: None,
+                            error: Some(reason.clone()),
+                            get_source: None,
+                        });
+                    }
                     errors = true;
                     continue;
                 }
             };
-            tracing::debug!(
-                doc_id = doc_id.as_str(),
-                source = %source,
-                bytes_len = doc_bytes.len(),
-                "bulk: indexing doc via per-doc path"
-            );
-            let id_opt = if doc_id.is_empty() {
-                None
-            } else {
-                Some(doc_id)
-            };
-            match idx.index_document(id_opt, source).await {
-                Ok(resp) => {
-                    // 201 for new doc, 200 for overwrite (ES semantics).
-                    let status: u16 = if resp.result == "updated" { 200 } else { 201 };
-                    items[item_idx] = Some(BulkItemResult {
-                        action: "index".into(),
-                        index: index_name.clone(),
-                        id: resp.id,
-                        status,
-                        result: Some(resp.result),
-                        error: None,
-                        get_source: None,
-                    });
-                }
-                Err(e) => {
-                    let status = engine_error_http_status(&e);
-                    items[item_idx] = Some(BulkItemResult {
-                        action: "index".into(),
-                        index: index_name.clone(),
-                        id: String::new(),
-                        status,
-                        result: None,
-                        error: Some(e.to_string()),
-                        get_source: None,
-                    });
-                    errors = true;
-                }
-            }
+            let t_embed = std::time::Instant::now();
+            let prepared = idx.apply_semantic_embeddings_batch(sources).await;
+            embed_ms += t_embed.elapsed().as_millis() as u64;
+            let docs = meta
+                .into_iter()
+                .zip(prepared)
+                .map(|((item_idx, id), prepared)| (item_idx, id, prepared))
+                .collect();
+            errors |= publish_prepared_batch(&idx, &index_name, docs, &mut items).await;
+            continue;
         }
+        let docs = batch
+            .into_iter()
+            .map(|(item_idx, doc_id, doc_bytes)| {
+                let doc_id = if doc_id.is_empty() {
+                    uuid::Uuid::new_v4().to_string()
+                } else {
+                    doc_id
+                };
+                (item_idx, doc_id, doc_bytes)
+            })
+            .collect();
+        errors |= publish_explicit_id_batch(&idx, &index_name, docs, &mut items).await;
     }
 
     // Execute non-index ops individually (create, update, delete).
@@ -2073,9 +2396,12 @@ pub async fn process_bulk_with_opts(
                         // cannot run reports that instead — issue #204: telling
                         // an operator a pipeline "does not exist" when
                         // `GET /_ingest/pipeline` plainly returns it sends them
-                        // hunting for the wrong problem.
+                        // hunting for the wrong problem. A non-object document
+                        // is likewise the caller's malformed input, not a
+                        // missing pipeline (issue #3174).
                         let reason = match &e {
                             xerj_wasm::WasmError::PipelineNotRunnable { .. } => e.to_string(),
+                            xerj_wasm::WasmError::NonObjectDocument(_) => e.to_string(),
                             _ => format!("pipeline with id [{pid}] does not exist"),
                         };
                         items[item_idx] = Some(BulkItemResult {
@@ -2358,6 +2684,40 @@ pub async fn process_bulk_with_opts(
                         continue;
                     }
                 }
+            }
+        }
+        // `dynamic: strict` (#3514): a document that introduces a field a
+        // strict object does not declare is refused per item with ES's
+        // `strict_dynamic_mapping_exception`. Checked after the pipeline,
+        // like ES. An `update` is checked on its partial `doc` and its
+        // `upsert`, the two bodies that can carry new fields.
+        if index_has_strict_dynamic(&target_index, &mut index_needs_strict_dynamic) {
+            let violation = doc_body.as_ref().and_then(|body| {
+                let mapping = engine.index_mappings.get(&target_index)?;
+                let bodies: Vec<&Value> = match action_type.as_str() {
+                    "index" | "create" => vec![body],
+                    "update" => ["doc", "upsert"]
+                        .iter()
+                        .filter_map(|k| body.get(*k))
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                bodies.into_iter().find_map(|b| {
+                    xerj_common::mapping_dynamic::first_strict_violation(b.as_object()?, &mapping)
+                })
+            });
+            if let Some(violation) = violation {
+                items[item_idx] = Some(BulkItemResult {
+                    action: action_type.to_string(),
+                    index: target_index.clone(),
+                    id: error_id.clone(),
+                    status: 400,
+                    result: None,
+                    error: Some(violation.reason()),
+                    get_source: None,
+                });
+                errors = true;
+                continue;
             }
         }
         // Numeric / boolean type enforcement (issue #781). A field mapped
@@ -2878,6 +3238,95 @@ fn simple_glob_matches(pat: &[u8], txt: &[u8]) -> bool {
     p == pat.len()
 }
 
+/// Wall-clock ceiling for the Painless work one scripted bulk update item
+/// may do, mirroring the 30 s `_update` / `_update_by_query` budget in
+/// `xerj-api`. It bounds the item, not the whole bulk request: every
+/// statement in the script gets its own fresh slice without a deadline in
+/// scope, so one document would still be an unbounded amount of work.
+const SCRIPTED_BULK_UPDATE_BUDGET_MS: u64 = 30_000;
+
+/// Run one scripted `_bulk` `update` item (#3462).
+///
+/// Routes through `Index::transform_document_serialized`, the same
+/// publication-guarded path `_update` uses, so the script evaluates against
+/// the current source under the per-id write lock and a script fault is a
+/// per-item 400, never a silent 200 `noop`.
+///
+/// ES semantics carried over from `_update`: an existing document is
+/// mutated in place and answers `updated`, even when the script leaves the
+/// source unchanged (a scripted write is never a noop); a missing document
+/// with an upsert is created from that body, and with `scripted_upsert:
+/// true` the script runs over the body first; a missing document with no
+/// upsert is a per-item 404, as for a plain update. A `doc` in the same
+/// body is ignored while a script is present, exactly as `_update` ignores
+/// it.
+#[allow(clippy::too_many_arguments)]
+async fn execute_scripted_bulk_update(
+    idx: &crate::index::Index,
+    index: &str,
+    id: &str,
+    script_val: &Value,
+    doc: Option<Value>,
+    upsert: Option<Value>,
+    doc_as_upsert: bool,
+    scripted_upsert: bool,
+) -> Result<IndexResponse> {
+    let invalid =
+        |reason: String| crate::EngineError::Common(xerj_common::XerjError::invalid_query(reason));
+    let (src, params) = crate::update_script::extract_update_script(script_val);
+    if src.is_empty() {
+        return Err(invalid("script source is required".to_string()));
+    }
+    // The creation body for a missing document: `upsert`, or `doc` when
+    // `doc_as_upsert` is set, the same fallback `_update` applies.
+    let upsert_body = upsert.or_else(|| if doc_as_upsert { doc } else { None });
+    let deadline = std::time::Instant::now()
+        + std::time::Duration::from_millis(SCRIPTED_BULK_UPDATE_BUDGET_MS);
+    let (transformed, fault) = crate::painless::with_script_fault_capture(
+        crate::painless::with_script_deadline(deadline, async move {
+            // `scripted_upsert: true` runs the script over the upsert body
+            // when the document is missing. Only pre-apply it when the
+            // document is actually missing: on an existing document the
+            // transform below runs the script against the stored source,
+            // and pre-applying here would evaluate it a second time and
+            // could fault on a body the request never uses. The lookup is
+            // skipped entirely unless a scripted upsert could need it, and
+            // the pre-apply runs inside the same deadline and fault
+            // capture as the transform, so the item has one budget.
+            let pre_apply =
+                scripted_upsert && upsert_body.is_some() && idx.get_document(id).await?.is_none();
+            let upsert_for_create = match upsert_body {
+                Some(mut seeded) if pre_apply => {
+                    if let Err(error) =
+                        crate::update_script::apply_painless_update(&mut seeded, &src, &params)
+                    {
+                        return Ok(Err(error));
+                    }
+                    Some(seeded)
+                }
+                other => other,
+            };
+            idx.transform_document_serialized(id, upsert_for_create, move |mut current| {
+                crate::update_script::apply_painless_update(&mut current, &src, &params)?;
+                Ok::<_, String>(current)
+            })
+            .await
+        }),
+    )
+    .await;
+    if let Some(reason) = fault {
+        return Err(invalid(reason));
+    }
+    match transformed {
+        Ok(Ok(Some(outcome))) => Ok(outcome.response),
+        Ok(Ok(None)) => Err(crate::EngineError::Common(
+            xerj_common::XerjError::document_not_found(id, index),
+        )),
+        Ok(Err(error)) => Err(invalid(error)),
+        Err(error) => Err(error),
+    }
+}
+
 // Per-item bulk execution needs all 8 pieces of action metadata (target,
 // id, body, CAS pair, routing); grouping them into a struct would just
 // reshuffle the same fields, so allow the arg count here.
@@ -2930,6 +3379,11 @@ async fn execute_bulk_action(
         }
         "update" => {
             // Partial update: merge `doc` fields into the existing document.
+            // A `script` body takes the scripted path instead (#3462): the
+            // same `transform_document_serialized` route `_update` uses, so
+            // a scripted bulk update mutates the document instead of
+            // answering a 200 `noop` with the script never evaluated. As in
+            // `_update`, a script wins over a `doc` in the same body.
             let idx = engine.get_or_create_index(index)?;
             let id = doc_id.ok_or_else(|| {
                 crate::EngineError::Common(xerj_common::XerjError::invalid_query(
@@ -2944,6 +3398,24 @@ async fn execute_bulk_action(
                 .get("doc_as_upsert")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+
+            if let Some(script_val) = body_val.get("script") {
+                let scripted_upsert = body_val
+                    .get("scripted_upsert")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                return execute_scripted_bulk_update(
+                    &idx,
+                    index,
+                    &id,
+                    script_val,
+                    partial,
+                    upsert,
+                    doc_as_upsert,
+                    scripted_upsert,
+                )
+                .await;
+            }
 
             match idx
                 .update_document_with_upsert(&id, partial, upsert, doc_as_upsert)
@@ -3060,6 +3532,55 @@ mod semantic_lifecycle_tests {
         release_raw_owner(&mut owners, source);
         assert!(owners.is_empty());
         assert_eq!(current(ledger, Category::RawSource), 0);
+    }
+
+    /// #2427: a semantic group's embedding expansion is reserved against
+    /// the governor before the embedding step runs. The parse reservation
+    /// is dropped before it, so without this the packed vectors of every
+    /// in-flight bulk were allocated with nothing charged (436-536 MB on
+    /// the 1 GB gate's ingest node). Other tests share the process-wide
+    /// governor and can only add to the pool, so the check is a lower bound.
+    #[tokio::test]
+    async fn semantic_group_reserves_its_embedding_expansion_before_embedding() {
+        let name = "semantic-embed-reservation-2427";
+        let (_dir, engine) = semantic_engine_with_targets(name, &[("content", "content_vector")]);
+        let text = "memory budget for the semantic expansion of a bulk group ".repeat(400);
+        let mut body = String::new();
+        for i in 0..6 {
+            let source = serde_json::to_string(&json!({ "content": text })).unwrap();
+            body.push_str(&format!(
+                "{{\"index\":{{\"_index\":\"{name}\",\"_id\":\"d{i}\"}}}}\n{source}\n"
+            ));
+        }
+        let idx = engine.get_index(name).unwrap();
+        let specs = semantic_embed_specs(&idx).await;
+        assert_eq!(specs.len(), 1);
+        let expected =
+            6 * crate::governor::semantic_embed_reserve_bytes(text.len() as u64, specs[0].dims);
+        // A caller-supplied vector is not embedded, so it is not charged.
+        let supplied = json!({ "content": text, "content_vector": vec![0.5f32; 16] });
+        assert_eq!(semantic_group_reserve_bytes(&specs, &[supplied]), 0);
+        assert!(expected > 0);
+
+        let seen = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let seen_in_hook = Arc::clone(&seen);
+        let hook: SemanticLifecycleHook = Arc::new(move |_, point| {
+            if point == SemanticLifecyclePoint::EmbeddingInside {
+                let held = crate::governor::global()
+                    .map(|g| g.analyze_reserved_for_test())
+                    .unwrap_or(0);
+                seen_in_hook.fetch_max(held, std::sync::atomic::Ordering::Relaxed);
+            }
+            SemanticLifecycleFault::None
+        });
+        let result =
+            with_semantic_lifecycle_hook(name, hook, process_bulk(&engine, None, &body)).await;
+        assert!(!result.errors, "{:?}", result.items);
+        assert!(
+            seen.load(std::sync::atomic::Ordering::Relaxed) >= expected,
+            "embedding ran with {} bytes reserved, expected at least {expected}",
+            seen.load(std::sync::atomic::Ordering::Relaxed)
+        );
     }
 
     async fn run_case(
@@ -3651,6 +4172,10 @@ mod semantic_lifecycle_tests {
 
     /// Embedding endpoint that answers every request with 200 and a width-16
     /// vector per input after `delay`. Returns the URL and a request counter.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test-only mock HTTP server in unit test"
+    )]
     fn slow_embedding_server(
         delay: std::time::Duration,
     ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
@@ -3968,6 +4493,178 @@ mod lone_surrogate_tests {
 }
 
 #[cfg(test)]
+mod scripted_bulk_update_tests {
+    use super::*;
+    use tempfile::TempDir;
+    use xerj_common::config::Config;
+    use xerj_common::types::Schema;
+
+    fn scripted_engine(name: &str) -> (TempDir, Engine) {
+        let dir = TempDir::new().unwrap();
+        let mut config = Config::default();
+        config.server.data_dir = dir.path().to_string_lossy().into_owned();
+        let engine = Engine::new(config).unwrap();
+        engine.create_index(name, Schema::empty()).unwrap();
+        (dir, engine)
+    }
+
+    async fn get_n(engine: &Engine, index: &str, id: &str) -> Option<i64> {
+        let idx = engine.get_index(index).unwrap();
+        idx.refresh().await.unwrap();
+        idx.get_document(id)
+            .await
+            .unwrap()
+            .and_then(|doc| doc.get("n").and_then(Value::as_i64))
+    }
+
+    /// Issue #3462: a `_bulk` `update` carrying `script` used to answer a
+    /// 200 `noop` with the script never evaluated and the document
+    /// unchanged. The script must run and the item must answer `updated`.
+    #[tokio::test]
+    async fn scripted_bulk_update_increments_existing_document() {
+        let name = "issue-3462-scripted-update";
+        let (_dir, engine) = scripted_engine(name);
+        let seed = format!("{{\"index\":{{\"_index\":\"{name}\",\"_id\":\"1\"}}}}\n{{\"n\":1}}\n");
+        let seeded = process_bulk(&engine, None, &seed).await;
+        assert!(!seeded.errors);
+        assert_eq!(get_n(&engine, name, "1").await, Some(1));
+
+        let body = format!(
+            "{{\"update\":{{\"_index\":\"{name}\",\"_id\":\"1\"}}}}\n\
+             {{\"script\":{{\"source\":\"ctx._source.n += 1\",\"lang\":\"painless\"}}}}\n"
+        );
+        let result = process_bulk(&engine, None, &body).await;
+        assert!(!result.errors, "scripted update must not error: {result:?}");
+        assert_eq!(result.items.len(), 1);
+        assert_eq!(result.items[0].status, 200);
+        assert_eq!(result.items[0].result.as_deref(), Some("updated"));
+        assert_eq!(get_n(&engine, name, "1").await, Some(2));
+    }
+
+    /// A script the interpreter rejects is a per-item 400, not a silent
+    /// noop, and its neighbours in the same batch still run.
+    #[tokio::test]
+    async fn script_fault_is_a_per_item_error() {
+        let name = "issue-3462-script-fault";
+        let (_dir, engine) = scripted_engine(name);
+        let seed = format!(
+            "{{\"index\":{{\"_index\":\"{name}\",\"_id\":\"1\"}}}}\n{{\"n\":1}}\n\
+             {{\"index\":{{\"_index\":\"{name}\",\"_id\":\"2\"}}}}\n{{\"n\":10}}\n"
+        );
+        assert!(!process_bulk(&engine, None, &seed).await.errors);
+
+        let body = format!(
+            "{{\"update\":{{\"_index\":\"{name}\",\"_id\":\"1\"}}}}\n\
+             {{\"script\":{{\"source\":\"nonsense();\",\"lang\":\"painless\"}}}}\n\
+             {{\"update\":{{\"_index\":\"{name}\",\"_id\":\"2\"}}}}\n\
+             {{\"script\":{{\"source\":\"ctx._source.n += 1\",\"lang\":\"painless\"}}}}\n"
+        );
+        let result = process_bulk(&engine, None, &body).await;
+        assert!(result.errors);
+        assert_eq!(result.items.len(), 2);
+        assert_eq!(result.items[0].status, 400);
+        assert!(
+            result.items[0]
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("unsupported update script statement"),
+            "the per-item error should name the rejected statement: {:?}",
+            result.items[0].error,
+        );
+        assert_eq!(result.items[1].status, 200);
+        assert_eq!(result.items[1].result.as_deref(), Some("updated"));
+        assert_eq!(get_n(&engine, name, "1").await, Some(1));
+        assert_eq!(get_n(&engine, name, "2").await, Some(11));
+    }
+
+    /// `scripted_upsert: true` runs the script over the upsert body when
+    /// the document is missing, mirroring `_update`.
+    #[tokio::test]
+    async fn scripted_upsert_runs_script_over_upsert_on_missing_document() {
+        let name = "issue-3462-scripted-upsert";
+        let (_dir, engine) = scripted_engine(name);
+        let body = format!(
+            "{{\"update\":{{\"_index\":\"{name}\",\"_id\":\"9\"}}}}\n\
+             {{\"script\":{{\"source\":\"ctx._source.n += 1\",\"lang\":\"painless\"}},\
+             \"upsert\":{{\"n\":1}},\"scripted_upsert\":true}}\n"
+        );
+        let result = process_bulk(&engine, None, &body).await;
+        assert!(!result.errors, "scripted upsert must not error: {result:?}");
+        assert_eq!(result.items[0].status, 201);
+        assert_eq!(result.items[0].result.as_deref(), Some("created"));
+        assert_eq!(get_n(&engine, name, "9").await, Some(2));
+    }
+
+    /// A script fault while seeding a scripted upsert is a per-item 400 and
+    /// creates nothing.
+    #[tokio::test]
+    async fn scripted_upsert_fault_is_a_per_item_error_and_creates_nothing() {
+        let name = "issue-3462-scripted-upsert-fault";
+        let (_dir, engine) = scripted_engine(name);
+        let body = format!(
+            "{{\"update\":{{\"_index\":\"{name}\",\"_id\":\"9\"}}}}\n\
+             {{\"script\":{{\"source\":\"nonsense();\",\"lang\":\"painless\"}},\
+             \"upsert\":{{\"n\":1}},\"scripted_upsert\":true}}\n"
+        );
+        let result = process_bulk(&engine, None, &body).await;
+        assert!(result.errors);
+        assert_eq!(result.items[0].status, 400);
+        assert_eq!(get_n(&engine, name, "9").await, None);
+    }
+
+    /// The ES default (`scripted_upsert: false`) still creates the upsert
+    /// body as-is, without running the script over it.
+    #[tokio::test]
+    async fn upsert_without_scripted_upsert_is_created_unscripted() {
+        let name = "issue-3462-upsert-default";
+        let (_dir, engine) = scripted_engine(name);
+        let body = format!(
+            "{{\"update\":{{\"_index\":\"{name}\",\"_id\":\"9\"}}}}\n\
+             {{\"script\":{{\"source\":\"ctx._source.n += 1\",\"lang\":\"painless\"}},\
+             \"upsert\":{{\"n\":1}}}}\n"
+        );
+        let result = process_bulk(&engine, None, &body).await;
+        assert!(!result.errors, "upsert create must not error: {result:?}");
+        assert_eq!(result.items[0].status, 201);
+        assert_eq!(result.items[0].result.as_deref(), Some("created"));
+        assert_eq!(get_n(&engine, name, "9").await, Some(1));
+    }
+
+    /// A scripted update of a missing document with no upsert is a
+    /// per-item 404, as for a plain update.
+    #[tokio::test]
+    async fn scripted_update_of_missing_document_without_upsert_is_404() {
+        let name = "issue-3462-scripted-missing";
+        let (_dir, engine) = scripted_engine(name);
+        let body = format!(
+            "{{\"update\":{{\"_index\":\"{name}\",\"_id\":\"9\"}}}}\n\
+             {{\"script\":{{\"source\":\"ctx._source.n += 1\",\"lang\":\"painless\"}}}}\n"
+        );
+        let result = process_bulk(&engine, None, &body).await;
+        assert!(result.errors);
+        assert_eq!(result.items[0].status, 404);
+    }
+
+    /// An empty script source is a per-item 400, not a noop.
+    #[tokio::test]
+    async fn empty_script_source_is_a_per_item_error() {
+        let name = "issue-3462-empty-script";
+        let (_dir, engine) = scripted_engine(name);
+        let seed = format!("{{\"index\":{{\"_index\":\"{name}\",\"_id\":\"1\"}}}}\n{{\"n\":1}}\n");
+        assert!(!process_bulk(&engine, None, &seed).await.errors);
+        let body = format!(
+            "{{\"update\":{{\"_index\":\"{name}\",\"_id\":\"1\"}}}}\n\
+             {{\"script\":{{\"source\":\"  \",\"lang\":\"painless\"}}}}\n"
+        );
+        let result = process_bulk(&engine, None, &body).await;
+        assert!(result.errors);
+        assert_eq!(result.items[0].status, 400);
+        assert_eq!(get_n(&engine, name, "1").await, Some(1));
+    }
+}
+
+#[cfg(test)]
 mod parse_admission_tests {
     use super::*;
 
@@ -4004,5 +4701,161 @@ mod parse_admission_tests {
             assert_eq!(item.index, "logs");
             assert!(item.error.as_deref().unwrap().contains("circuit breaker"));
         }
+    }
+}
+
+#[cfg(test)]
+mod explicit_id_batch_tests {
+    use super::*;
+    use serde_json::json;
+    use tempfile::TempDir;
+    use xerj_common::config::Config;
+    use xerj_common::types::{EmbeddingConfig, FieldConfig, FieldType, Schema};
+
+    fn engine_with(name: &str, schema: Schema) -> (TempDir, Engine) {
+        let dir = TempDir::new().unwrap();
+        let mut config = Config::default();
+        config.server.data_dir = dir.path().to_string_lossy().into_owned();
+        let engine = Engine::new(config).unwrap();
+        engine.create_index(name, schema).unwrap();
+        (dir, engine)
+    }
+
+    fn statuses(result: &BulkResult) -> Vec<(u16, Option<String>)> {
+        result
+            .items
+            .iter()
+            .map(|item| (item.status, item.result.clone()))
+            .collect()
+    }
+
+    fn created() -> (u16, Option<String>) {
+        (201, Some("created".into()))
+    }
+
+    fn updated() -> (u16, Option<String>) {
+        (200, Some("updated".into()))
+    }
+
+    /// #2427: explicit-id `index` actions were published one
+    /// `index_document` call at a time, each also copying the source into
+    /// the storage memtable. They now go through one turbo batch, which
+    /// keeps only the WAL + FTS representation, while `created`/`updated`
+    /// and `_version` stay exactly what the per-doc path reported.
+    #[tokio::test]
+    async fn explicit_id_index_actions_publish_as_one_batch() {
+        let name = "explicit-id-batch";
+        let (_dir, engine) = engine_with(name, Schema::empty());
+        let body = format!(
+            "{{\"index\":{{\"_index\":\"{name}\",\"_id\":\"a\"}}}}\n{{\"n\":1,\"t\":\"alpha\"}}\n\
+             {{\"index\":{{\"_index\":\"{name}\",\"_id\":\"b\"}}}}\n{{\"n\":2,\"t\":\"beta\"}}\n\
+             {{\"index\":{{\"_index\":\"{name}\",\"_id\":\"a\"}}}}\n{{\"n\":3,\"t\":\"alpha again\"}}\n"
+        );
+        EXPLICIT_ID_BATCHES.with(|count| count.set(0));
+        let result = process_bulk(&engine, None, &body).await;
+        assert!(!result.errors, "{:?}", result.items);
+        assert_eq!(statuses(&result), vec![created(), created(), updated()]);
+        assert_eq!(EXPLICIT_ID_BATCHES.with(|count| count.get()), 1);
+
+        let idx = engine.get_or_create_index(name).unwrap();
+        assert_eq!(
+            idx.resident_memtable_entries(),
+            0,
+            "explicit-id bulk documents were copied into the storage memtable one by one"
+        );
+        assert_eq!(idx.lookup_version("a"), Some(2));
+        assert_eq!(idx.lookup_version("b"), Some(1));
+        let a = idx.get_document("a").await.unwrap().unwrap();
+        assert_eq!(a["n"], json!(3));
+        assert_eq!(a["t"], json!("alpha again"));
+
+        // A tombstone keeps counting; a re-index after delete is "created".
+        let body = format!(
+            "{{\"delete\":{{\"_index\":\"{name}\",\"_id\":\"b\"}}}}\n\
+             {{\"index\":{{\"_index\":\"{name}\",\"_id\":\"a\"}}}}\n{{\"n\":4}}\n"
+        );
+        let result = process_bulk(&engine, None, &body).await;
+        assert!(!result.errors, "{:?}", result.items);
+        assert_eq!(idx.lookup_version("a"), Some(3));
+        assert_eq!(idx.lookup_version("b"), None);
+        let body = format!("{{\"index\":{{\"_index\":\"{name}\",\"_id\":\"b\"}}}}\n{{\"n\":5}}\n");
+        let result = process_bulk(&engine, None, &body).await;
+        assert_eq!(statuses(&result), vec![created()]);
+        assert_eq!(idx.lookup_version("b"), Some(3));
+        let b = idx.get_document("b").await.unwrap().unwrap();
+        assert_eq!(b["n"], json!(5));
+    }
+
+    /// The batch must keep per-document default-format date refusal: one
+    /// bad date fails only its own item.
+    #[tokio::test]
+    async fn explicit_id_batch_keeps_per_item_date_errors() {
+        let name = "explicit-id-batch-dates";
+        let mut schema = Schema::empty();
+        schema.fields.push(FieldConfig::new("ts", FieldType::Date));
+        let (_dir, engine) = engine_with(name, schema);
+        let body = format!(
+            "{{\"index\":{{\"_index\":\"{name}\",\"_id\":\"ok1\"}}}}\n{{\"ts\":\"2024-01-02\"}}\n\
+             {{\"index\":{{\"_index\":\"{name}\",\"_id\":\"bad\"}}}}\n{{\"ts\":\"not a date\"}}\n\
+             {{\"index\":{{\"_index\":\"{name}\",\"_id\":\"ok2\"}}}}\n{{\"ts\":\"2024-01-03T04:05:06Z\"}}\n"
+        );
+        let result = process_bulk(&engine, None, &body).await;
+        assert!(result.errors);
+        assert_eq!(result.items[0].status, 201, "{:?}", result.items);
+        assert_eq!(result.items[1].status, 400, "{:?}", result.items);
+        assert_eq!(result.items[1].id, "bad");
+        assert_eq!(result.items[2].status, 201, "{:?}", result.items);
+        let idx = engine.get_or_create_index(name).unwrap();
+        assert!(idx.get_document("bad").await.unwrap().is_none());
+        assert!(idx.get_document("ok2").await.unwrap().is_some());
+    }
+
+    /// Semantic documents (ingest-memory tracing off) publish their prepared
+    /// sources as one batch too, vectors included.
+    #[tokio::test]
+    async fn semantic_index_actions_publish_as_one_batch() {
+        let name = "explicit-id-batch-semantic";
+        let mut schema = Schema::empty();
+        let mut field = FieldConfig::new("content", FieldType::Text);
+        field.options.dimensions = Some(16);
+        field.options.similarity = Some("cosine".to_string());
+        field.embedding = Some(EmbeddingConfig {
+            endpoint: None,
+            model: None,
+            target_field: Some("content_vector".into()),
+        });
+        schema.fields.push(field);
+        let (_dir, engine) = engine_with(name, schema);
+        engine
+            .put_index_mapping(
+                name,
+                json!({"properties": {"content": {"type": "semantic_text"}}}),
+            )
+            .unwrap();
+        let body = (0..3)
+            .map(|i| {
+                format!(
+                    "{{\"index\":{{\"_index\":\"{name}\",\"_id\":\"{}\"}}}}\n\
+                     {{\"content\":\"semantic document number {i}\"}}\n",
+                    i % 2
+                )
+            })
+            .collect::<String>();
+        EXPLICIT_ID_BATCHES.with(|count| count.set(0));
+        let result = process_bulk(&engine, None, &body).await;
+        assert!(!result.errors, "{:?}", result.items);
+        assert_eq!(statuses(&result), vec![created(), created(), updated()]);
+        assert_eq!(EXPLICIT_ID_BATCHES.with(|count| count.get()), 1);
+        let idx = engine.get_or_create_index(name).unwrap();
+        assert_eq!(idx.resident_memtable_entries(), 0);
+        assert_eq!(idx.lookup_version("0"), Some(2));
+        let doc = idx.get_document("0").await.unwrap().unwrap();
+        assert_eq!(doc["content"], json!("semantic document number 2"));
+        assert!(
+            idx.semantic_vector_fields()
+                .await
+                .contains("content_vector"),
+            "semantic target field missing"
+        );
     }
 }

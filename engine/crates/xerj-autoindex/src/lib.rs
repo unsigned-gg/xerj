@@ -2,7 +2,15 @@
 //! AI-searchable with ZERO configuration. Pure ES-compat HTTP client feature:
 //! it does NOT link xerj-engine, works against any endpoint, and cannot
 //! destabilize the server.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_methods,
+        reason = "unit tests may start std threads; the #1122 rule (engine/clippy.toml) guards the shipped node"
+    )
+)]
 
+pub mod archive;
 pub mod budget;
 pub mod catalog;
 pub mod cli;
@@ -15,15 +23,19 @@ pub mod def;
 pub mod detect;
 pub mod esclient;
 pub mod estimate;
+pub mod eval;
 pub mod extract;
+pub mod facts_rows;
 mod family_junk;
 pub mod feedback;
 pub mod flood;
+pub mod freshness;
 pub mod gain;
 pub mod gate;
 mod generation_catalog;
 #[cfg(test)]
 mod generation_catalog_http_tests;
+pub mod gitref;
 /// `xerj corpus build` — harvested-record corpus packs (recipe → store →
 /// identity → merge → deterministic pack).
 pub mod harvest;
@@ -33,6 +45,7 @@ pub mod infer;
 pub mod init;
 /// `--label`: ingest-time labelling through the node's `/_decide` (#1062).
 pub mod label;
+pub mod map_report;
 pub mod memory_cli;
 pub mod neural_cost;
 pub mod objsource;
@@ -48,23 +61,34 @@ pub mod progress;
 mod reconcile_plan;
 pub mod remove;
 pub mod resources;
+pub mod sdd;
 pub mod search;
+pub mod search_hints;
+mod session_memory;
 pub mod sessions;
+pub mod skills;
 pub mod sniff;
 pub mod source;
+pub mod sources;
+mod stage;
 pub mod staleness;
 pub mod state;
+pub mod status_cli;
 mod sync;
 mod sync_executor;
+#[cfg(test)]
+mod test_loopback;
 pub mod walk;
 pub mod watch;
+pub mod worktree;
 pub mod xc;
+pub mod zero_hits;
 
 use anyhow::{Context, Result};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::io::{BufRead, BufReader, Seek, Write};
+use std::io::{BufRead, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
@@ -1069,7 +1093,7 @@ fn project_reconcile_plan(
         inventory.files.len() as u64,
         inventory.files.iter().map(|file| file.size).sum(),
     );
-    let stub_matcher = StubMatcher::compile(&cfg.stub_globs).expect("validated at startup");
+    let stub_matcher = stub_matcher(cfg).expect("validated at startup");
     let scans: Vec<FileScan> = crate::pool::install(|| {
         use rayon::prelude::*;
         inventory
@@ -1128,6 +1152,51 @@ fn project_reconcile_plan(
     reconcile_plan::reconcile_plan(inventory, base_plan, scans, cfg.sample, &rebuild)
 }
 
+/// The command a record-count abort tells the operator to run (#2669).
+///
+/// A resume re-checks the same live indices, and `--fresh` is refused once a
+/// durable generation exists, so the repair is `autoindex remove` for this
+/// folder (its indices, catalog rows and resume journal), then the same
+/// command again. `--url` and `--state-dir` are carried only when the run set
+/// them, since `remove` derives the default journal from root, URL and prefix
+/// exactly as this run did. Credentials are never printed.
+fn record_count_repair_command(cfg: &IndexCfg, root: &str, state_dir: &Path) -> String {
+    let mut argv = vec![
+        "xerj".to_owned(),
+        "autoindex".to_owned(),
+        "remove".to_owned(),
+        "--prefix".to_owned(),
+        cfg.prefix.clone(),
+        "--root".to_owned(),
+        root.to_owned(),
+    ];
+    if cfg.url != cli::DEFAULT_URL {
+        argv.push("--url".to_owned());
+        argv.push(cfg.url.clone());
+    }
+    if cfg.state_dir.is_some() {
+        argv.push("--state-dir".to_owned());
+        argv.push(state_dir.to_string_lossy().into_owned());
+    }
+    argv.push("--yes".to_owned());
+    argv.iter()
+        .map(|arg| quote_shell(arg))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The sentence a record-count abort ends with (#2669). A `--watch` session
+/// survives the abort and retries on the next change, so it is stopped first:
+/// a pass started mid-remove would recreate the journal and indices.
+fn record_count_repair_advice(cfg: &IndexCfg, root: &str, state_dir: &Path) -> String {
+    let command = record_count_repair_command(cfg, root, state_dir);
+    if cfg.watch {
+        format!("Stop this watcher, run `{command}`, then start it again")
+    } else {
+        format!("To rebuild them, run `{command}`, then rerun this command")
+    }
+}
+
 /// The command a per-file schema refusal tells the operator to run.
 ///
 /// A new `--state-dir` and a new `--prefix` are both required: the watcher's
@@ -1147,6 +1216,35 @@ fn incremental_schema_rebuild_command(cfg: &IndexCfg, state_dir: &Path) -> Strin
 
 /// Shell-quote one argv element. Safe characters are the same set
 /// `catalog::shell_quote` uses; that helper is private to its module.
+/// Split a command [`quote_shell`] joined back into its arguments, so a test
+/// can read printed advice through `cli::parse`.
+#[cfg(test)]
+fn shell_words(command: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quoted = false;
+    let mut chars = command.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => quoted = !quoted,
+            '\\' if !quoted && chars.peek() == Some(&'\'') => {
+                chars.next();
+                word.push('\'');
+            }
+            ' ' if !quoted => {
+                if !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+            }
+            c => word.push(c),
+        }
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    words
+}
+
 fn quote_shell(s: &str) -> String {
     if s.is_empty() {
         return "''".to_string();
@@ -1501,7 +1599,7 @@ pub(crate) fn is_stale_resume_skip(junk: &JunkFile) -> bool {
 /// note still lists up to [`REFUSAL_LIST_CAP`].
 const STALE_RESUME_SUMMARY_CAP: usize = 5;
 
-/// Recovery sentence shared by the `ok:` headline, the path list, and the JSON field.
+/// Recovery sentence shared by the headline, the path list, and the JSON field.
 ///
 /// One sentence, so the summary that names the paths also says `--fresh`
 /// right there (#2372).
@@ -1526,7 +1624,7 @@ fn stale_resume_appeared_paths(junk: &[&JunkFile]) -> Vec<String> {
 
 /// Human lines for the stale-resume-plan summary.
 ///
-/// The `ok:` headline stays one line. These sit under it and name the files,
+/// The headline stays one line. These sit under it and name the files,
 /// because a count alone sent an agent back to `--help` to find out what was
 /// skipped (#2372). Empty when nothing appeared, so a clean run's summary is
 /// unchanged.
@@ -1774,7 +1872,10 @@ fn generated_exit_code(summary: &Value) -> i32 {
 /// mentioned the exit code at all. A finished run leads with one line that
 /// starts `ok:` and names the exit code in words; exit 3 also says what was
 /// recorded and where to look, so junk stays visible. A family-wide PDF
-/// worker startup failure (#2336) leads with `not ok:` and exit 1.
+/// worker startup failure (#2336) leads with `not ok:` and exit 1. So does an
+/// index that does not cover the folder because a stale resume plan skipped
+/// files (#2411): exit 3, `ok=false`, and the line says the skipped files are
+/// not searchable.
 pub(crate) fn outcome_headline(
     code: i32,
     junk_files: u64,
@@ -1796,9 +1897,14 @@ pub(crate) fn outcome_headline(
     }
     if stale_plan_files > 0 {
         let files = estimate::count_phrase(stale_plan_files, "file", "files");
+        // #2411: `not ok:`, not `ok:`. The run finished and exit 3 is not an
+        // error, but the index does not cover the folder, and the `ok:` prefix
+        // was read as "this folder is searchable" by a caller that then saw
+        // four of its five files missing from results.
         let mut line = format!(
-            "ok: indexed and searchable — exit 3 ({STALE_RESUME_PLAN_REASON}): {files} skipped \
-             because the resumed plan is stale and were not indexed. {STALE_RESUME_SUMMARY_ACTION}"
+            "not ok: the index does not cover this folder — exit 3 \
+             ({STALE_RESUME_PLAN_REASON}): {files} skipped because the resumed plan is stale and \
+             were not indexed, so they are not searchable. {STALE_RESUME_SUMMARY_ACTION}"
         );
         if junk_files > 0 || junk_records > 0 {
             let mut recorded = Vec::new();
@@ -2146,6 +2252,9 @@ fn quarantine_changed_source(
     plan.files.remove(&key);
     plan.duplicate_files
         .retain(|alias| alias.file_key != key && plan.files.contains_key(&alias.file_key));
+    // Reconciliation may already have rejected this content. Quarantine is
+    // its new status, not a second catalog document under the same file key.
+    plan.junk_files.retain(|junk| junk.file_key != key);
     let error = anyhow::anyhow!("{detail}");
     plan.junk_files.push(changed_during_run_junk(
         &key, &file.rel, &format, file.size, &error,
@@ -2210,6 +2319,32 @@ fn begin_non_graph_generation(
         .map(|_| sync_executor::open_committed_snapshot(state_dir, &base))
         .transpose()?;
     let chunker_identity = prepared_records_identity(cfg)?;
+    // #2807: read the embedding identity before sealing, so preparation can
+    // size each record with the vectors the server will add. The same
+    // identity is pinned after the seal.
+    let semantic = plan
+        .datasets
+        .iter()
+        .any(|dataset| dataset.semantic_field.is_some());
+    let embedding_identity = if semantic {
+        let identity = es
+            .embedding_execution_identity()
+            .context("generation cutover could not pin the server embedding execution identity")?;
+        anyhow::ensure!(
+            identity.resumable,
+            "generation cutover requires a resumable embedding execution identity: {}",
+            identity
+                .non_resumable_reason
+                .as_deref()
+                .unwrap_or("the server did not provide an immutable identity")
+        );
+        Some(identity)
+    } else {
+        None
+    };
+    let vector_dims = embedding_identity
+        .as_ref()
+        .and_then(|identity| identity.dimensions);
     let (snapshot, mut groups) = {
         let mut prepared = None;
         let mut groups_out = None;
@@ -2278,6 +2413,7 @@ fn begin_non_graph_generation(
                 prior_snapshot.as_ref(),
                 &chunker_identity,
                 labeler,
+                vector_dims,
             ) {
                 Ok(snapshot) => {
                     prepared = Some(snapshot);
@@ -2326,22 +2462,7 @@ fn begin_non_graph_generation(
         .filter_map(|f| plan.files.get(&f.content_id).map(|a| a.rel.clone()))
         .collect();
     note_truncated_files(pr, &truncated);
-    let semantic = plan
-        .datasets
-        .iter()
-        .any(|dataset| dataset.semantic_field.is_some());
-    let identity = if semantic {
-        let identity = es
-            .embedding_execution_identity()
-            .context("generation cutover could not pin the server embedding execution identity")?;
-        anyhow::ensure!(
-            identity.resumable,
-            "generation cutover requires a resumable embedding execution identity: {}",
-            identity
-                .non_resumable_reason
-                .as_deref()
-                .unwrap_or("the server did not provide an immutable identity")
-        );
+    let identity = if let Some(identity) = embedding_identity {
         journal.pin_embedding_identity(
             &identity.identity_sha256,
             identity.resumable,
@@ -2540,10 +2661,12 @@ pub fn run_cli() -> i32 {
             return 0;
         }
         Cmd::Index(cfg) => run_index(*cfg),
+        Cmd::Skills(cfg) => skills::run(*cfg),
         Cmd::Map(cfg) => run_map(cfg),
         Cmd::Status(cfg) => run_status(cfg),
         Cmd::Remove(cfg) => run_remove(cfg),
         Cmd::Watch(cfg) => objwatch::run::run(*cfg),
+        Cmd::Facts(cfg) => facts_rows::run(*cfg),
     };
     match res {
         Ok(code) => code,
@@ -2564,22 +2687,30 @@ pub fn run_cli() -> i32 {
 /// [`run_with_options`]; a folder named the same way is still indexed.
 const CORPUS_MANIFEST_REL: &str = "corpus.json";
 
-/// Drop walk entries whose root-relative path is in `exclude`. An empty list
-/// returns the walk unchanged, so this is not a global skip of that filename.
+/// Drop walk entries whose root-relative path is in `exclude`, and every
+/// entry the `--exclude <glob>` patterns match (#2483). Both empty returns the
+/// walk unchanged, so neither is a global skip of a filename.
+///
+/// The filter runs after the walk rather than inside it because the walker has
+/// no notion of a user glob — ignore rules reach it as parsed ignore files —
+/// and because `--walk-only`'s per-folder summary is built from the filtered
+/// list, so both exclusion routes drop a path the same way.
 fn without_excluded_rels(
     files: Vec<walk::FileEntry>,
     exclude: &[String],
-) -> (Vec<walk::FileEntry>, usize) {
-    if exclude.is_empty() {
-        return (files, 0);
+    globs: &[String],
+) -> Result<(Vec<walk::FileEntry>, usize)> {
+    if exclude.is_empty() && globs.is_empty() {
+        return Ok((files, 0));
     }
+    let matcher = GlobMatcher::compile(globs, "--exclude")?;
     let before = files.len();
     let kept: Vec<walk::FileEntry> = files
         .into_iter()
-        .filter(|file| !exclude.contains(&file.rel))
+        .filter(|file| !exclude.contains(&file.rel) && !matcher.matches(&file.rel))
         .collect();
     let dropped = before - kept.len();
-    (kept, dropped)
+    Ok((kept, dropped))
 }
 
 /// Extensions that are DATA in a cloned reference repo, not reference material
@@ -2846,7 +2977,8 @@ mod exclude_rels_tests {
             entry("src/lib.rs"),
             entry("vendor/corpus.json"),
         ];
-        let (kept, dropped) = without_excluded_rels(files, &[CORPUS_MANIFEST_REL.to_string()]);
+        let (kept, dropped) =
+            without_excluded_rels(files, &[CORPUS_MANIFEST_REL.to_string()], &[]).unwrap();
         assert_eq!(dropped, 1);
         let rels: Vec<&str> = kept.iter().map(|file| file.rel.as_str()).collect();
         assert_eq!(rels, ["src/lib.rs", "vendor/corpus.json"]);
@@ -2855,9 +2987,72 @@ mod exclude_rels_tests {
     #[test]
     fn an_empty_exclusion_list_keeps_a_root_corpus_json() {
         let files = vec![entry("corpus.json"), entry("README.md")];
-        let (kept, dropped) = without_excluded_rels(files, &[]);
+        let (kept, dropped) = without_excluded_rels(files, &[], &[]).unwrap();
         assert_eq!(dropped, 0);
         assert_eq!(kept.len(), 2);
+    }
+
+    /// #2483: `--exclude <glob>` leaves a generated tree out of the index
+    /// without deleting it or editing an ignore file. A pattern with `/` is
+    /// anchored at the root, so `gen/**` takes the whole folder and nothing
+    /// that merely ends in the same name elsewhere.
+    #[test]
+    fn an_exclude_glob_drops_a_whole_subtree_and_counts_it() {
+        let files = vec![
+            entry("src/main.rs"),
+            entry("gen/deep/generated.java"),
+            entry("gen/notes.md"),
+            entry("vendor/gen/kept.md"),
+        ];
+        let (kept, dropped) = without_excluded_rels(files, &[], &["gen/**".to_string()]).unwrap();
+        assert_eq!(dropped, 2);
+        let rels: Vec<&str> = kept.iter().map(|file| file.rel.as_str()).collect();
+        assert_eq!(rels, ["src/main.rs", "vendor/gen/kept.md"]);
+    }
+
+    /// A pattern without `/` is a NAME pattern and matches at any depth, the
+    /// same rule `--stub` follows — so one flag can clear build droppings from
+    /// every folder without listing each one.
+    #[test]
+    fn a_bare_exclude_glob_matches_the_name_at_any_depth() {
+        let files = vec![
+            entry("app.log"),
+            entry("logs/app.log"),
+            entry("deep/nested/trace.log"),
+            entry("app.log.md"),
+        ];
+        let (kept, dropped) = without_excluded_rels(files, &[], &["*.log".to_string()]).unwrap();
+        assert_eq!(dropped, 3);
+        let rels: Vec<&str> = kept.iter().map(|file| file.rel.as_str()).collect();
+        assert_eq!(rels, ["app.log.md"]);
+    }
+
+    /// Both exclusion routes apply in one pass: the exact-rel list
+    /// `corpus index` uses for `corpus.json` and the user's globs.
+    #[test]
+    fn an_exclude_glob_composes_with_an_exact_exclusion() {
+        let files = vec![entry("corpus.json"), entry("gen/x.rs"), entry("src/lib.rs")];
+        let (kept, dropped) = without_excluded_rels(
+            files,
+            &[CORPUS_MANIFEST_REL.to_string()],
+            &["gen/**".to_string()],
+        )
+        .unwrap();
+        assert_eq!(dropped, 2);
+        let rels: Vec<&str> = kept.iter().map(|file| file.rel.as_str()).collect();
+        assert_eq!(rels, ["src/lib.rs"]);
+    }
+
+    /// A pattern over the length limit is reported against `--exclude`, so a
+    /// rejected glob names the flag to fix instead of surfacing a
+    /// regex-internal error.
+    #[test]
+    fn an_over_long_exclude_glob_names_the_flag() {
+        let msg = without_excluded_rels(vec![], &[], &["?".repeat(MAX_GLOB_LEN + 1)])
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("--exclude"), "{msg}");
+        assert!(msg.contains(&MAX_GLOB_LEN.to_string()), "{msg}");
     }
 }
 
@@ -3366,6 +3561,17 @@ fn record_bulk_outcome(
 
 // ─── phase-B bulk coalescing (#1147) ─────────────────────────────────────
 
+/// One flushed bulk: the body, the tokens with records in it, and the
+/// token behind each `_id`.
+type PipeJob = (Vec<u8>, Vec<u64>, HashMap<String, u64>);
+
+/// The `_id` an NDJSON bulk action line names, if any.
+fn bulk_action_id(action: &[u8]) -> Option<String> {
+    let value: Value = serde_json::from_slice(action).ok()?;
+    let op = value.as_object()?.values().next()?;
+    op.get("_id")?.as_str().map(str::to_owned)
+}
+
 /// Shared mutable state of [`BulkPipe`]. One lock covers the buffer and the
 /// per-token bookkeeping so a flush is atomic against submissions.
 #[derive(Default)]
@@ -3377,6 +3583,19 @@ struct PipeState {
     /// Tokens with bytes in `buf`, in submission order. A token appears once
     /// even across several chunk submissions (one file larger than the cut).
     pending: Vec<u64>,
+    /// The token that submitted each `_id` in `buf`, so a refused item is
+    /// charged to its own file rather than to every file in the bulk (#2807).
+    owners: HashMap<String, u64>,
+    /// Tokens whose every refused record was over the server's per-document
+    /// byte limit, with the server's reason. A retry cannot clear that, so the
+    /// file is set aside instead of failing the run (#2807).
+    too_large: HashMap<u64, String>,
+    /// Tokens that also failed for any other reason. Never set aside: one
+    /// refusal a rerun could clear is enough to fail the run instead.
+    other_refusal: HashSet<u64>,
+    /// Bulks in flight per token, so a set-aside purge waits for the file's
+    /// last records to land before deleting them.
+    in_flight_tokens: HashMap<u64, usize>,
     /// Terminal result per token, observed (and removed) by the token's
     /// owner in [`BulkPipe::settle`].
     done: std::collections::HashMap<u64, Result<(), String>>,
@@ -3389,9 +3608,10 @@ struct PipeState {
     /// Workers that may still call [`BulkPipe::submit`]. Decremented by
     /// [`BulkPipe::retire`] as each worker drains its queue.
     live_workers: usize,
-    /// Live workers currently parked inside `settle` (or waiting for an
-    /// in-flight slot in `submit`). `live == parked` is the "no more bytes
-    /// are coming" signal that flushes a residual buffer.
+    /// Live workers currently parked inside `settle`, or inside `submit`
+    /// waiting for an in-flight slot or for the bulk carrying their chunk to
+    /// land (that worker submits again once it does). `live == parked` is
+    /// the "no more bytes are coming" signal that flushes a residual buffer.
     parked_workers: usize,
     /// Bulk bodies currently on the wire. Capped at [`MAX_IN_FLIGHT`].
     in_flight: usize,
@@ -3434,10 +3654,11 @@ const MAX_IN_FLIGHT: usize = 8;
 /// The pipe lock is NOT held across the wire: a flush detaches the buffer as
 /// a job, drops the lock, sends, and resolves tokens on return, so up to
 /// [`MAX_IN_FLIGHT`] bulks are on the wire at once. Per-file order still
-/// holds — a file's cut chunks are sent synchronously by its own worker
-/// inside `submit`, so any later job carrying its tail ships after those
-/// completed; files interleave arbitrarily, exactly as the 32 parallel
-/// per-file buffers always did.
+/// holds: a file's cut chunk has landed before its worker's `submit`
+/// returns (sent by that worker, or by another that took the buffer while
+/// it was parked on a full wire), so any later job carrying its tail ships
+/// after those completed; files interleave arbitrarily, exactly as the 32
+/// parallel per-file buffers always did.
 ///
 /// Durability semantics are the per-file code's, unchanged: a token settles
 /// `Ok` only after EVERY bulk carrying its records was accepted (server_errors
@@ -3454,7 +3675,6 @@ struct BulkPipe<'a, F> {
     bulk_cut: usize,
     doc_cap: usize,
     rejected_records: &'a AtomicU64,
-    bulk_errors: &'a Mutex<Vec<String>>,
     state: Mutex<PipeState>,
     ready: Condvar,
 }
@@ -3468,7 +3688,6 @@ where
         bulk_cut: usize,
         doc_cap: usize,
         rejected_records: &'a AtomicU64,
-        bulk_errors: &'a Mutex<Vec<String>>,
         workers: usize,
     ) -> Self {
         Self {
@@ -3476,7 +3695,6 @@ where
             bulk_cut: bulk_cut.max(1),
             doc_cap: doc_cap.max(1),
             rejected_records,
-            bulk_errors,
             state: Mutex::new(PipeState {
                 live_workers: workers,
                 ..PipeState::default()
@@ -3516,17 +3734,59 @@ where
         if !st.pending.contains(&token) {
             st.pending.push(token);
         }
+        for action in bytes.split(|b| *b == b'\n').step_by(2) {
+            if let Some(id) = bulk_action_id(action) {
+                st.owners.insert(id, token);
+            }
+        }
         st.buf.extend_from_slice(&bytes);
         st.docs += docs;
         if st.buf.len() < self.bulk_cut && st.docs < self.doc_cap {
             return;
         }
-        // Cut crossed: ship inline. If every wire slot is busy, park until a
-        // delivery frees one — backpressure, exactly like the per-file code
-        // blocking inside its own bulk send.
-        let job = loop {
-            if let Some(job) = self.take_job(&mut st) {
-                break job;
+        // Cut crossed: ship inline, and return only once these bytes have
+        // landed. If every wire slot is busy, park until a delivery frees
+        // one: backpressure, exactly like the per-file code blocking inside
+        // its own bulk send. If another worker ships the buffer meanwhile,
+        // these bytes with it, that job was this worker's flush. Waiting for
+        // a job of its own instead parked on an empty buffer for good
+        // (#2841), and shipping someone else's bytes in its place returned
+        // while this worker's own chunk was still on the wire.
+        self.quiesce_locked(st, token);
+    }
+
+    /// The server's reason when this token failed only on records over the
+    /// per-document byte limit. Taken once, by the file's own worker.
+    fn take_too_large(&self, token: u64) -> Option<String> {
+        self.lock().too_large.remove(&token)
+    }
+
+    /// Block until no bulk holding this file's records is buffered or in
+    /// flight, shipping the buffer while they are still in it. `submit`
+    /// flushes through this. A failed token settles at its first refusal,
+    /// while its later chunks may still be on the wire; a purge before they
+    /// land would leave a junk file half searchable.
+    fn quiesce(&self, token: u64) {
+        self.quiesce_locked(self.lock(), token);
+    }
+
+    /// [`Self::quiesce`] under a lock the caller already holds, so `submit`
+    /// ships the buffer it just crossed the cut with before any other
+    /// worker can add to it.
+    fn quiesce_locked<'s>(&'s self, mut st: std::sync::MutexGuard<'s, PipeState>, token: u64) {
+        loop {
+            let buffered = st.pending.contains(&token);
+            if !buffered && !st.in_flight_tokens.contains_key(&token) {
+                return;
+            }
+            if buffered {
+                if let Some(job) = self.take_job(&mut st) {
+                    drop(st);
+                    let outcome = (self.send)(job.0);
+                    self.deliver(job.1, job.2, outcome);
+                    st = self.lock();
+                    continue;
+                }
             }
             st.parked_workers += 1;
             let (guard, _) = self
@@ -3535,10 +3795,7 @@ where
                 .unwrap_or_else(|p| p.into_inner());
             st = guard;
             st.parked_workers -= 1;
-        };
-        drop(st);
-        let outcome = (self.send)(job.0);
-        self.deliver(job.1, outcome);
+        }
     }
 
     /// Whether any bulk carrying this file's records has failed. The drain
@@ -3570,7 +3827,7 @@ where
                 if let Some(job) = self.take_job(&mut st) {
                     drop(st);
                     let outcome = (self.send)(job.0);
-                    self.deliver(job.1, outcome);
+                    self.deliver(job.1, job.2, outcome);
                     st = self.lock();
                     continue;
                 }
@@ -3610,7 +3867,7 @@ where
             if let Some(job) = self.take_job(&mut st) {
                 drop(st);
                 let outcome = (self.send)(job.0);
-                self.deliver(job.1, outcome);
+                self.deliver(job.1, job.2, outcome);
                 st = self.lock();
                 continue;
             }
@@ -3628,22 +3885,42 @@ where
 
     /// Detach the buffer as a send job if a wire slot is free. Called with
     /// the lock held; the caller drops the lock before sending.
-    fn take_job(&self, st: &mut PipeState) -> Option<(Vec<u8>, Vec<u64>)> {
+    fn take_job(&self, st: &mut PipeState) -> Option<PipeJob> {
         if st.buf.is_empty() || st.in_flight >= MAX_IN_FLIGHT {
             return None;
         }
         st.in_flight += 1;
         st.docs = 0;
-        Some((std::mem::take(&mut st.buf), std::mem::take(&mut st.pending)))
+        for t in &st.pending {
+            *st.in_flight_tokens.entry(*t).or_default() += 1;
+        }
+        Some((
+            std::mem::take(&mut st.buf),
+            std::mem::take(&mut st.pending),
+            std::mem::take(&mut st.owners),
+        ))
     }
 
     /// Resolve a completed job: reclaim the wire slot, settle every token it
     /// carried, wake the parked. Same outcome handling as
     /// `record_bulk_outcome`, resolved per token instead of through the
     /// caller's `send_err`.
-    fn deliver(&self, tokens: Vec<u64>, outcome: anyhow::Result<crate::esclient::BulkOutcome>) {
+    fn deliver(
+        &self,
+        tokens: Vec<u64>,
+        owners: HashMap<String, u64>,
+        outcome: anyhow::Result<crate::esclient::BulkOutcome>,
+    ) {
         let mut st = self.lock();
         st.in_flight = st.in_flight.saturating_sub(1);
+        for t in &tokens {
+            if let Some(n) = st.in_flight_tokens.get_mut(t) {
+                *n -= 1;
+                if *n == 0 {
+                    st.in_flight_tokens.remove(t);
+                }
+            }
+        }
         match outcome {
             Ok(outcome) => {
                 if outcome.server_errors > 0 {
@@ -3656,19 +3933,73 @@ where
                     );
                     for t in &tokens {
                         st.failed.insert(*t);
+                        st.other_refusal.insert(*t);
+                        st.too_large.remove(t);
                         st.done.insert(*t, Err(msg.clone()));
                     }
-                } else {
-                    if outcome.item_errors > 0 {
-                        self.rejected_records
-                            .fetch_add(outcome.item_errors, Ordering::Relaxed);
-                        if let Some(error) = outcome.first_error {
-                            let mut errors = self.bulk_errors.lock().unwrap();
-                            if errors.len() < 5 {
-                                errors.push(error);
+                } else if outcome.item_errors > 0 {
+                    // Charge each refused record to the file whose `_id` it
+                    // carried: that file is not journaled, so the rerun the
+                    // abort asks for re-sends it, and the files whose records
+                    // were all accepted settle Ok. A refusal without a known
+                    // `_id` fails every file in the bulk. Settling all of them
+                    // Ok journaled a file past a record never stored (#2807).
+                    let mut refused: HashMap<u64, Vec<String>> = HashMap::new();
+                    let mut too_large: HashMap<u64, (bool, String)> = HashMap::new();
+                    let mut unowned = outcome.refused.len() as u64 != outcome.item_errors;
+                    for item in &outcome.refused {
+                        match item.id.as_ref().and_then(|id| owners.get(id)) {
+                            Some(token) => {
+                                refused.entry(*token).or_default().push(item.error.clone());
+                                let entry = too_large
+                                    .entry(*token)
+                                    .or_insert_with(|| (true, item.error.clone()));
+                                entry.0 &= item.too_large;
                             }
+                            None => unowned = true,
                         }
                     }
+                    // A file set aside for size is junk, not a backend
+                    // rejection, so it is not counted as one.
+                    let mut set_aside = 0u64;
+                    for (t, (all_too_large, reason)) in too_large {
+                        if all_too_large && !unowned && !st.other_refusal.contains(&t) {
+                            set_aside += refused.get(&t).map_or(0, |e| e.len() as u64);
+                            st.too_large.insert(t, reason);
+                        } else {
+                            st.other_refusal.insert(t);
+                            st.too_large.remove(&t);
+                        }
+                    }
+                    self.rejected_records
+                        .fetch_add(outcome.item_errors - set_aside, Ordering::Relaxed);
+                    for t in &tokens {
+                        let errors = refused.get(t);
+                        if unowned || errors.is_some() {
+                            let msg = match errors {
+                                Some(errors) => format!(
+                                    "the backend refused {} of this file's record(s): {}",
+                                    errors.len(),
+                                    errors[0]
+                                ),
+                                None => format!(
+                                    "the backend refused {} record(s) in the bulk carrying \
+                                     this file: {}",
+                                    outcome.item_errors,
+                                    outcome.first_error.as_deref().unwrap_or("no reason given")
+                                ),
+                            };
+                            if unowned {
+                                st.other_refusal.insert(*t);
+                                st.too_large.remove(t);
+                            }
+                            st.failed.insert(*t);
+                            st.done.insert(*t, Err(msg));
+                        } else if !st.failed.contains(t) {
+                            st.done.insert(*t, Ok(()));
+                        }
+                    }
+                } else {
                     for t in &tokens {
                         if !st.failed.contains(t) {
                             st.done.insert(*t, Ok(()));
@@ -3680,6 +4011,8 @@ where
                 let msg = format!("{error:#}");
                 for t in &tokens {
                     st.failed.insert(*t);
+                    st.other_refusal.insert(*t);
+                    st.too_large.remove(t);
                     st.done.insert(*t, Err(msg.clone()));
                 }
             }
@@ -3735,27 +4068,28 @@ fn section_label(locator: &str) -> Option<String> {
     (digits(page) && digits(sec)).then(|| format!("page {page} section {sec}"))
 }
 
-// ─── --stub glob matcher ──────────────────────────────────────────────────
+// ─── glob matchers (`--stub`, `--exclude`) ────────────────────────────────
 
-/// Longest accepted `--stub` glob. Far beyond any pattern a person types,
-/// and far below the length at which the compiled regex hits its size limit.
-const MAX_STUB_GLOB_LEN: usize = 4096;
+/// Longest accepted glob. Far beyond any pattern a person types, and far
+/// below the length at which the compiled regex hits its size limit.
+const MAX_GLOB_LEN: usize = 4096;
 
-/// Compiled `--stub <glob>` patterns. A matching file is indexed as ONE
-/// name-card record (`Family::Stub`) and its contents are never opened —
-/// the owner's way of saying "this data blob should be referenceable but
-/// not parsed" without the engine hardcoding per-corpus rules.
+/// Compiled glob patterns for one flag. `--stub` uses it to decide which
+/// files become name cards; `--exclude` uses it to leave paths out of the
+/// walk's inventory entirely (#2483).
 ///
 /// Glob semantics (gitignore-flavored): `**` crosses `/`, `*` and `?` do
 /// not; a pattern without `/` matches against the file NAME anywhere in the
 /// tree, a pattern with `/` matches the full root-relative path.
-pub struct StubMatcher {
+pub struct GlobMatcher {
     by_name: Vec<regex::Regex>,
     by_path: Vec<regex::Regex>,
 }
 
-impl StubMatcher {
-    pub fn compile(globs: &[String]) -> Result<Self> {
+impl GlobMatcher {
+    /// `flag` names the option the patterns came from, so a rejected pattern
+    /// says which one to fix.
+    pub fn compile(globs: &[String], flag: &str) -> Result<Self> {
         let mut by_name = Vec::new();
         let mut by_path = Vec::new();
         for g in globs {
@@ -3765,15 +4099,15 @@ impl StubMatcher {
             // `**` (→ `.*`) reach at ~10^5 characters. Caught here by length
             // so the message names the flag and the cause instead of
             // surfacing a regex-internal "compiled regex exceeds size limit".
-            if g.len() > MAX_STUB_GLOB_LEN {
+            if g.len() > MAX_GLOB_LEN {
                 anyhow::bail!(
-                    "--stub {}…: pattern is {} characters (limit {MAX_STUB_GLOB_LEN})",
+                    "{flag} {}…: pattern is {} characters (limit {MAX_GLOB_LEN})",
                     g.chars().take(40).collect::<String>(),
                     g.len()
                 );
             }
             let re = regex::Regex::new(&glob_to_regex(g))
-                .with_context(|| format!("--stub {g}: invalid pattern"))?;
+                .with_context(|| format!("{flag} {g}: invalid pattern"))?;
             if g.contains('/') {
                 by_path.push(re);
             } else {
@@ -3798,6 +4132,29 @@ impl StubMatcher {
         let name = rel.rsplit('/').next().unwrap_or(rel);
         self.by_name.iter().any(|re| re.is_match(name))
     }
+}
+
+/// The `--stub` matcher a run plans, reconciles and indexes with.
+///
+/// The operator's `--stub` globs, plus — unless `--no-default-stubs` — the
+/// lockfile names in [`order::GENERATED_FILES`] (#2439). Before this a
+/// lockfile was only queued last (`Band::Vendored`) and then parsed in full:
+/// `waiting_on=package-lock.json(410.5KB)` held `phase=index` at 10% until
+/// the 180 s deadline ended the run, and `--stub package-lock.json` was the
+/// reporter's workaround. The names have no `/`, so they match at any depth
+/// (a monorepo keeps one lockfile per package). The seed is added here rather
+/// than to `cfg.stub_globs` so `legacy_rebuild_argv` still writes back only
+/// the globs the operator typed.
+pub(crate) fn stub_matcher(cfg: &IndexCfg) -> Result<GlobMatcher> {
+    let mut globs = cfg.stub_globs.clone();
+    if cfg.default_stubs {
+        globs.extend(
+            order::GENERATED_FILES
+                .iter()
+                .map(|name| (*name).to_string()),
+        );
+    }
+    GlobMatcher::compile(&globs, "--stub")
 }
 
 fn glob_to_regex(glob: &str) -> String {
@@ -3835,7 +4192,7 @@ fn glob_to_regex(glob: &str) -> String {
 /// only output is a name card, so taking the name from the content path would
 /// title every stub after a blob ordinal — the #294 failure class that
 /// `Sniffed::logical_name` exists to prevent.
-fn stub_sniffed(logical_path: &Path) -> Sniffed {
+pub(crate) fn stub_sniffed(logical_path: &Path) -> Sniffed {
     Sniffed {
         family: Family::Stub,
         gzip: false,
@@ -3848,10 +4205,56 @@ fn stub_sniffed(logical_path: &Path) -> Sniffed {
 
 #[cfg(test)]
 mod stub_matcher_tests {
-    use super::StubMatcher;
+    use super::GlobMatcher;
 
-    fn m(globs: &[&str]) -> StubMatcher {
-        StubMatcher::compile(&globs.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap()
+    fn cfg(extra: &[&str]) -> super::IndexCfg {
+        let mut argv = vec!["data".to_string()];
+        argv.extend(extra.iter().map(|s| s.to_string()));
+        match super::cli::parse(argv).unwrap() {
+            super::cli::Cmd::Index(cfg) => *cfg,
+            other => panic!("expected index config, got {other:?}"),
+        }
+    }
+
+    /// #2439: every lockfile name is stubbed with no flag, at any depth.
+    #[test]
+    fn lockfiles_are_stubbed_by_default() {
+        let s = super::stub_matcher(&cfg(&[])).unwrap();
+        for name in crate::order::GENERATED_FILES {
+            assert!(s.matches(name), "{name} must be stubbed by default");
+            assert!(
+                s.matches(&format!("packages/web/{name}")),
+                "{name} must be stubbed below the root too"
+            );
+        }
+        assert!(!s.matches("src/main.rs"));
+        assert!(!s.matches("package.json"), "the manifest is not a lockfile");
+        assert!(!s.matches("docs/package-lock.json.md"));
+    }
+
+    #[test]
+    fn no_default_stubs_extracts_lockfiles_in_full() {
+        let s = super::stub_matcher(&cfg(&["--no-default-stubs"])).unwrap();
+        assert!(s.is_empty(), "no operator glob and no seed");
+        assert!(!s.matches("package-lock.json"));
+    }
+
+    #[test]
+    fn an_operator_glob_adds_to_the_lockfile_seed() {
+        let s = super::stub_matcher(&cfg(&["--stub", "*.bvh"])).unwrap();
+        assert!(s.matches("motion/walk.bvh"));
+        assert!(s.matches("Cargo.lock"));
+        let only = super::stub_matcher(&cfg(&["--stub", "*.bvh", "--no-default-stubs"])).unwrap();
+        assert!(only.matches("motion/walk.bvh"));
+        assert!(!only.matches("Cargo.lock"));
+    }
+
+    fn m(globs: &[&str]) -> GlobMatcher {
+        GlobMatcher::compile(
+            &globs.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            "--stub",
+        )
+        .unwrap()
     }
 
     #[test]
@@ -3889,13 +4292,13 @@ mod stub_matcher_tests {
         // The old body asserted only that a VALID pattern compiles, so it
         // never tested its own name and would have passed against a `compile`
         // that could not fail at all.
-        let msg = match StubMatcher::compile(&["?".repeat(super::MAX_STUB_GLOB_LEN + 1)]) {
+        let msg = match GlobMatcher::compile(&["?".repeat(super::MAX_GLOB_LEN + 1)], "--stub") {
             Ok(_) => panic!("an over-long pattern must be refused"),
             Err(e) => e.to_string(),
         };
         assert!(msg.contains("--stub"), "message must name the flag: {msg}");
         assert!(
-            msg.contains(&super::MAX_STUB_GLOB_LEN.to_string()),
+            msg.contains(&super::MAX_GLOB_LEN.to_string()),
             "message must state the limit: {msg}"
         );
     }
@@ -3908,7 +4311,7 @@ mod stub_matcher_tests {
     fn regex_syntax_in_a_glob_is_never_a_compile_error() {
         for g in ["[", "(", "\\", "*?[a-", "a{2,", "(?P<x>", "+", "|", "^$"] {
             assert!(
-                StubMatcher::compile(&[g.to_string()]).is_ok(),
+                GlobMatcher::compile(&[g.to_string()], "--stub").is_ok(),
                 "{g} must compile: metacharacters are escaped, not interpreted"
             );
         }
@@ -4297,6 +4700,23 @@ fn scan_file(
 mod clustering_key_tests {
     use super::*;
 
+    #[test]
+    fn perl_code_cap_scan_preserves_the_size_skip_with_a_larger_whole_file_allowance() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = "sub important_function { return 1; }\n#";
+        let size = (2 << 20) + 1;
+        let body = format!("{prefix}{}\n", "x".repeat(size - prefix.len() - 1));
+        let scanned = scan(dir.path(), "handwritten.pl", &body);
+        assert_eq!(scanned.sniffed.unwrap().family, Family::Code);
+        assert!(scanned.sketches.is_empty());
+        let (status, reason) = scanned.junk.unwrap();
+        assert_eq!(status, "skipped");
+        assert!(reason.contains("2097153 bytes"), "{reason}");
+        assert!(reason.contains("2097152 bytes"), "{reason}");
+        assert!(reason.contains("--max-file-mb"), "{reason}");
+        assert!(!reason.contains("no records extracted"), "{reason}");
+    }
+
     fn scan(dir: &Path, name: &str, body: &str) -> FileScan {
         let path = dir.join(name);
         std::fs::write(&path, body).unwrap();
@@ -4588,6 +5008,7 @@ mod phase_a_grouping_tests {
             root: root.to_path_buf(),
             endpoint_url: None,
             stub_globs: Vec::new(),
+            default_stubs: true,
             url: "http://unused.invalid".into(),
             api_key: None,
             api_key_file: None,
@@ -4633,12 +5054,38 @@ mod phase_a_grouping_tests {
             label: None,
             debounce: std::time::Duration::from_millis(0),
             exclude_rels: Vec::new(),
+            exclude: Vec::new(),
             skip_corpus_data: false,
         }
     }
 
     fn plan_for(root: &Path) -> Plan {
         plan_for_cfg(root, &cfg_for(root))
+    }
+
+    /// #2439: a lockfile is planned as a name card unless the operator opts
+    /// out, and the opt-out puts it back on its own family's extractor.
+    #[test]
+    fn a_lockfile_is_planned_as_a_name_card_by_default() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("web")).unwrap();
+        std::fs::write(
+            dir.path().join("web/package-lock.json"),
+            r#"{"name":"web","lockfileVersion":3,"packages":{"":{"name":"web"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("web/index.js"), "export const a = 1;\n").unwrap();
+        let family = |plan: &Plan| {
+            plan.files
+                .values()
+                .find(|f| f.rel == "web/package-lock.json")
+                .map(|f| f.family.clone())
+                .expect("the lockfile is planned")
+        };
+        assert_eq!(family(&plan_for(dir.path())), "stub");
+        let mut full = cfg_for(dir.path());
+        full.default_stubs = false;
+        assert_eq!(family(&plan_for_cfg(dir.path(), &full)), "json");
     }
 
     fn plan_for_cfg(root: &Path, cfg: &IndexCfg) -> Plan {
@@ -5072,7 +5519,7 @@ mod phase_a_grouping_tests {
 
     /// A minimal Excel workbook: inline-string text, numbers, and style 1 =
     /// built-in date format 14 so a serial reads as a date.
-    fn write_xlsx(path: &Path, sheets: &[(&str, &[&[&str]])]) {
+    pub(super) fn write_xlsx(path: &Path, sheets: &[(&str, &[&[&str]])]) {
         use std::io::Write;
         let cell = |r: usize, c: usize, v: &str| {
             let at = format!("{}{}", (b'A' + c as u8) as char, r + 1);
@@ -5319,6 +5766,93 @@ mod phase_a_grouping_tests {
             "defs was not indexed: {docs:#?}"
         );
     }
+
+    /// #2966: when an OpenSpec (`openspec/`) or `github/spec-kit` (`.specify/`)
+    /// layout is detected, `.specify/memory` is admitted (while dotfiles inside
+    /// `.specify` stay excluded) and SDD specs + ADRs cluster into a dedicated
+    /// `<prefix>-specs` dataset separate from `<prefix>-docs`.
+    #[test]
+    fn sdd_layout_indexes_specs_and_specify_into_dedicated_specs_corpus() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("openspec/specs/auth")).unwrap();
+        std::fs::create_dir_all(root.join(".specify/memory")).unwrap();
+        std::fs::create_dir_all(root.join("specs/001-login")).unwrap();
+        std::fs::create_dir_all(root.join("docs/adr")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+
+        std::fs::write(
+            root.join("openspec/specs/auth/spec.md"),
+            "# Auth Capability\n\nSHALL verify session tokens.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(".specify/memory/constitution.md"),
+            "# Project Constitution\n\nAll features begin with a spec.\n",
+        )
+        .unwrap();
+        std::fs::write(root.join(".specify/.env"), "SECRET_TOKEN=never_index_me\n").unwrap();
+        std::fs::write(
+            root.join("specs/001-login/spec.md"),
+            "# Login Feature Spec\n\nAcceptance criteria for login.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("docs/adr/0001-token-format.md"),
+            "# ADR 0001: Token Format\n\nDecision: use Ed25519 signatures.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "pub fn verify_session_token(tok: &str) -> bool { !tok.is_empty() }\n",
+        )
+        .unwrap();
+
+        let plan = plan_for(root);
+        let rels: Vec<&str> = plan.files.values().map(|f| f.rel.as_str()).collect();
+        assert!(
+            !rels.contains(&".specify/.env"),
+            "dotfile inside .specify must remain excluded: {rels:?}"
+        );
+        assert!(
+            rels.contains(&".specify/memory/constitution.md"),
+            ".specify/memory/constitution.md must be walked: {rels:?}"
+        );
+
+        let specs_ds = plan
+            .datasets
+            .iter()
+            .find(|d| d.slug == "specs")
+            .expect("dedicated specs dataset");
+        assert_eq!(specs_ds.index, "t-specs");
+        assert_eq!(specs_ds.family, "docs");
+        assert_eq!(specs_ds.file_count, 4);
+
+        let docs_ds = plan
+            .datasets
+            .iter()
+            .find(|d| d.slug == "docs")
+            .expect("docs dataset");
+        assert_eq!(docs_ds.index, "t-docs");
+        assert_eq!(docs_ds.file_count, 1);
+
+        for sdd_rel in [
+            "openspec/specs/auth/spec.md",
+            ".specify/memory/constitution.md",
+            "specs/001-login/spec.md",
+            "docs/adr/0001-token-format.md",
+        ] {
+            let f = plan
+                .files
+                .values()
+                .find(|f| f.rel == sdd_rel)
+                .unwrap_or_else(|| panic!("missing {sdd_rel}"));
+            assert!(
+                f.assignments.iter().any(|(_, slug)| slug == "specs"),
+                "{sdd_rel} should route to specs dataset: {f:#?}"
+            );
+        }
+    }
 }
 
 // ─── Phase A plan building (pure: no server contact) ─────────────────────
@@ -5332,6 +5866,7 @@ mod phase_a_grouping_tests {
 /// corpus searchable as one corpus, split only at nested repository roots.
 fn compute_scopes(root: &Path, rels: &[String]) -> Vec<String> {
     let mut cache: HashMap<String, bool> = HashMap::new();
+    let mut sdd_cache: HashMap<String, bool> = HashMap::new();
     rels.iter()
         .map(|rel| {
             let mut scope = String::new();
@@ -5350,6 +5885,26 @@ fn compute_scopes(root: &Path, rels: &[String]) -> Vec<String> {
                     .or_insert_with(|| root.join(&prefix).join(".git").exists());
                 if repo {
                     scope = prefix.clone();
+                }
+            }
+            let has_sdd = *sdd_cache.entry(scope.clone()).or_insert_with(|| {
+                let scope_dir = if scope.is_empty() {
+                    root.to_path_buf()
+                } else {
+                    root.join(&scope)
+                };
+                sdd::detect_sdd_layout(&scope_dir).is_some()
+            });
+            if has_sdd {
+                let rel_in_repo = if scope.is_empty() {
+                    rel.as_str()
+                } else {
+                    rel.strip_prefix(&scope)
+                        .and_then(|r| r.strip_prefix('/'))
+                        .unwrap_or(rel.as_str())
+                };
+                if sdd::is_sdd_spec_rel(rel_in_repo) {
+                    return sdd::specs_scope_for(&scope);
                 }
             }
             scope
@@ -5457,7 +6012,7 @@ fn build_phase_a(
     // spooled is counted exactly like a plainly parsed one.
     // Patterns were validated (loudly) at run start; a failure here would be
     // a programming error, not user input.
-    let stub_matcher = StubMatcher::compile(&cfg.stub_globs).expect("validated at startup");
+    let stub_matcher = stub_matcher(cfg).expect("validated at startup");
     let rels: Vec<String> = files.iter().map(|f| f.rel.clone()).collect();
     let scopes = compute_scopes(root, &rels);
     // (family, gzip) per file, from the scan's sniff — reused for assignments
@@ -6172,6 +6727,157 @@ fn pending_for_phase_b(
         .collect()
 }
 
+/// #2577: what this `--no-graph` run's options change against the execution
+/// identity the committed generation pinned, one phrase per difference. Empty
+/// means the run may continue the committed corpus.
+///
+/// The record-preparation options are pinned only as a digest, so a change
+/// there names the options that feed it rather than the old values. The digest
+/// carries its contract version as a prefix, which tells a different XERJ
+/// build apart from a changed option.
+fn no_graph_option_changes(
+    expected: &sync::ExecutionIdentity,
+    cfg: &IndexCfg,
+    root_identity: &str,
+) -> Result<Vec<String>> {
+    let on_off = |on: bool| if on { "on" } else { "off" };
+    let mut changes = Vec::new();
+    if expected.root_identity != root_identity {
+        changes.push(format!(
+            "the folder was {} and is now {root_identity}",
+            expected.root_identity
+        ));
+    }
+    if expected.url != cfg.url {
+        changes.push(format!("--url was {} and is now {}", expected.url, cfg.url));
+    }
+    if expected.prefix != cfg.prefix {
+        changes.push(format!(
+            "--prefix was {} and is now {}",
+            expected.prefix, cfg.prefix
+        ));
+    }
+    if expected.follow_symlinks != cfg.follow_symlinks {
+        changes.push(format!(
+            "--follow-symlinks was {} and is now {}",
+            on_off(expected.follow_symlinks),
+            on_off(cfg.follow_symlinks)
+        ));
+    }
+    let chunker_identity = prepared_records_identity(cfg)?;
+    if expected.chunker_identity != chunker_identity {
+        let contract = |identity: &str| {
+            identity
+                .rsplit_once('-')
+                .map(|(contract, _)| contract.to_owned())
+                .unwrap_or_default()
+        };
+        let (was, now) = (
+            contract(&expected.chunker_identity),
+            contract(&chunker_identity),
+        );
+        changes.push(if was == now {
+            "one or more record-preparation options differ, or this XERJ build fingerprints \
+             them differently (--sample, --no-semantic, --pdf-timeout-secs, --label or the \
+             label file's contents, --max-file-gb, --max-file-mb, --max-file-bytes); only a \
+             fingerprint of them is saved, so the earlier values cannot be shown"
+                .to_owned()
+        } else {
+            format!("the record-preparation contract was {was} and this XERJ build uses {now}")
+        });
+    }
+    if expected.graph_enabled
+        || expected.brain != "disabled"
+        || expected.detector_identity != DETECTOR_DISABLED_IDENTITY
+    {
+        changes.push(format!(
+            "relationship detection was on (graph {}, --brain {}) and this run has it off",
+            on_off(expected.graph_enabled),
+            expected.brain
+        ));
+    }
+    Ok(changes)
+}
+
+/// #2577: the plan-derived half of the pinned execution identity. Dataset
+/// definitions are frozen across generations, so on the same XERJ build these
+/// match; a difference means the build derives different mappings for them.
+fn contract_identity_changes(
+    expected: &sync::ExecutionIdentity,
+    plan: &Plan,
+) -> Result<Vec<String>> {
+    let (schema_identity, index_identity) = generation_contract_identities(plan)?;
+    let mut changes = Vec::new();
+    if expected.schema_identity != schema_identity || expected.index_identity != index_identity {
+        changes.push(
+            "this XERJ build derives different schemas, index mappings or catalog mapping \
+             for the committed datasets than the build that committed them"
+                .to_owned(),
+        );
+    }
+    Ok(changes)
+}
+
+/// #2577: refuse a `--no-graph` run whose options differ from the ones the
+/// committed generation pinned. Runs before the reconcile plan is projected;
+/// the real run and its `--dry-run` preview share it (#2684).
+fn refuse_changed_no_graph_options(
+    base: &sync::CommittedManifest,
+    cfg: &IndexCfg,
+    root_identity: &str,
+) -> Result<()> {
+    match &base.execution {
+        Some(expected) => refuse_execution_changes(
+            base.generation,
+            no_graph_option_changes(expected, cfg, root_identity)?,
+        ),
+        None => Ok(()),
+    }
+}
+
+/// #2577: refuse a projected plan whose schema, index or embedder identity
+/// differs from the committed generation's. Shared by the real run and its
+/// `--dry-run` preview (#2684); only reads from the node.
+fn refuse_changed_planned_execution(
+    es: &Es,
+    base: &sync::CommittedManifest,
+    plan: &Plan,
+) -> Result<()> {
+    let Some(expected) = &base.execution else {
+        return Ok(());
+    };
+    refuse_execution_changes(base.generation, contract_identity_changes(expected, plan)?)?;
+    if plan
+        .datasets
+        .iter()
+        .any(|dataset| dataset.semantic_field.is_some())
+    {
+        let current = es.embedding_execution_identity()?;
+        ensure_embedding_execution_unchanged_and_resumable(
+            &current,
+            &expected.embedding_identity_sha256,
+            &expected.embedding_backend,
+            expected.embedding_dimension,
+            &expected.embedding_semantic_contract,
+        )?;
+    }
+    Ok(())
+}
+
+fn refuse_execution_changes(generation: u64, changes: Vec<String>) -> Result<()> {
+    if changes.is_empty() {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "autoindex execution configuration changed since the committed generation \
+         {generation}: {}. Nothing was copied and no remote data was changed; generation \
+         {generation} and its state are intact. Re-run with the options (and the XERJ \
+         version) generation {generation} was built with to update it, or index the folder \
+         with a new --prefix and a new --state-dir to build it with the new options",
+        changes.join("; ")
+    )
+}
+
 /// An unchanged re-index must not fail with a false "embedding execution
 /// identity changed" message (#487). The identity changed only when a
 /// comparable field differs from what the journal pinned. `resumable` is
@@ -6514,6 +7220,72 @@ impl std::fmt::Display for ZeroLiveVerificationError {
 }
 
 impl std::error::Error for ZeroLiveVerificationError {}
+
+/// A dataset index the resume journal says received records, and that answers
+/// with zero live documents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EmptyDataset {
+    index: String,
+    /// Exact only when every contributing file targets this dataset alone.
+    /// A file-wide journal count cannot be copied into several dataset totals.
+    records: Option<u64>,
+    files: usize,
+}
+
+/// The per-dataset half of the #195 gate (#2407). Summing live documents over
+/// every dataset let a populated sibling hide an index that held nothing, so a
+/// re-run reported `ok: indexed and searchable` over an empty `-docs` index.
+///
+/// The journal keeps one record count per file, and a file's groups can feed
+/// several datasets, so records are attributed to a file's datasets only as a
+/// set: a completed file with records is missing when EVERY dataset it feeds
+/// answers zero. A dataset with no count (refused, or the count did not
+/// answer) is unknown, not empty, and never makes a file missing.
+fn datasets_left_empty(
+    plan: &Plan,
+    done: &HashMap<String, FileDone>,
+    ds_counts: &HashMap<String, u64>,
+    excluded_file_keys: &HashSet<String>,
+) -> Vec<EmptyDataset> {
+    let mut empty: BTreeMap<String, (Option<u64>, usize)> = BTreeMap::new();
+    for (key, file) in done {
+        if file.records == 0 || excluded_file_keys.contains(key) {
+            continue;
+        }
+        let Some(assignment) = plan.files.get(key) else {
+            continue;
+        };
+        let slugs: BTreeSet<&str> = assignment
+            .assignments
+            .iter()
+            .map(|(_, slug)| slug.as_str())
+            .collect();
+        if slugs.is_empty() || !slugs.iter().all(|slug| ds_counts.get(*slug) == Some(&0)) {
+            continue;
+        }
+        let records = (slugs.len() == 1).then_some(file.records);
+        for slug in slugs {
+            let entry = empty.entry(slug.to_string()).or_insert((Some(0), 0));
+            entry.0 = entry
+                .0
+                .zip(records)
+                .and_then(|(total, n)| total.checked_add(n));
+            entry.1 += 1;
+        }
+    }
+    plan.datasets
+        .iter()
+        .filter_map(|dataset| {
+            empty
+                .get(&dataset.slug)
+                .map(|(records, files)| EmptyDataset {
+                    index: dataset.index.clone(),
+                    records: *records,
+                    files: *files,
+                })
+        })
+        .collect()
+}
 
 #[derive(Debug)]
 struct UnsupportedInventoryDeltaError {
@@ -8230,6 +9002,73 @@ pub(crate) fn run_index_report_watched(
     run_index_report_inner(cfg, &ScanTally::default(), Some(pass))
 }
 
+/// #3281: move a pre-generation `--no-graph` journal aside and remove what it
+/// published, so the run can start over as generation one on the same prefix.
+///
+/// Order matters. The journal is COPIED aside first, so a failure anywhere
+/// below leaves the operator a copy. `remove::execute` then deletes this
+/// folder's `{prefix}-*` indices and catalog rows (selected by root, so a
+/// sibling folder on the same prefix keeps its own) and discards the resume
+/// journal and sync snapshots. A legacy run that published nothing has
+/// nothing to delete: the journal is discarded directly. Anything else (an
+/// ambiguous root, a failed delete) stops the run with remove's own words and
+/// the journal copy, and nothing is rebuilt. Returns the copy's path.
+fn migrate_legacy_no_graph_state(
+    cfg: &IndexCfg,
+    root_str: &str,
+    state_dir: &Path,
+    pr: &Progress,
+) -> Result<std::path::PathBuf> {
+    let journal = state_dir.join("journal.ndjson");
+    let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
+    let mut legacy = state_dir.join(format!("journal.ndjson.legacy-{stamp}"));
+    let mut n = 1;
+    while legacy.exists() {
+        legacy = state_dir.join(format!("journal.ndjson.legacy-{stamp}-{n}"));
+        n += 1;
+    }
+    std::fs::copy(&journal, &legacy)
+        .with_context(|| format!("keep the legacy journal as {}", legacy.display()))?;
+    pr.note(&format!(
+        "autoindex: {} is a pre-generation resume journal; kept a copy as {}",
+        journal.display(),
+        legacy.display()
+    ));
+    let report = remove::execute(remove::RemoveRequest {
+        url: cfg.url.clone(),
+        api_key: cfg.api_key.clone(),
+        prefix: cfg.prefix.clone(),
+        root: Some(root_str.to_owned()),
+        yes: true,
+        prompt: false,
+        state_dir: Some(state_dir.to_owned()),
+        uncataloged: false,
+    })
+    .context("remove the legacy journal's indices before rebuilding")?;
+    let nothing_published = report.exit_code != 0
+        && report.body["empty"].as_bool() == Some(true)
+        && report.body["uncataloged"]
+            .as_array()
+            .is_none_or(|names| names.is_empty());
+    if nothing_published {
+        remove::discard_resume_journals(root_str, &cfg.url, &cfg.prefix, Some(state_dir))
+            .context("discard the legacy resume journal")?;
+    } else if report.exit_code != 0 {
+        anyhow::bail!(
+            "this state directory holds a pre-generation journal, and removing what it published did not complete, so nothing was rebuilt. The journal is kept as {}. remove said: {}",
+            legacy.display(),
+            report.summary
+        );
+    }
+    anyhow::ensure!(
+        !journal.exists(),
+        "the legacy journal {} is still in place after its removal; nothing was rebuilt (copy kept as {})",
+        journal.display(),
+        legacy.display()
+    );
+    Ok(legacy)
+}
+
 /// The argv a legacy `--no-graph` journal prints for its independent rebuild.
 ///
 /// Following the printed advice must rebuild the same corpus the operator asked
@@ -8305,6 +9144,9 @@ fn legacy_rebuild_argv(cfg: &IndexCfg, state_dir: &Path, prefix: &str) -> Vec<St
         argv.push("--stub".to_owned());
         argv.push(glob.clone());
     }
+    if !cfg.default_stubs {
+        argv.push("--no-default-stubs".to_owned());
+    }
     if !cfg.ignore.enabled {
         argv.push("--no-ignore".to_owned());
     } else if !cfg.ignore.defaults {
@@ -8347,6 +9189,52 @@ fn catalog_runs(es: &Es) -> Result<Vec<Value>> {
                 .collect()
         })
         .unwrap_or_default())
+}
+/// A dataset's time bounds from two size-1 searches sorted on its time field.
+///
+/// #2427: this used to be one `size:0` search with `min`/`max` aggs. Neither
+/// has a columnar fast path, so the node deep-cloned every document into
+/// owned values first ("aggregation corpus materialisation", ~2 KB a doc
+/// against `limits.max_query_memory_mb`). A 393 k-record dataset priced at
+/// 768 MB against the 512 MB default, the node answered 429, and the client
+/// re-asked for its full 600 s patience before the run moved on without the
+/// bounds. A sort reads doc values and clones nothing — the same shape the
+/// generation read-back has used since #1183.
+fn dataset_time_range(
+    es: &Es,
+    index: &str,
+    field: &str,
+) -> Result<(Option<String>, Option<String>)> {
+    let bound = |order: &str| -> Result<Option<String>> {
+        let body = json!({
+            "size": 1,
+            "query": {"exists": {"field": field}},
+            "sort": [{field: {"order": order}}],
+            "_source": [field]
+        });
+        let v = es.search(index, &body)?;
+        let hit = match v.pointer("/hits/hits/0") {
+            Some(hit) => hit,
+            None => return Ok(None),
+        };
+        // The stored value first, exactly like the generation read-back
+        // (`sync_executor::extreme_time`); the sort key (epoch ms for a
+        // date) only when `_source` lacks the field.
+        let from_source = hit
+            .pointer("/_source")
+            .and_then(|src| src.get(field))
+            .and_then(|v| match v {
+                Value::String(s) => Some(s.clone()),
+                Value::Number(n) => n.as_i64().map(xerj_common::schema::epoch_ms_to_iso8601_utc),
+                _ => None,
+            });
+        Ok(from_source.or_else(|| {
+            hit.pointer("/sort/0")
+                .and_then(Value::as_i64)
+                .map(xerj_common::schema::epoch_ms_to_iso8601_utc)
+        }))
+    };
+    Ok((bound("asc")?, bound("desc")?))
 }
 
 fn run_index_report_inner(
@@ -8406,18 +9294,20 @@ fn run_index_report_inner(
     // estimate is built from whatever this invocation actually parsed.
     let scan_meter = estimate::Meter::new();
     // What this run decided to take from the machine, before it takes it.
-    pr.note(&format!(
+    // Printed after the disk probe below, so a full data-dir drive (#3282)
+    // is the first thing on stderr.
+    let mut startup_notes = vec![format!(
         "autoindex: {} scan threads, {} index workers, {} pdf workers, --bulk-mb {} [{}]",
         scan_threads,
         cfg.workers,
         cfg.pdf_workers,
         cfg.bulk_mb,
         xerj_common::resource::describe(),
-    ));
+    )];
     for note in &cfg.resource_notes {
-        pr.note(&format!("autoindex: {note}"));
+        startup_notes.push(format!("autoindex: {note}"));
     }
-    pr.note(&format!(
+    startup_notes.push(format!(
         "autoindex: bulk HTTP request timeout: {}s",
         cfg.bulk_timeout_secs
     ));
@@ -8439,7 +9329,7 @@ fn run_index_report_inner(
     // nothing — autoindex is the onboarding verb, so the no-node case here
     // gets the same recipe `xerj def` already prints: start one, or aim at
     // an existing node. `xerj autoindex map` uses the same wording.
-    if let Err(e) = es.ping() {
+    if let Err(e) = es.ping_xerj() {
         anyhow::bail!("{}", node_ping_failure(&cfg.url, &e));
     }
     // #2077: the flood-stage write block used to surface only when the first
@@ -8456,10 +9346,23 @@ fn run_index_report_inner(
     // A dry run writes nothing, so a full volume is not a reason to refuse
     // it: the plan (and its size) is exactly what a user short on disk needs.
     let disk = flood::probe(&es);
+    // #3282: a full data-dir drive is named, with the `--data-dir` fix, before
+    // anything else reaches stderr — the dry run's budget then says 0 bytes
+    // and exits 4, and that line is the reason.
+    let disk_hint = disk.flood_hint();
     if !cfg.dry_run {
         if let Some(message) = disk.refusal {
-            anyhow::bail!("{message}");
+            match &disk_hint {
+                Some(hint) => anyhow::bail!("{hint}\n{message}"),
+                None => anyhow::bail!("{message}"),
+            }
         }
+    }
+    if let Some(hint) = &disk_hint {
+        eprintln!("{hint}");
+    }
+    for note in &startup_notes {
+        pr.note(note);
     }
     let disk_volume = disk.volume;
 
@@ -8488,20 +9391,54 @@ fn run_index_report_inner(
             None => None,
         };
 
-    let stub_matcher = StubMatcher::compile(&cfg.stub_globs)?;
+    let stub_matcher = stub_matcher(&cfg)?;
     // An `s3://`/`r2://` positional argument becomes a local mirror directory
     // here, before any state is opened: `cfg.root` is rewritten to that mirror,
     // so every later phase — walk, hash, plan, journal, reconcile — is the code
     // that has always run over a folder. `None` means the argument was a folder
     // and nothing at all changes. See `crate::objsource`.
     let object_run = objsource::prepare(&mut cfg)?;
+    // An archive positional argument (`takeout.zip`, `export.tar.gz`) is the
+    // same move: extracted once, bounded, into a mirror under the state dir,
+    // and `cfg.root` becomes that mirror. Identity is the archive path, so a
+    // re-run over the same archive is an incremental run. See `crate::archive`.
+    let archive_run = if object_run.is_none() {
+        archive::prepare(&mut cfg)?
+    } else {
+        None
+    };
+    if let Some(run) = &archive_run {
+        let r = &run.report;
+        let msg = if run.reused {
+            format!(
+                "autoindex: {} archive {} already extracted (unchanged); indexing {}",
+                run.kind.as_str(),
+                run.archive.display(),
+                run.mirror.display()
+            )
+        } else {
+            format!(
+                "autoindex: extracted {} archive {}: {} file(s), {} bytes into {}; skipped {} unsafe path(s), {} link(s), {} special entr(ies)",
+                run.kind.as_str(),
+                run.archive.display(),
+                r.files,
+                r.bytes,
+                run.mirror.display(),
+                r.skipped_unsafe_path,
+                r.skipped_link,
+                r.skipped_special
+            )
+        };
+        eprintln!("{msg}");
+    }
     // The run's identity. For an object source it is the bucket URL rather than
     // the mirror path: the mirror is a cache whose location may move (it follows
     // --state-dir), and hashing a cache path into the state key would start a
     // second index — re-downloading every object — the first time it did.
-    let root_str = match &object_run {
-        Some(run) => run.identity.clone(),
-        None => cfg
+    let root_str = match (&object_run, &archive_run) {
+        (Some(run), _) => run.identity.clone(),
+        (None, Some(run)) => run.identity.clone(),
+        (None, None) => cfg
             .root
             .canonicalize()
             .unwrap_or_else(|_| cfg.root.clone())
@@ -8698,7 +9635,8 @@ fn run_index_report_inner(
         // one AIMD gate with the bulks they send.
         let mut backend =
             sync_executor::EsSyncBackend::new(&es, &state_dir, cfg.bulk_mb << 20, &pr)
-                .with_replay_workers(cfg.workers);
+                .with_replay_workers(cfg.workers)
+                .with_record_repair(record_count_repair_advice(&cfg, &root_str, &state_dir));
         sync_executor::replay_pending_operations_reporting(
             &state_dir,
             &mut journal,
@@ -8817,17 +9755,33 @@ fn run_index_report_inner(
     // Totals are unknown until the walk returns, so this phase honestly
     // reports `pct=unknown` and proves liveness with the clock alone.
     pr.phase("walk", 0, 0);
-    let (discovered_files, ignore_report) = walk::walk_reporting_opts(
+    // #3280: `--exclude` is applied during the walk, so an excluded file costs
+    // no `stat` and a directory a `<dir>/**` glob covers is pruned and named.
+    let exclude_matcher = GlobMatcher::compile(&cfg.exclude, "--exclude")?;
+    let walk_excludes = walk::WalkExcludes::new(&exclude_matcher, &cfg.exclude, &cfg.exclude_rels);
+    let (discovered_files, ignore_report, exclude_report) = walk::walk_reporting_excluding(
         &cfg.root,
         cfg.follow_symlinks,
         cfg.follow_symlinks_outside_root,
         cfg.ignore,
+        &walk_excludes,
     )?;
-    let (discovered_files, excluded) = without_excluded_rels(discovered_files, &cfg.exclude_rels);
-    if excluded > 0 {
+    for pruned in &exclude_report.pruned {
         pr.note(&format!(
-            "autoindex: left out {excluded} path(s) ({}) — not part of this corpus index",
-            cfg.exclude_rels.join(", ")
+            "autoindex: pruned {}/ ({})",
+            crate::progress::sanitize(&pruned.rel, crate::progress::SAFE_PATH_MAX),
+            pruned.why
+        ));
+    }
+    let (discovered_files, excluded_after) =
+        without_excluded_rels(discovered_files, &cfg.exclude_rels, &cfg.exclude)?;
+    let excluded = exclude_report.excluded_files + excluded_after;
+    if excluded > 0 || !exclude_report.pruned.is_empty() {
+        let mut rules = cfg.exclude_rels.clone();
+        rules.extend(cfg.exclude.iter().map(|glob| format!("--exclude {glob}")));
+        pr.note(&format!(
+            "autoindex: left out {excluded} path(s) ({}) — not part of this index",
+            rules.join(", ")
         ));
     }
     let (discovered_files, data_files, data_bytes) = if cfg.skip_corpus_data {
@@ -8945,6 +9899,9 @@ fn run_index_report_inner(
             );
         } else {
             println!("no files found under {root_str}");
+            if let Some(hint) = skipped_links_hint(&ignore_report) {
+                println!("{hint}");
+            }
             pr.finish(true, 0, "no-files", &[]);
         }
         return Ok((0, None));
@@ -8990,7 +9947,10 @@ fn run_index_report_inner(
             budget::Choice::Absent
         };
         match budget::resolve(&assessment, choice) {
-            budget::Outcome::Stop { code, body } => {
+            budget::Outcome::Stop { code, mut body } => {
+                if let (Some(hint), false) = (&disk_hint, body.is_null()) {
+                    body["disk_hint"] = serde_json::json!(hint);
+                }
                 if !body.is_null() {
                     println!("{}", serde_json::to_string(&body)?);
                 }
@@ -9168,6 +10128,9 @@ fn run_index_report_inner(
                 .committed_manifest
                 .as_ref()
                 .context("branch guard proved a committed manifest")?;
+            // #2684: preview the refusal the real run below would make, rather
+            // than a plan it will not commit.
+            refuse_changed_no_graph_options(base, &cfg, &root_str)?;
             let mut plan = project_reconcile_plan(
                 &inventory,
                 &base.plan,
@@ -9178,6 +10141,7 @@ fn run_index_report_inner(
                 tally,
             )?;
             record_unreadable_skips(&mut plan, &inventory.unreadable);
+            refuse_changed_planned_execution(&es, base, &plan)?;
             let unchanged = serde_json::to_value(&plan)? == serde_json::to_value(&base.plan)?;
             let sizes = inventory_size_map(&inventory);
             let changed_bytes = if unchanged {
@@ -9249,6 +10213,12 @@ fn run_index_report_inner(
             .as_ref()
             .context("generated journal lost its committed manifest")?
             .clone();
+        // #2577: refuse a changed option before reconciling or sealing
+        // anything. Both arms below require these fields to match; the
+        // changed arm used to find out only after copying the corpus, as a
+        // false "state not internally consistent" error. The `--dry-run`
+        // preview above runs the same two checks (#2684).
+        refuse_changed_no_graph_options(&base, &cfg, &root_str)?;
         let mut plan = project_reconcile_plan(
             &inventory,
             &base.plan,
@@ -9259,6 +10229,7 @@ fn run_index_report_inner(
             tally,
         )?;
         record_unreadable_skips(&mut plan, &inventory.unreadable);
+        refuse_changed_planned_execution(&es, &base, &plan)?;
         // Say out loud that the decision gate is not on this route. It is an
         // incremental reconcile of an already-committed generation, so the work
         // is the *changed* set and is published from a sealed snapshot rather
@@ -9276,37 +10247,6 @@ fn run_index_report_inner(
             ));
         }
         if serde_json::to_value(&plan)? == serde_json::to_value(&base.plan)? {
-            if let Some(expected) = &base.execution {
-                let (schema_identity, index_identity) = generation_contract_identities(&plan)?;
-                anyhow::ensure!(
-                    expected.root_identity == root_str
-                        && expected.url == cfg.url
-                        && expected.prefix == cfg.prefix
-                        && expected.follow_symlinks == cfg.follow_symlinks
-                        && expected.chunker_identity == prepared_records_identity(&cfg)?
-                        && !expected.graph_enabled
-                        && expected.brain == "disabled"
-                        && expected.detector_identity == DETECTOR_DISABLED_IDENTITY
-                        && expected.schema_identity == schema_identity
-                        && expected.index_identity == index_identity,
-                    "autoindex execution configuration changed since the committed generation; \
-                     rebuild with a new --state-dir and a new --prefix"
-                );
-                if plan
-                    .datasets
-                    .iter()
-                    .any(|dataset| dataset.semantic_field.is_some())
-                {
-                    let current = es.embedding_execution_identity()?;
-                    ensure_embedding_execution_unchanged_and_resumable(
-                        &current,
-                        &expected.embedding_identity_sha256,
-                        &expected.embedding_backend,
-                        expected.embedding_dimension,
-                        &expected.embedding_semantic_contract,
-                    )?;
-                }
-            }
             let summary = finish_generated_run(&es, &mut journal, &cfg)?;
             let code = generated_exit_code(&summary);
             finish_generated_progress(&pr, code, &summary, dataless_skipped);
@@ -9337,7 +10277,8 @@ fn run_index_report_inner(
         // one AIMD gate with the bulks they send.
         let mut backend =
             sync_executor::EsSyncBackend::new(&es, &state_dir, cfg.bulk_mb << 20, &pr)
-                .with_replay_workers(cfg.workers);
+                .with_replay_workers(cfg.workers)
+                .with_record_repair(record_count_repair_advice(&cfg, &root_str, &state_dir));
         sync_executor::replay_pending_operations_reporting(
             &state_dir,
             &mut journal,
@@ -9348,6 +10289,31 @@ fn run_index_report_inner(
         let code = generated_exit_code(&summary);
         finish_generated_progress(&pr, code, &summary, dataless_skipped);
         return Ok((code, Some(summary)));
+    }
+    // #3281: a pre-generation journal of THIS folder and prefix is migrated in
+    // place instead of refused. Its plan cannot become generation authority
+    // (see `CommittedManifest::bootstrap_legacy`), and its indices were written
+    // under the legacy document identity and mapping (a `semantic_text` body
+    // that a `--no-semantic` plan now wants as `text` is a mapper conflict).
+    // So the journal is kept beside itself as `journal.ndjson.legacy-<ts>`,
+    // this folder's indices and catalog rows for this prefix are removed the
+    // way `xerj autoindex remove` removes them, and the run starts over as the
+    // first generation. Every document is rebuilt from the folder, which is
+    // what the field report did by hand (delete the journal, `remove`, rerun).
+    // `--dry-run` still only reports.
+    if cfg.no_graph && preflight.plan.is_some() && !genesis_recovery && !cfg.dry_run {
+        let legacy = migrate_legacy_no_graph_state(&cfg, &root_str, &state_dir, &pr)?;
+        pr.note(&format!(
+            "autoindex: migrated a pre-generation journal for prefix {}: kept it as {}, removed this folder's {}-* indices and catalog rows, and rebuilding them from the folder",
+            cfg.prefix,
+            legacy.display(),
+            cfg.prefix
+        ));
+        pr.hand_off();
+        drop(ticker);
+        // The preflight holds the state-dir lock; the restarted run takes it.
+        drop(preflight);
+        return run_index_report_inner(cfg.clone(), tally, watch);
     }
     if cfg.no_graph && preflight.plan.is_some() && !genesis_recovery {
         let replacement_state = state_dir.with_extension("generation-v1");
@@ -9396,6 +10362,9 @@ fn run_index_report_inner(
     // dropped from the resumed plan so the second gate does not see them.
     let mut swept_membership = false;
     let mut deleted_file_keys: HashSet<String> = HashSet::new();
+    // Excluded files intentionally lose their live documents but retain plan
+    // identity for future inclusion. They are not missing-write evidence.
+    let mut excluded_file_keys: HashSet<String> = HashSet::new();
     if let Some(prior_plan) = preflight.plan.as_ref() {
         let comparison_keys = if cfg.fresh {
             inventory.keys.clone()
@@ -9473,6 +10442,12 @@ fn run_index_report_inner(
                 chrono::Utc::now().timestamp_millis(),
             )
             .context("sweep newly-excluded content groups")?;
+            excluded_file_keys.extend(
+                delta
+                    .excluded_content_groups
+                    .iter()
+                    .map(|entry| entry.file_key.clone()),
+            );
         }
     }
     // #736: snapshot the PRIOR plan's anchor nodes HERE, before the journal is
@@ -9868,6 +10843,12 @@ fn run_index_report_inner(
                 chrono::Utc::now().timestamp_millis(),
             )
             .context("sweep newly-excluded content groups")?;
+            excluded_file_keys.extend(
+                delta
+                    .excluded_content_groups
+                    .iter()
+                    .map(|entry| entry.file_key.clone()),
+            );
         }
     }
 
@@ -10155,6 +11136,7 @@ fn run_index_report_inner(
         let mut backend =
             sync_executor::EsSyncBackend::new(&es, &state_dir, cfg.bulk_mb << 20, &pr)
                 .with_replay_workers(cfg.workers)
+                .with_record_repair(record_count_repair_advice(&cfg, &root_str, &state_dir))
                 .with_installed_mappings(installed_identity);
         sync_executor::replay_pending_operations_reporting(
             &state_dir,
@@ -10614,29 +11596,48 @@ fn run_index_report_inner(
             replaced_rels.extend(superseded.iter().map(|(_, rel)| rel.as_str()));
             replaced_rels.sort_unstable();
             replaced_rels.dedup();
-            for rel in replaced_rels {
-                invalidated +=
-                    detect::invalidate_prior_edges(&es, &edges_index, rel, created_at_ms)
-                        .with_context(|| format!("invalidate prior edges taught by {rel}"))?;
-            }
+            // #2640: one batched sweep for every replaced file, not one
+            // search/bulk/refresh round each. After `--fresh` on a switched
+            // branch this set is most of the corpus, and the per-file refresh
+            // storm is what made the phase take hours.
+            invalidated += detect::invalidate_edges_by_field_values(
+                &es,
+                &edges_index,
+                "src_file",
+                &replaced_rels,
+                created_at_ms,
+            )
+            .with_context(|| {
+                format!(
+                    "invalidate prior edges taught by {} replaced files",
+                    replaced_rels.len()
+                )
+            })?;
             // The inbound half. Keyed on the SUPERSEDED anchor only — never on a
             // surviving file — so an unchanged file's edges are left exactly as
             // they are (#868). This runs before any edge this run writes, and
             // this run's edges name the NEW anchor, so it can only ever match
             // prior generations. Same soft-invalidate as the src side: the
             // bi-temporal record survives for `as_of` time travel.
-            for (anchor, rel) in superseded {
-                invalidated += detect::invalidate_edges_by_field(
-                    &es,
-                    &edges_index,
-                    "dst",
-                    anchor,
-                    created_at_ms,
+            let mut superseded_anchors: Vec<&str> = superseded
+                .iter()
+                .map(|(anchor, _)| anchor.as_str())
+                .collect();
+            superseded_anchors.sort_unstable();
+            superseded_anchors.dedup();
+            invalidated += detect::invalidate_edges_by_field_values(
+                &es,
+                &edges_index,
+                "dst",
+                &superseded_anchors,
+                created_at_ms,
+            )
+            .with_context(|| {
+                format!(
+                    "invalidate inbound edges to {} superseded anchor nodes",
+                    superseded_anchors.len()
                 )
-                .with_context(|| {
-                    format!("invalidate inbound edges to the superseded anchor node of {rel}")
-                })?;
-            }
+            })?;
         }
 
         // Structural detection (samedir chains) + bulk write, cut at the same
@@ -10777,13 +11778,11 @@ fn run_index_report_inner(
     let pipe = {
         let es = &es;
         let rejected = &rejected_records;
-        let errors = &bulk_errors;
         BulkPipe::new(
             move |body| es.bulk(body),
             bulk_cut,
             5000,
             rejected,
-            errors,
             worker_count,
         )
     };
@@ -10871,10 +11870,7 @@ fn run_index_report_inner(
             // only source that can name a PDF page boundary's
             // predecessor (p2-s0 follows the LAST section of page 1).
             let mut prev_section: Option<(String, String)> = None;
-            let mut staged = match tempfile::Builder::new()
-                .prefix(".autoindex-stage-")
-                .tempfile_in(&state_dir)
-            {
+            let mut staged = match stage::Stage::create_in(&state_dir) {
                 Ok(file) => file,
                 Err(error) => {
                     let mut errors = bulk_errors.lock().unwrap();
@@ -10939,12 +11935,9 @@ fn run_index_report_inner(
                         align_hit_locators(&mut fields, &f.rel);
                         let action = json!({"index": {
                                     "_index": rt.index, "_id": cf.anchor_doc_id}});
-                        if let Err(error) = writeln!(
-                            staged.as_file_mut(),
-                            "{}\n{}",
-                            action,
-                            Value::Object(fields)
-                        ) {
+                        if let Err(error) =
+                            writeln!(&mut staged, "{}\n{}", action, Value::Object(fields))
+                        {
                             send_err = Some(format!("stage file card for {}: {error}", f.rel));
                         }
                     }
@@ -11038,7 +12031,7 @@ fn run_index_report_inner(
                     let action = json!({"index": {"_index": rt.index, "_id": id}});
                     let doc = Value::Object(fields);
                     if let Err(error) = writeln!(
-                        staged.as_file_mut(),
+                        &mut staged,
                         "{}\n{}",
                         action,
                         serde_json::to_string(&doc).unwrap_or_else(|_| "{}".into())
@@ -11278,9 +12271,28 @@ fn run_index_report_inner(
                     continue;
                 }
             }
+            // Finish buffered compression before the first remote mutation.
+            // ENOSPC can surface here even when every earlier write succeeded;
+            // keep the previous records live and the replacement pending then.
+            // Reference: tantivy 3a55bc98, src/directory/mmap_directory/mod.rs:
+            // 372-376 flushes the temporary writer before publishing its file.
+            // The stage is consumed here whether or not the send runs: an
+            // early error drops it, and the unnamed file goes with it.
+            let staged_len = staged.raw_bytes();
+            let mut reader = None;
+            if send_err.is_none() {
+                match staged.into_reader() {
+                    Ok((r, _disk)) => reader = Some(r),
+                    Err(error) => {
+                        send_err = Some(format!("finish staged records for {}: {error}", f.rel));
+                    }
+                }
+            } else {
+                drop(staged);
+            }
             // Visibility begins only after extraction and the second
-            // full-content verification. Delete-before-replace makes
-            // a retry clean up any partial prior attempt.
+            // full-content verification and stage finalization.
+            // Delete-before-replace makes a retry clean up any partial prior attempt.
             if send_err.is_none() && cleanup_required.contains(key) {
                 let prior = superseded.get(&f.rel);
                 let mut indices: Vec<String> = fa
@@ -11314,12 +12326,7 @@ fn run_index_report_inner(
                     }
                 }
             }
-            if send_err.is_none() {
-                if let Err(error) = staged.as_file_mut().rewind() {
-                    send_err = Some(format!("rewind staged records for {}: {error}", f.rel));
-                }
-            }
-            if send_err.is_none() {
+            if let Some(mut reader) = reader.filter(|_| send_err.is_none()) {
                 // The second half of a mailbox's bar: staged bytes
                 // handed to the engine, out of staged bytes in total.
                 // Credit is taken at submission: the shared buffer
@@ -11327,9 +12334,7 @@ fn run_index_report_inner(
                 // flush carries them, and the bar measures reading
                 // work, not wire time.
                 let credit_send = sn.family == Family::Mbox;
-                let staged_len = staged.as_file().metadata().map(|m| m.len()).unwrap_or(0);
                 let mut staged_sent = 0u64;
-                let mut reader = BufReader::new(staged.as_file_mut());
                 // A LOCAL chunk, not the bulk: chunks join whatever
                 // the other workers are staging in the shared buffer,
                 // so a small file stops paying for its own round-trip.
@@ -11395,7 +12400,54 @@ fn run_index_report_inner(
             // nor the journal commit may run.
             if send_err.is_none() {
                 if let Err(e) = pipe.settle(file_token) {
-                    send_err = Some(e);
+                    match pipe.take_too_large(file_token) {
+                        // The server refused a record as too large, which the
+                        // same record will hit on every rerun: set the file
+                        // aside and keep going, as for any junk file (#2807).
+                        // Its accepted records are removed first, so a junk
+                        // file is never half searchable.
+                        Some(reason) => {
+                            pipe.quiesce(file_token);
+                            let query = replacement_purge_query(key, &f.rel, None);
+                            let indices: BTreeSet<String> = fa
+                                .assignments
+                                .iter()
+                                .filter_map(|(_, slug)| ds_rt.get(slug).map(|rt| rt.index.clone()))
+                                .collect();
+                            for index in &indices {
+                                if let Err(error) = es.delete_by_query(index, &query) {
+                                    send_err = Some(format!(
+                                        "{}: remove its records after the server refused one as \
+                                         too large: {error:#}",
+                                        f.rel
+                                    ));
+                                    break;
+                                }
+                            }
+                            if send_err.is_none() {
+                                extra_junk.lock().unwrap().push(JunkFile {
+                                    file_key: key.clone(),
+                                    rel: f.rel.clone(),
+                                    format: format_str(Some(&sn)),
+                                    status: "junk".into(),
+                                    reason: format!(
+                                        "set aside at index time: the server refused a record \
+                                         from this file: {reason}. On a semantic field the \
+                                         vectors the server adds count toward that limit; \
+                                         `--no-semantic` indexes the file without them"
+                                    ),
+                                    bytes: f.size,
+                                });
+                                pr.note(&format!(
+                                    "{}: set aside, the server refused a record from it as \
+                                     over its per-document size limit",
+                                    f.rel
+                                ));
+                                continue;
+                            }
+                        }
+                        None => send_err = Some(format!("{}: {e}", f.rel)),
+                    }
                 }
             }
             // Second-brain edges for this file (§6.7): only after the
@@ -11409,6 +12461,9 @@ fn run_index_report_inner(
                     let out = detect::assemble(&edge_drafts, &gr.edges_index, gr.created_at_ms);
                     gr.self_dropped
                         .fetch_add(out.self_dropped, Ordering::Relaxed);
+                    // Counted per file, not from the shared total, which
+                    // other workers move at the same time.
+                    let edge_refused = AtomicU64::new(0);
                     let mut ebuf: Vec<u8> = Vec::new();
                     for edge in &out.edges {
                         ebuf.extend_from_slice(&edge.ndjson);
@@ -11416,7 +12471,7 @@ fn run_index_report_inner(
                             && record_bulk_outcome(
                                 &es,
                                 std::mem::take(&mut ebuf),
-                                &rejected_records,
+                                &edge_refused,
                                 &bulk_errors,
                                 &mut send_err,
                             )
@@ -11425,13 +12480,17 @@ fn run_index_report_inner(
                         }
                     }
                     if send_err.is_none() && !ebuf.is_empty() {
-                        record_bulk_outcome(
-                            &es,
-                            ebuf,
-                            &rejected_records,
-                            &bulk_errors,
-                            &mut send_err,
-                        );
+                        record_bulk_outcome(&es, ebuf, &edge_refused, &bulk_errors, &mut send_err);
+                    }
+                    // A refused edge is a failed send too: leave the file
+                    // un-journaled so the rerun republishes it (#2807).
+                    let refused = edge_refused.load(Ordering::Relaxed);
+                    rejected_records.fetch_add(refused, Ordering::Relaxed);
+                    if send_err.is_none() && refused > 0 {
+                        send_err = Some(format!(
+                            "{}: the backend refused {refused} of this file's graph edge(s)",
+                            f.rel
+                        ));
                     }
                     if send_err.is_none() {
                         let mut written = gr.written.lock().unwrap();
@@ -11760,22 +12819,8 @@ fn run_index_report_inner(
             }
         }
         if let Some(t) = &d.time_field {
-            let body = json!({"size":0,"aggs":{
-                "mn":{"min":{"field":t}},"mx":{"max":{"field":t}}}});
-            if let Ok(v) = es.search(&d.index, &body) {
-                let get = |k: &str| -> Option<String> {
-                    let a = v.pointer(&format!("/aggregations/{k}"))?;
-                    a.get("value_as_string")
-                        .and_then(|s| s.as_str())
-                        .map(|s| s.to_string())
-                        .or_else(|| {
-                            a.get("value").and_then(|f| f.as_f64()).and_then(|ms| {
-                                chrono::DateTime::from_timestamp_millis(ms as i64)
-                                    .map(|d| infer::dates::to_rfc3339_millis(&d))
-                            })
-                        })
-                };
-                ds_timerange.insert(d.slug.clone(), (get("mn"), get("mx")));
+            if let Ok(range) = dataset_time_range(&es, &d.index, t) {
+                ds_timerange.insert(d.slug.clone(), range);
             }
         }
     }
@@ -11790,8 +12835,9 @@ fn run_index_report_inner(
     // "the corpus has no match" from "nothing was ever written". This is
     // the last-resort catch for any rejection path the per-bulk
     // classification does not recognise.
-    let (files_done_journaled, journal_records) = {
+    let (files_done_journaled, journal_records, left_empty) = {
         let journal = journal_mx.lock().unwrap();
+        let left_empty = datasets_left_empty(&plan, &journal.done, &ds_counts, &excluded_file_keys);
         // #2314: a file swept because it left the folder is still in
         // `journal.done` until the next plan write forgets to republish it.
         // Those records are supposed to be gone. Counting them made a folder
@@ -11799,18 +12845,19 @@ fn run_index_report_inner(
         let mut files_done_journaled = 0usize;
         let mut journal_records = 0u64;
         for (key, done) in &journal.done {
-            if plan.files.contains_key(key) {
+            if plan.files.contains_key(key) && !excluded_file_keys.contains(key) {
                 files_done_journaled += 1;
                 journal_records += done.records;
             }
         }
-        (files_done_journaled, journal_records)
+        (files_done_journaled, journal_records, left_empty)
     };
     let live_records: u64 = ds_counts.values().sum();
     if !count_unknown.is_empty() {
         pr.warn(&format!(
             "finalize-count: {} dataset index(es) did not answer a count, so the \
-             zero-live check was not applied. The journal records {journal_records} \
+             all-indices zero-live check was not applied. Independently confirmed \
+             empty datasets are still checked. The journal records {journal_records} \
              record(s). {}",
             count_unknown.len(),
             count_unknown.join(" | ")
@@ -11832,6 +12879,36 @@ fn run_index_report_inner(
             state_dir: state_dir.display().to_string(),
         }
         .into());
+    }
+    if !left_empty.is_empty() {
+        // A confirmed empty target still matters when another count is unknown.
+        // This is not evidence that the entire destination was wiped.
+        let named: Vec<String> = left_empty
+            .iter()
+            .map(|d| match d.records {
+                Some(records) => format!(
+                    "{} ({} record(s) from {} file(s))",
+                    d.index, records, d.files
+                ),
+                None => format!(
+                    "{} ({} contributing file(s); record count not attributable per dataset)",
+                    d.index, d.files
+                ),
+            })
+            .collect();
+        anyhow::bail!(
+            "autoindex verification failed: {} of the {} dataset index(es) hold 0 live \
+             documents although completed files have journaled records and every target \
+             of those files returned zero: {}. Counts from files shared by several \
+             datasets cannot be assigned to a particular target. Other datasets may be \
+             live or unverified; the run is not reported as indexed. Check server-side \
+             write refusals and whether the target indices were deleted. Journal \
+             state dir: {}. Fix the cause, then rerun with --fresh to re-index from scratch",
+            left_empty.len(),
+            plan.datasets.len(),
+            named.join(", "),
+            state_dir.display()
+        );
     }
 
     // correlations
@@ -12721,8 +13798,12 @@ fn run_index_report_inner(
     if !appeared_json.is_empty() {
         pr.set_done_json(appeared_json.clone());
     }
+    // #2411: new files absent from a frozen plan need a rebuild. Do not mark
+    // that stale-plan outcome ok. Other exit-3 outcomes still use their existing
+    // flags (for example datasets_refused); ok alone is not full coverage.
+    let complete = pdf_worker_unavailable.is_none() && skipped_appeared == 0;
     pr.finish(
-        pdf_worker_unavailable.is_none(),
+        complete,
         code,
         // A worker that cannot start wins the `reason`: exit 3 would call a
         // missing PDF family success (#2336). A stale plan is next, because
@@ -12920,6 +14001,40 @@ fn format_str(sn: Option<&Sniffed>) -> String {
 
 // ─── map subcommand ──────────────────────────────────────────────────────
 
+/// A local data dir that already exists, as the restart hint needs it: the
+/// directory and the admin key its node wrote there (#2941).
+struct ExistingNode {
+    data_dir: std::path::PathBuf,
+    admin_key: std::path::PathBuf,
+}
+
+impl ExistingNode {
+    /// Find the data dir a local command would have been talking to, if one
+    /// exists.
+    ///
+    /// Discovery is the same list every other command uses — the server's
+    /// `~/.xerj/by-port/<port>` pointer first, then the documented data dirs —
+    /// so the hint names a directory that is really there instead of guessing.
+    fn discover(url: &str) -> Option<Self> {
+        let found = xerj_common::localauth::discover_local_admin_key_for_url_with_origin(url)?;
+        let data_dir = found.path.parent()?.to_path_buf();
+        Some(Self {
+            data_dir,
+            admin_key: found.path,
+        })
+    }
+
+    /// The recipe for bringing the existing node back up, auth on.
+    fn restart_hint(&self) -> String {
+        format!(
+            "A XERJ data dir already exists at {dir}. Restart that node instead of starting an \
+             empty one:\n  xerj --data-dir {dir} &\n  export XERJ_API_KEY=\"$(cat {key})\"",
+            dir = self.data_dir.display(),
+            key = self.admin_key.display(),
+        )
+    }
+}
+
 /// What autoindex and `xerj map` say when the node does not answer.
 ///
 /// A connect error is the common first-run miss (`xerj map` with nothing
@@ -12928,26 +14043,76 @@ fn format_str(sn: Option<&Sniffed>) -> String {
 fn node_ping_failure(url: &str, err: &anyhow::Error) -> String {
     if esclient::Es::ping_failure_is_auth(err) {
         format!("the node at {url} answered, but authentication failed.\n{err:#}")
+    } else if err.is::<esclient::UnexpectedNode>() {
+        let endpoint = xerj_common::config::redact_url_userinfo(url);
+        format!("the endpoint at {endpoint} answered, but {err}. Check the port or pass --url for a running XERJ node.")
     } else {
-        format!(
-            "no XERJ node reachable at {url} ({err:#})\n\n\
-             Start one, then re-run this command:\n  \
-             xerj --insecure --data-dir ./.xerj-data &\n\n\
-             (or point at an existing node with --url / $XERJ_URL)"
-        )
+        let existing = ExistingNode::discover(url);
+        node_ping_failure_text(url, err, existing.as_ref())
     }
+}
+
+/// [`node_ping_failure`] with the discovery result passed in, so the decision is
+/// testable without depending on what data dirs this machine happens to have.
+fn node_ping_failure_text(
+    url: &str,
+    err: &anyhow::Error,
+    existing: Option<&ExistingNode>,
+) -> String {
+    let loopback = loopback_retry_hint(url).unwrap_or_default();
+    // #2941: a first run on a machine that already has a data dir used to be
+    // told to create a new, empty one — then the existing indexes looked gone.
+    // Name the node that is already there, with the auth-on path, and keep the
+    // fresh-start recipe for the genuinely first run.
+    let start = match existing {
+        Some(node) => format!(
+            "{}\n\n(or point at an existing node with --url; `--insecure` is only \
+             for a throwaway local node, because it disables auth for every client)",
+            node.restart_hint()
+        ),
+        None => "Start one, then re-run this command:\n  \
+                 xerj --insecure --data-dir ./.xerj-data &\n\n\
+                 (or point at an existing node with --url)"
+            .to_string(),
+    };
+    format!("no XERJ node reachable at {url} ({err:#})\n\n{start}{loopback}")
+}
+
+/// #2688 — the client defaults to `http://localhost:9200` while the node binds
+/// `127.0.0.1` by default. Where `localhost` resolves to `::1` first (seen on
+/// Windows) a running node looks absent, so a `localhost` URL gets the same
+/// URL with the IPv4 loopback spelled out. Any other host gets nothing.
+fn loopback_retry_hint(url: &str) -> Option<String> {
+    let mut parsed = reqwest::Url::parse(url).ok()?;
+    if !parsed.host_str()?.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    parsed.set_host(Some("127.0.0.1")).ok()?;
+    let mut retry = parsed.to_string();
+    if !url.ends_with('/') && retry.ends_with('/') {
+        retry.pop();
+    }
+    Some(format!(
+        "\n\nIf a node is running, `localhost` may have resolved to an address it does \
+         not listen on (it binds 127.0.0.1 by default). Try:\n  --url {retry}"
+    ))
 }
 
 #[cfg(test)]
 mod node_ping_failure_tests {
-    use super::node_ping_failure;
+    use super::{node_ping_failure_text, ExistingNode};
+
+    /// A machine with no data dir: the first-run recipe.
+    fn no_existing_dir(url: &str, err: &anyhow::Error) -> String {
+        node_ping_failure_text(url, err, None)
+    }
 
     #[test]
     fn an_unreachable_node_gets_the_start_recipe() {
         let err = anyhow::anyhow!(
             "endpoint unreachable: http://127.0.0.1:9: Connection refused (os error 111)"
         );
-        let msg = node_ping_failure("http://127.0.0.1:9", &err);
+        let msg = no_existing_dir("http://127.0.0.1:9", &err);
         assert!(
             msg.contains("no XERJ node reachable at http://127.0.0.1:9"),
             "{msg}"
@@ -12958,15 +14123,60 @@ mod node_ping_failure_tests {
         );
         assert!(msg.contains("--url"), "{msg}");
         assert!(!msg.contains("authentication failed"), "{msg}");
+        assert!(!msg.contains("may have resolved"), "{msg}");
+    }
+
+    #[test]
+    fn a_refused_localhost_url_suggests_the_ipv4_loopback() {
+        let err = anyhow::anyhow!(
+            "endpoint unreachable: http://localhost:9200: Connection refused (os error 10061)"
+        );
+        let msg = no_existing_dir("http://localhost:9200", &err);
+        assert!(msg.ends_with("--url http://127.0.0.1:9200"), "{msg}");
+        assert!(
+            msg.contains("xerj --insecure --data-dir ./.xerj-data"),
+            "{msg}"
+        );
+        // The caller's scheme, case and port are kept.
+        let msg = no_existing_dir("https://LocalHost:9443", &err);
+        assert!(msg.ends_with("--url https://127.0.0.1:9443"), "{msg}");
+        // An auth failure on localhost is not a resolution problem.
+        let auth = anyhow::anyhow!("GET / failed (HTTP 401)");
+        let msg = super::node_ping_failure("http://localhost:9200", &auth);
+        assert!(!msg.contains("127.0.0.1"), "{msg}");
     }
 
     #[test]
     fn an_auth_failure_does_not_say_the_node_is_down() {
         let err = anyhow::anyhow!("GET / failed (HTTP 401)");
-        let msg = node_ping_failure("http://127.0.0.1:9200", &err);
+        let msg = super::node_ping_failure("http://127.0.0.1:9200", &err);
         assert!(msg.contains("authentication failed"), "{msg}");
         assert!(!msg.contains("no XERJ node reachable"), "{msg}");
         assert!(!msg.contains("xerj --insecure"), "{msg}");
+    }
+
+    /// #2941: with an existing data dir, the hint must restart that node with
+    /// its admin key — not tell the reader to create a second, empty one.
+    #[test]
+    fn an_existing_data_dir_gets_its_own_restart_recipe() {
+        let err = anyhow::anyhow!(
+            "endpoint unreachable: http://127.0.0.1:9200: Connection refused (os error 111)"
+        );
+        let existing = ExistingNode {
+            data_dir: "/work/xerj-data".into(),
+            admin_key: "/work/xerj-data/admin.key".into(),
+        };
+        let msg = node_ping_failure_text("http://127.0.0.1:9200", &err, Some(&existing));
+        assert!(msg.contains("already exists at /work/xerj-data"), "{msg}");
+        assert!(msg.contains("xerj --data-dir /work/xerj-data &"), "{msg}");
+        assert!(
+            msg.contains("XERJ_API_KEY=\"$(cat /work/xerj-data/admin.key)\""),
+            "{msg}"
+        );
+        assert!(
+            !msg.contains("--insecure --data-dir"),
+            "an existing dir is not replaced by a fresh insecure node: {msg}"
+        );
     }
 }
 
@@ -12988,6 +14198,7 @@ fn run_remove(cfg: cli::RemoveCfg) -> Result<i32> {
         yes: cfg.yes,
         prompt,
         state_dir: cfg.state_dir,
+        uncataloged: cfg.uncataloged,
     })?;
     println!(
         "{}",
@@ -13000,9 +14211,12 @@ fn run_remove(cfg: cli::RemoveCfg) -> Result<i32> {
 }
 
 fn run_map(cfg: MapCfg) -> Result<i32> {
+    let report_stage = cfg.report.as_ref().map(map_report::prepare).transpose()?;
     if let Some(note) = &cfg.xerj_url_note {
         eprintln!("autoindex: {note}");
     }
+    // #3267: a stopped loopback node is started (detached) before the read.
+    xerj_common::localnode::ensure_for_cli("autoindex map", &cfg.url);
     let es = Es::new(&cfg.url, cfg.api_key.clone())?;
     // The same first-run miss as `xerj search`: nothing is listening, and a
     // raw `endpoint unreachable` does not say how to start a node.
@@ -13014,7 +14228,16 @@ fn run_map(cfg: MapCfg) -> Result<i32> {
         if let Some(s) = sort {
             body["sort"] = s;
         }
-        let v = es.search(catalog::CATALOG_INDEX, &body)?;
+        let v = es
+            .search_present(catalog::CATALOG_INDEX, &body)?
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "autoindex catalog {} is missing (HTTP 404). {} {}",
+                    catalog::CATALOG_INDEX,
+                    flood::map_data_dir_hint(flood::data_dir(&es).as_deref(), &cfg.url),
+                    catalog::MAP_NAMESPACE_HINT
+                )
+            })?;
         Ok(v.pointer("/hits/hits")
             .and_then(|h| h.as_array())
             .map(|arr| {
@@ -13046,17 +14269,22 @@ fn run_map(cfg: MapCfg) -> Result<i32> {
     if datasets.is_empty() {
         if let Some(prefix) = cfg.prefix.as_deref() {
             eprintln!(
-                "no autoindex catalog found for --prefix {prefix} at {} (index {}) — run `xerj autoindex <folder> --prefix {prefix}` first",
+                "no autoindex datasets match --prefix {prefix} at {} (catalog {})",
                 cfg.url,
                 catalog::CATALOG_INDEX
             );
         } else {
             eprintln!(
-                "no autoindex catalog found at {} (index {}) — run `xerj autoindex <folder>` first",
+                "no autoindex datasets match at {} (catalog {})",
                 cfg.url,
                 catalog::CATALOG_INDEX
             );
         }
+        eprintln!(
+            "{}",
+            flood::map_data_dir_hint(flood::data_dir(&es).as_deref(), &cfg.url)
+        );
+        eprintln!("{}", catalog::MAP_NAMESPACE_HINT);
         return Ok(1);
     }
     let mut run_must = vec![json!({"term": {"doc_kind": "run"}})];
@@ -13178,6 +14406,13 @@ fn run_map(cfg: MapCfg) -> Result<i32> {
     if let Some(prefix) = cfg.prefix.as_deref() {
         junk_files.retain(|f| catalog::file_matches_prefix(f, prefix));
         duplicate_files.retain(|f| catalog::file_matches_prefix(f, prefix));
+    }
+    if let Some(output) = &cfg.report {
+        let report =
+            map_report::Report::collect(&es, &runs, &datasets, &junk_files, output.redact_paths);
+        report.publish(report_stage.expect("report staging was prepared"), output)?;
+        println!("report: {}", output.path.display());
+        return Ok(0);
     }
     if cfg.json {
         let (start, end) =
@@ -13371,16 +14606,18 @@ impl CatalogSummary {
         if !matched.is_empty() {
             return matched;
         }
-        let any_other_run = self.datasets.iter().any(|d| {
-            d.get("run_id")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.is_empty())
-        });
-        if any_other_run {
-            Vec::new()
-        } else {
-            self.datasets.iter().collect()
-        }
+        // Nothing matched this run. Keep untagged legacy docs (missing or
+        // empty `run_id`) and drop docs stamped with a different run. One
+        // other-run doc must not discard the untagged ones: the fallback
+        // page mixes both, and the doc comment counts the untagged docs.
+        self.datasets
+            .iter()
+            .filter(|d| {
+                d.get("run_id")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty)
+            })
+            .collect()
     }
 }
 
@@ -13393,7 +14630,7 @@ impl CatalogSummary {
 /// instead of inventing a number (the repo's honest-claims rule).
 pub fn fetch_catalog_summary(url: &str, api_key: Option<String>) -> Result<CatalogSummary> {
     let es = Es::new(url, api_key)?;
-    es.ping()?;
+    es.ping_xerj()?;
     let fetch = |query: Value, size: usize, sort: Option<Value>| -> Result<Vec<Value>> {
         let mut body = json!({"query": query, "size": size});
         if let Some(s) = sort {
@@ -14600,6 +15837,110 @@ mod map_metadata_tests {
         }
     }
 
+    fn dataset(slug: &str) -> PlanDataset {
+        PlanDataset {
+            slug: slug.into(),
+            index: format!("ax-{slug}"),
+            family: "text".into(),
+            group: None,
+            specs: vec![],
+            time_field: None,
+            semantic_field: None,
+            text_analyzer: None,
+            scope: None,
+            sampled_records: 1,
+            file_count: 1,
+        }
+    }
+
+    fn done(key: &str, records: u64) -> (String, FileDone) {
+        (
+            key.into(),
+            FileDone {
+                file_key: key.into(),
+                path: format!("{key}.dat"),
+                records,
+                junk: 0,
+                bytes: 1,
+                dropped_by_dataset: HashMap::new(),
+                generation: None,
+            },
+        )
+    }
+
+    /// #2407: a live sibling must not hide a dataset that holds nothing. The
+    /// prose file wrote only to `docs`, which answers 0 while `json` is live.
+    /// A file that also feeds a live dataset cannot be shown missing (the
+    /// journal has one count per file), and a dataset with no count is
+    /// unknown, not empty.
+    #[test]
+    fn a_dataset_left_empty_beside_a_live_sibling_is_named() {
+        let plan = Plan {
+            datasets: vec![dataset("docs"), dataset("json"), dataset("mixed")],
+            files: HashMap::from([
+                ("prose-1".into(), assignment(&["docs"])),
+                ("prose-2".into(), assignment(&["docs"])),
+                ("rows".into(), assignment(&["json"])),
+                ("both".into(), assignment(&["mixed", "json"])),
+                ("unknown".into(), assignment(&["refused"])),
+            ]),
+            ..Plan::default()
+        };
+        let journal = HashMap::from([
+            done("prose-1", 3),
+            done("prose-2", 2),
+            done("rows", 120),
+            done("both", 4),
+            done("unknown", 9),
+            // Swept from the folder: in the journal, not in the plan (#2314).
+            done("gone", 7),
+        ]);
+        let counts = HashMap::from([
+            ("docs".to_string(), 0),
+            ("json".to_string(), 120),
+            ("mixed".to_string(), 0),
+        ]);
+        assert_eq!(
+            datasets_left_empty(&plan, &journal, &counts, &HashSet::new()),
+            [EmptyDataset {
+                index: "ax-docs".into(),
+                records: Some(5),
+                files: 2,
+            }]
+        );
+
+        let deliberately_excluded = HashSet::from(["prose-1".into(), "prose-2".into()]);
+        assert!(
+            datasets_left_empty(&plan, &journal, &counts, &deliberately_excluded).is_empty(),
+            "intentional exclusion sweeps are not missing writes"
+        );
+
+        // Every dataset live: nothing to name.
+        let live = HashMap::from([
+            ("docs".to_string(), 5),
+            ("json".to_string(), 120),
+            ("mixed".to_string(), 0),
+        ]);
+        assert!(datasets_left_empty(&plan, &journal, &live, &HashSet::new()).is_empty());
+
+        // A file whose every dataset is empty names each of them.
+        let both_empty = HashMap::from([
+            ("docs".to_string(), 5),
+            ("json".to_string(), 0),
+            ("mixed".to_string(), 0),
+        ]);
+        let ambiguous = datasets_left_empty(&plan, &journal, &both_empty, &HashSet::new());
+        assert!(
+            ambiguous.iter().all(|dataset| dataset.records.is_none()),
+            "one file's shared count must not be duplicated into each dataset: {ambiguous:?}"
+        );
+        let named: Vec<String> = datasets_left_empty(&plan, &journal, &both_empty, &HashSet::new())
+            .into_iter()
+            .map(|d| d.index)
+            .collect();
+        assert_eq!(named, ["ax-json", "ax-mixed"]);
+    }
+
     #[test]
     fn unchanged_resume_keeps_durable_assignment_aware_dataset_bytes() {
         let _guard = state::FILE_DONE_IO_FAILPOINT_TEST_LOCK
@@ -14988,6 +16329,12 @@ mod generation_contract_identity_tests {
         );
 
         let stale = outcome_headline(3, 0, 0, false, 2, None, 0);
+        // #2411: the prefix is the contract. `ok:` says "this folder is
+        // searchable"; a stale plan leaves files on disk out of the index, so
+        // the line must not claim that.
+        assert!(stale.starts_with("not ok:"), "{stale}");
+        assert!(stale.contains("does not cover this folder"), "{stale}");
+        assert!(stale.contains("not searchable"), "{stale}");
         assert!(stale.contains("exit 3 (stale-resume-plan)"), "{stale}");
         assert!(
             stale.contains("2 files skipped because the resumed plan is stale"),
@@ -16075,6 +17422,7 @@ mod bulk_pipe_tests {
     fn outcome() -> BulkOutcome {
         BulkOutcome {
             item_errors: 0,
+            refused: Vec::new(),
             server_errors: 0,
             first_error: None,
             first_server_error: None,
@@ -16100,15 +17448,7 @@ mod bulk_pipe_tests {
     fn small_files_coalesce_into_one_bulk() {
         let bodies = Mutex::new(Vec::new());
         let rejected = AtomicU64::new(0);
-        let errors = Mutex::new(Vec::new());
-        let pipe = BulkPipe::new(
-            recording_send(&bodies),
-            1 << 20,
-            5000,
-            &rejected,
-            &errors,
-            1,
-        );
+        let pipe = BulkPipe::new(recording_send(&bodies), 1 << 20, 5000, &rejected, 1);
 
         let t1 = pipe.token();
         let t2 = pipe.token();
@@ -16144,8 +17484,7 @@ mod bulk_pipe_tests {
     fn an_oversized_chunk_flushes_inline() {
         let bodies = Mutex::new(Vec::new());
         let rejected = AtomicU64::new(0);
-        let errors = Mutex::new(Vec::new());
-        let pipe = BulkPipe::new(recording_send(&bodies), 64, 5000, &rejected, &errors, 1);
+        let pipe = BulkPipe::new(recording_send(&bodies), 64, 5000, &rejected, 1);
 
         let t = pipe.token();
         let big: Vec<u8> = vec![b'x'; 200];
@@ -16167,8 +17506,7 @@ mod bulk_pipe_tests {
     fn abandoned_workers_do_not_hold_back_the_residual_buffer() {
         let bodies = Mutex::new(Vec::new());
         let rejected = AtomicU64::new(0);
-        let errors = Mutex::new(Vec::new());
-        let pipe = BulkPipe::new(recording_send(&bodies), 64, 5000, &rejected, &errors, 4);
+        let pipe = BulkPipe::new(recording_send(&bodies), 64, 5000, &rejected, 4);
         pipe.abandon_workers(3);
 
         let t = pipe.token();
@@ -16191,13 +17529,11 @@ mod bulk_pipe_tests {
     #[test]
     fn a_failed_bulk_fails_every_file_it_carried() {
         let rejected = AtomicU64::new(0);
-        let errors = Mutex::new(Vec::new());
         let pipe = BulkPipe::new(
             |_body| Err(anyhow::anyhow!("connection reset by peer")),
             1 << 20,
             5000,
             &rejected,
-            &errors,
             1,
         );
         let t1 = pipe.token();
@@ -16223,7 +17559,6 @@ mod bulk_pipe_tests {
     #[test]
     fn a_later_successful_bulk_does_not_erase_an_earlier_failure() {
         let rejected = AtomicU64::new(0);
-        let errors = Mutex::new(Vec::new());
         let attempts = Mutex::new(0);
         let pipe = BulkPipe::new(
             {
@@ -16242,7 +17577,6 @@ mod bulk_pipe_tests {
             1 << 20,
             1,
             &rejected,
-            &errors,
             1,
         );
         let big_file = pipe.token();
@@ -16271,7 +17605,6 @@ mod bulk_pipe_tests {
     #[test]
     fn server_errors_settle_err_without_poisoning_later_batches() {
         let rejected = AtomicU64::new(0);
-        let errors = Mutex::new(Vec::new());
         let attempts = Mutex::new(0);
         let pipe = BulkPipe::new(
             {
@@ -16293,7 +17626,6 @@ mod bulk_pipe_tests {
             1 << 20,
             5000,
             &rejected,
-            &errors,
             1,
         );
         let bad = pipe.token();
@@ -16307,16 +17639,58 @@ mod bulk_pipe_tests {
         pipe.retire();
     }
 
-    /// Per-item rejections are counted and surfaced but stay non-fatal — the
-    /// file's OTHER records are live and it journals complete.
+    /// A refused record fails only the file whose `_id` it carried, so that
+    /// file is not journaled; a neighbour in the same bulk settles Ok (#2807).
+    /// A refusal the pipe cannot attribute fails every file in the bulk.
+    /// #2807: a file is set aside only when every refusal it got was a size
+    /// refusal. A size refusal in one bulk and a mapping refusal in a later one
+    /// must fail the run, not set the file aside; the flag is not sticky.
     #[test]
-    fn item_errors_are_counted_and_non_fatal() {
+    fn a_file_with_any_other_refusal_is_not_set_aside() {
         let rejected = AtomicU64::new(0);
-        let errors = Mutex::new(Vec::new());
+        let calls = AtomicU64::new(0);
+        let pipe = BulkPipe::new(
+            |_body| {
+                let first = calls.fetch_add(1, Ordering::Relaxed) == 0;
+                Ok(BulkOutcome {
+                    item_errors: 1,
+                    refused: vec![crate::esclient::RefusedItem {
+                        id: Some(if first { "a-1" } else { "a-2" }.into()),
+                        error: if first { "too large" } else { "mapper refused" }.into(),
+                        too_large: first,
+                    }],
+                    first_error: Some("refused".into()),
+                    ..outcome()
+                })
+            },
+            1,
+            5000,
+            &rejected,
+            1,
+        );
+        let a = pipe.token();
+        pipe.submit(a, b"{\"index\":{\"_id\":\"a-1\"}}\n{}\n".to_vec(), 1);
+        pipe.submit(a, b"{\"index\":{\"_id\":\"a-2\"}}\n{}\n".to_vec(), 1);
+        pipe.settle(a).unwrap_err();
+        pipe.quiesce(a);
+        assert_eq!(calls.load(Ordering::Relaxed), 2, "both bulks landed");
+        assert_eq!(pipe.take_too_large(a), None);
+        pipe.retire();
+    }
+
+    #[test]
+    fn a_refused_record_fails_only_its_own_file() {
+        let rejected = AtomicU64::new(0);
+        let refused = |id: Option<&str>| crate::esclient::RefusedItem {
+            id: id.map(str::to_owned),
+            error: "mapper refused field".into(),
+            too_large: false,
+        };
         let pipe = BulkPipe::new(
             |_body| {
                 Ok(BulkOutcome {
-                    item_errors: 2,
+                    item_errors: 1,
+                    refused: vec![refused(Some("a-1"))],
                     first_error: Some("mapper refused field".into()),
                     ..outcome()
                 })
@@ -16324,14 +17698,43 @@ mod bulk_pipe_tests {
             1 << 20,
             5000,
             &rejected,
-            &errors,
+            2,
+        );
+        let a = pipe.token();
+        let b = pipe.token();
+        pipe.submit(a, b"{\"index\":{\"_id\":\"a-1\"}}\n{}\n".to_vec(), 1);
+        pipe.submit(b, b"{\"index\":{\"_id\":\"b-1\"}}\n{}\n".to_vec(), 1);
+        let error = pipe.settle(a).unwrap_err();
+        assert!(
+            error.contains("refused 1 of this file's record(s)"),
+            "{error}"
+        );
+        pipe.settle(b)
+            .expect("a file whose records were all accepted settles Ok");
+        assert_eq!(rejected.load(Ordering::Relaxed), 1);
+        pipe.retire();
+
+        let rejected = AtomicU64::new(0);
+        let pipe = BulkPipe::new(
+            |_body| {
+                Ok(BulkOutcome {
+                    item_errors: 1,
+                    refused: vec![refused(None)],
+                    first_error: Some("mapper refused field".into()),
+                    ..outcome()
+                })
+            },
+            1 << 20,
+            5000,
+            &rejected,
             1,
         );
         let t = pipe.token();
         pipe.submit(t, b"a\n".to_vec(), 3);
-        pipe.settle(t).expect("item errors do not fail the file");
-        assert_eq!(rejected.load(Ordering::Relaxed), 2);
-        assert_eq!(errors.lock().unwrap().len(), 1);
+        assert!(
+            pipe.settle(t).is_err(),
+            "an unattributed refusal fails the file"
+        );
         pipe.retire();
     }
 
@@ -16341,15 +17744,7 @@ mod bulk_pipe_tests {
     fn a_file_with_no_records_settles_without_sending() {
         let bodies = Mutex::new(Vec::new());
         let rejected = AtomicU64::new(0);
-        let errors = Mutex::new(Vec::new());
-        let pipe = BulkPipe::new(
-            recording_send(&bodies),
-            1 << 20,
-            5000,
-            &rejected,
-            &errors,
-            1,
-        );
+        let pipe = BulkPipe::new(recording_send(&bodies), 1 << 20, 5000, &rejected, 1);
         let t = pipe.token();
         pipe.settle(t).expect("pre-resolved");
         pipe.retire();
@@ -16365,7 +17760,6 @@ mod bulk_pipe_tests {
     #[test]
     fn wire_slots_overlap_instead_of_serializing() {
         let rejected = AtomicU64::new(0);
-        let errors = Mutex::new(Vec::new());
         let concurrent = AtomicU64::new(0);
         let peak = AtomicU64::new(0);
         let pipe = BulkPipe::new(
@@ -16383,7 +17777,6 @@ mod bulk_pipe_tests {
             64,
             5000,
             &rejected,
-            &errors,
             4,
         );
         let tokens: Vec<_> = (0..4).map(|_| pipe.token()).collect();
@@ -16412,7 +17805,6 @@ mod bulk_pipe_tests {
     fn many_workers_many_files_coalesce_without_deadlock() {
         let bodies = Mutex::new(Vec::new());
         let rejected = AtomicU64::new(0);
-        let errors = Mutex::new(Vec::new());
         let pipe = BulkPipe::new(
             {
                 let bodies = &bodies;
@@ -16425,7 +17817,6 @@ mod bulk_pipe_tests {
             1 << 20,
             5000,
             &rejected,
-            &errors,
             8,
         );
         const WORKERS: usize = 8;
@@ -16447,6 +17838,279 @@ mod bulk_pipe_tests {
         assert!(
             n < WORKERS * FILES_PER_WORKER,
             "{WORKERS}x{FILES_PER_WORKER} files left as {n} bodies — no coalescing happened"
+        );
+    }
+
+    /// #2841: with every wire slot busy, two workers cross the cut and park.
+    /// When a slot frees, the first one awake ships the whole buffer, the
+    /// other's bytes with it. The other wakes to an empty buffer, so it can
+    /// never take a job of its own; it must still return once its bytes were
+    /// accepted. It used to park again, every 30 s, for good, and the run
+    /// stalled at 16 and 32 workers on a 26-file corpus.
+    #[test]
+    fn a_worker_whose_bytes_another_worker_shipped_returns() {
+        use std::sync::Condvar;
+        use std::time::{Duration, Instant};
+
+        // 'static, so a worker that never returns fails this test instead
+        // of hanging it inside a thread scope.
+        let gate: &'static (Mutex<bool>, Condvar) =
+            Box::leak(Box::new((Mutex::new(false), Condvar::new())));
+        let on_wire: &'static AtomicU64 = Box::leak(Box::new(AtomicU64::new(0)));
+        let rejected: &'static AtomicU64 = Box::leak(Box::new(AtomicU64::new(0)));
+        let pipe = &*Box::leak(Box::new(BulkPipe::new(
+            move |_body| {
+                on_wire.fetch_add(1, Ordering::SeqCst);
+                let (open, cv) = gate;
+                let mut open = open.lock().unwrap();
+                while !*open {
+                    open = cv.wait(open).unwrap();
+                }
+                Ok(outcome())
+            },
+            64,
+            5000,
+            rejected,
+            10,
+        )));
+        let wait_until = |what: &str, ok: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !ok() {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        // Fill every wire slot with a body the gate holds.
+        for _ in 0..super::MAX_IN_FLIGHT {
+            let t = pipe.token();
+            std::thread::spawn(move || pipe.submit(t, vec![b'x'; 200], 1));
+        }
+        wait_until("every wire slot to be busy", &|| {
+            on_wire.load(Ordering::SeqCst) == super::MAX_IN_FLIGHT as u64
+        });
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut tokens = Vec::new();
+        for parked in 1..=2 {
+            let t = pipe.token();
+            tokens.push(t);
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                pipe.submit(t, vec![b'y'; 200], 1);
+                tx.send(t).unwrap();
+            });
+            wait_until("a worker to park on the full wire", &|| {
+                pipe.lock().parked_workers == parked
+            });
+        }
+
+        let (open, cv) = gate;
+        *open.lock().unwrap() = true;
+        cv.notify_all();
+
+        for _ in 0..2 {
+            rx.recv_timeout(Duration::from_secs(10))
+                .expect("both parked workers return once their bytes were shipped");
+        }
+        for t in tokens {
+            pipe.settle(t).expect("accepted");
+        }
+        assert_eq!(
+            on_wire.load(Ordering::SeqCst),
+            super::MAX_IN_FLIGHT as u64 + 1,
+            "the two parked workers' bytes rode one body"
+        );
+    }
+
+    /// A parked worker whose chunk another worker shipped must not return
+    /// until that chunk has landed, even when the wire frees up and the
+    /// buffer holds someone else's bytes it could ship instead. Returning
+    /// early let a file's tail settle `Ok` while its earlier chunk was still
+    /// on the wire, so a later failure of that chunk went unread.
+    #[test]
+    fn a_parked_worker_returns_only_after_its_own_chunk_lands() {
+        use std::sync::Condvar;
+        use std::time::{Duration, Instant};
+
+        type Gate = (Mutex<bool>, Condvar);
+        fn hold(gate: &Gate) {
+            let mut open = gate.0.lock().unwrap();
+            while !*open {
+                open = gate.1.wait(open).unwrap();
+            }
+        }
+        fn open(gate: &Gate) {
+            *gate.0.lock().unwrap() = true;
+            gate.1.notify_all();
+        }
+        let leak_gate =
+            || -> &'static Gate { Box::leak(Box::new((Mutex::new(false), Condvar::new()))) };
+        // Seven bodies of `x` and one of `z` fill the wire; the parked
+        // workers' shared body (it carries `a`) is held on its own gate.
+        let x_gate = leak_gate();
+        let z_gate = leak_gate();
+        let a_gate = leak_gate();
+        let on_wire: &'static AtomicU64 = Box::leak(Box::new(AtomicU64::new(0)));
+        let rejected: &'static AtomicU64 = Box::leak(Box::new(AtomicU64::new(0)));
+        let pipe = &*Box::leak(Box::new(BulkPipe::new(
+            move |body: Vec<u8>| {
+                on_wire.fetch_add(1, Ordering::SeqCst);
+                if body.contains(&b'a') {
+                    hold(a_gate);
+                } else if body.first() == Some(&b'x') {
+                    hold(x_gate);
+                } else if body.first() == Some(&b'z') {
+                    hold(z_gate);
+                }
+                Ok(outcome())
+            },
+            64,
+            5000,
+            rejected,
+            10,
+        )));
+        let wait_until = |what: &str, ok: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !ok() {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        for (fill, byte) in [(super::MAX_IN_FLIGHT - 1, b'x'), (1, b'z')] {
+            let busy = pipe.lock().in_flight + fill;
+            for _ in 0..fill {
+                let t = pipe.token();
+                std::thread::spawn(move || pipe.submit(t, vec![byte; 200], 1));
+            }
+            wait_until("the wire to fill", &|| pipe.lock().in_flight == busy);
+        }
+        assert_eq!(pipe.lock().in_flight, super::MAX_IN_FLIGHT);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut tokens = Vec::new();
+        for (parked, byte) in [(1, b'a'), (2, b'b')] {
+            let t = pipe.token();
+            tokens.push(t);
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                pipe.submit(t, vec![byte; 200], 1);
+                tx.send(t).unwrap();
+            });
+            wait_until("a worker to park on the full wire", &|| {
+                pipe.lock().parked_workers == parked
+            });
+        }
+
+        // One slot frees: one parked worker ships both chunks, held on the
+        // wire; the other parks again with its chunk in flight.
+        open(z_gate);
+        wait_until("the shared body to go out", &|| {
+            on_wire.load(Ordering::SeqCst) == super::MAX_IN_FLIGHT as u64 + 1
+        });
+        wait_until("the other worker to park again", &|| {
+            pipe.lock().parked_workers == 1
+        });
+
+        // Another file's sub-cut chunk waits in the buffer, then the rest of
+        // the wire frees up.
+        let c = pipe.token();
+        tokens.push(c);
+        pipe.submit(c, vec![b'c'; 10], 1);
+        open(x_gate);
+        wait_until("the x bodies to land", &|| pipe.lock().in_flight == 1);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            rx.try_recv().is_err(),
+            "a worker returned while its chunk was still on the wire"
+        );
+
+        open(a_gate);
+        for _ in 0..2 {
+            rx.recv_timeout(Duration::from_secs(10))
+                .expect("both workers return once their chunk has landed");
+        }
+        pipe.retire();
+        for t in tokens {
+            pipe.settle(t).expect("accepted");
+        }
+    }
+}
+
+#[cfg(test)]
+mod record_count_repair_tests {
+    use super::*;
+
+    fn index_cfg(args: &[&str]) -> IndexCfg {
+        match cli::parse(args.iter().map(|s| s.to_string()).collect()).expect("index argv") {
+            cli::Cmd::Index(cfg) => *cfg,
+            other => panic!("expected an index command, got {other:?}"),
+        }
+    }
+
+    fn remove_cfg(command: &str) -> cli::RemoveCfg {
+        let argv = shell_words(command);
+        assert_eq!(argv[..3], ["xerj", "autoindex", "remove"], "{command}");
+        match cli::parse(argv[2..].to_vec()).expect("the repair command must parse") {
+            cli::Cmd::Remove(cfg) => cfg,
+            other => panic!("expected autoindex remove, got {other:?}"),
+        }
+    }
+
+    /// The common case: default node, default state dir. `remove` derives
+    /// that journal from root, URL and prefix itself, so neither flag is
+    /// printed (#2669).
+    #[test]
+    fn default_node_and_state_dir_print_neither_flag() {
+        let cfg = index_cfg(&["/tmp/proj", "--prefix", "proj"]);
+        let state = Path::new("/home/me/.xerj/autoindex/derived");
+        assert_eq!(
+            record_count_repair_command(&cfg, "/tmp/proj", state),
+            "xerj autoindex remove --prefix proj --root /tmp/proj --yes"
+        );
+    }
+
+    /// A root that needs quoting reads back unchanged, with the run's
+    /// non-default node and explicit state dir.
+    #[test]
+    fn quoted_root_url_and_state_dir_read_back_through_the_parser() {
+        let root = "/tmp/it's a \"dir\" $HOME";
+        let cfg = index_cfg(&[
+            root,
+            "--prefix",
+            "proj",
+            "--url",
+            "http://node:9201",
+            "--state-dir",
+            "/tmp/state dir",
+        ]);
+        let state = cfg.state_dir.clone().unwrap();
+        let remove = remove_cfg(&record_count_repair_command(&cfg, root, &state));
+        assert_eq!(remove.prefix, "proj");
+        assert_eq!(remove.root.as_deref(), Some(root));
+        assert_eq!(remove.url, "http://node:9201");
+        assert_eq!(
+            remove.state_dir.as_deref(),
+            Some(Path::new("/tmp/state dir"))
+        );
+        assert!(remove.yes);
+    }
+
+    /// A watcher keeps running after the abort, so the advice stops it first.
+    #[test]
+    fn a_watcher_is_told_to_stop_before_the_remove() {
+        let mut cfg = index_cfg(&["/tmp/proj", "--prefix", "proj"]);
+        let state = Path::new("/state");
+        let command = record_count_repair_command(&cfg, "/tmp/proj", state);
+        assert_eq!(
+            record_count_repair_advice(&cfg, "/tmp/proj", state),
+            format!("To rebuild them, run `{command}`, then rerun this command")
+        );
+        cfg.watch = true;
+        assert_eq!(
+            record_count_repair_advice(&cfg, "/tmp/proj", state),
+            format!("Stop this watcher, run `{command}`, then start it again")
         );
     }
 }
@@ -16483,6 +18147,7 @@ mod legacy_rebuild_argv_tests {
         assert!(rebuilt.no_graph);
         assert_eq!(rebuilt.code_analyzer, cfg.code_analyzer, "{argv:?}");
         assert_eq!(rebuilt.stub_globs, cfg.stub_globs, "{argv:?}");
+        assert_eq!(rebuilt.default_stubs, cfg.default_stubs, "{argv:?}");
         assert_eq!(rebuilt.ignore.enabled, cfg.ignore.enabled, "{argv:?}");
         assert_eq!(rebuilt.ignore.defaults, cfg.ignore.defaults, "{argv:?}");
         assert_eq!(rebuilt.label, cfg.label, "{argv:?}");
@@ -16512,6 +18177,7 @@ mod legacy_rebuild_argv_tests {
             "--stub",
             "vendor/**",
             "--no-default-ignores",
+            "--no-default-stubs",
             "--label",
             "questions.json",
             "--no-semantic",
@@ -16609,6 +18275,7 @@ mod legacy_rebuild_argv_tests {
             "--stub",
             "--no-ignore",
             "--no-default-ignores",
+            "--no-default-stubs",
             "--label",
         ] {
             assert!(!argv.iter().any(|a| a == flag), "{flag} in {argv:?}");
@@ -16622,9 +18289,8 @@ mod legacy_rebuild_argv_tests {
 /// write succeeded: any bulk, document, or mapping request fails the test.
 #[cfg(test)]
 mod map_folder_preview {
-    use super::{cli, run_index};
+    use super::{cli, fetch_catalog_summary, run_index};
     use std::io::{BufRead, BufReader, Read, Write};
-    use std::net::TcpListener;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -16637,8 +18303,8 @@ mod map_folder_preview {
     }
 
     impl Node {
-        fn start() -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        fn start(root_response: &'static str) -> Self {
+            let listener = crate::test_loopback::bind();
             listener.set_nonblocking(true).unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
             let requests = Arc::new(Mutex::new(Vec::new()));
@@ -16685,7 +18351,7 @@ mod map_folder_preview {
                                 .unwrap()
                                 .push((method.clone(), path.clone()));
                             let (status, body) = if method == "GET" && path == "/" {
-                                (200, r#"{"ok":true}"#)
+                                (200, root_response)
                             } else if method == "GET" && path.starts_with("/_cat/allocation") {
                                 (
                                     200,
@@ -16731,8 +18397,44 @@ mod map_folder_preview {
     }
 
     #[test]
+    fn a_wrong_endpoint_is_refused_before_catalog_io_or_local_state() {
+        for response in [
+            "<html>other service</html>",
+            r#"{"cluster_name":"elasticsearch","cluster_uuid":"another-cluster","version":{"number":"8.13.4"}}"#,
+        ] {
+            let node = Node::start(response);
+            let root = tempfile::tempdir().unwrap();
+            let state = root.path().join("state");
+            let cli::Cmd::Index(cfg) = cli::parse(vec![
+                root.path().display().to_string(),
+                "--url".into(),
+                node.url.clone(),
+                "--state-dir".into(),
+                state.display().to_string(),
+                "--quiet".into(),
+            ])
+            .unwrap() else {
+                panic!("expected an index command");
+            };
+
+            let error = run_index(*cfg).unwrap_err().to_string();
+            assert!(error.contains("without a XERJ node identity"), "{error}");
+            assert!(
+                error.contains(&node.url) && error.contains("--url"),
+                "{error}"
+            );
+            assert!(!state.exists(), "the preflight must not open local state");
+            assert!(matches!(
+                fetch_catalog_summary(&node.url, None),
+                Err(error) if error.is::<crate::esclient::UnexpectedNode>()
+            ));
+            assert_eq!(node.requests(), vec![("GET".to_owned(), "/".to_owned()); 2]);
+        }
+    }
+
+    #[test]
     fn map_folder_previews_an_unindexed_folder_and_writes_no_index() {
-        let node = Node::start();
+        let node = Node::start(crate::test_loopback::XERJ_ROOT);
         let root = tempfile::tempdir().unwrap();
         let state = tempfile::tempdir().unwrap();
         let marker = "map-preview-marker-2368";
@@ -16818,6 +18520,164 @@ mod map_folder_preview {
         assert!(
             writes.is_empty(),
             "map <folder> must not write an index: {writes:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod dataset_time_range_tests {
+    use super::*;
+    use std::io::Read;
+    use std::sync::Arc;
+
+    const T_MIN: i64 = 1_790_812_800_000; // 2026-10-01T00:00:00Z
+    const T_MAX: i64 = 1_790_985_600_000; // 2026-10-03T00:00:00Z
+
+    fn iso(ms: i64) -> String {
+        xerj_common::schema::epoch_ms_to_iso8601_utc(ms)
+    }
+
+    fn read_body(stream: &mut std::net::TcpStream) -> Value {
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 4096];
+        loop {
+            let count = stream.read(&mut buffer).unwrap_or(0);
+            if count == 0 {
+                break;
+            }
+            request.extend_from_slice(&buffer[..count]);
+            if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                let length = headers
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:")?.trim().parse().ok())
+                    .unwrap_or(0usize);
+                if request.len() >= end + 4 + length {
+                    return serde_json::from_slice(&request[end + 4..end + 4 + length])
+                        .unwrap_or(Value::Null);
+                }
+            }
+        }
+        Value::Null
+    }
+
+    /// A node that behaves like xerj on a large index: any aggregation that
+    /// needs the corpus is refused by the per-query memory guard, while a
+    /// sorted size-1 search answers from doc values.
+    #[test]
+    fn time_bounds_come_from_sorted_searches_not_materialising_aggs() {
+        let listener = crate::test_loopback::bind();
+        let address = listener.local_addr().unwrap();
+        let bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let seen = Arc::clone(&bodies);
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming().take(2) {
+                let mut stream = stream.unwrap();
+                let body = read_body(&mut stream);
+                seen.lock().unwrap().push(body.clone());
+                let (status, reply) = if body.get("aggs").is_some() {
+                    (
+                        "429 Too Many Requests",
+                        json!({"error":{"type":"circuit_breaking_exception","reason":"[request] query allocation (768.2mb) would exceed limits.max_query_memory_mb=512MB at [aggregation corpus materialisation]"},"status":429}),
+                    )
+                } else {
+                    let asc = body.pointer("/sort/0/t/order") == Some(&json!("asc"));
+                    let key = if asc { T_MIN } else { T_MAX };
+                    (
+                        "200 OK",
+                        json!({"hits":{"total":{"value":3},"hits":[
+                            {"_id":"x","_source":{"t":iso(key)},"sort":[key]}]}}),
+                    )
+                };
+                let reply = reply.to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+            }
+        });
+        let es = Es::new(&format!("http://{address}"), None).unwrap();
+        let range = dataset_time_range(&es, "i", "t").unwrap();
+        server.join().unwrap();
+        assert_eq!(range, (Some(iso(T_MIN)), Some(iso(T_MAX))));
+        for body in bodies.lock().unwrap().iter() {
+            assert!(body.get("aggs").is_none(), "materialising agg sent: {body}");
+            assert_eq!(body.get("size"), Some(&json!(1)), "{body}");
+        }
+    }
+}
+
+/// The line printed when a walk found no files but skipped links, naming the
+/// flags that would index them (#2823). `None` when no link was skipped.
+pub(crate) fn skipped_links_hint(report: &ignore_rules::IgnoreReport) -> Option<String> {
+    let count = |rule: &str| {
+        report
+            .by_rule
+            .get(rule)
+            .map_or(0, |c| c.files.saturating_add(c.dirs))
+    };
+    let not_followed = count(ignore_rules::NOT_FOLLOWED_RULE);
+    let outside = count(ignore_rules::ESCAPED_ROOT_RULE);
+    let total = not_followed.saturating_add(outside);
+    if total == 0 {
+        return None;
+    }
+    let flags = if outside > 0 {
+        "--follow-symlinks --follow-symlinks-outside-root"
+    } else {
+        "--follow-symlinks (add --follow-symlinks-outside-root for targets outside the folder)"
+    };
+    Some(format!(
+        "{total} symlink{} skipped: links are not followed by default. To index them, rerun with {flags}",
+        if total == 1 { " was" } else { "s were" }
+    ))
+}
+
+#[cfg(test)]
+mod skipped_links_hint_tests {
+    use super::skipped_links_hint;
+    use crate::ignore_rules::{IgnoreReport, RuleCount, ESCAPED_ROOT_RULE, NOT_FOLLOWED_RULE};
+
+    #[test]
+    fn no_skipped_links_no_hint() {
+        assert_eq!(skipped_links_hint(&IgnoreReport::default()), None);
+    }
+
+    #[test]
+    fn unfollowed_links_name_the_flags() {
+        let mut report = IgnoreReport::default();
+        report.by_rule.insert(
+            NOT_FOLLOWED_RULE.to_string(),
+            RuleCount {
+                files: 3,
+                ..RuleCount::default()
+            },
+        );
+        let hint = skipped_links_hint(&report).expect("links skipped: a hint");
+        assert!(hint.starts_with("3 symlinks were skipped"), "{hint}");
+        assert!(hint.contains("--follow-symlinks "), "{hint}");
+        assert!(hint.contains("--follow-symlinks-outside-root"), "{hint}");
+    }
+
+    #[test]
+    fn escaped_links_ask_for_both_flags() {
+        let mut report = IgnoreReport::default();
+        report.by_rule.insert(
+            ESCAPED_ROOT_RULE.to_string(),
+            RuleCount {
+                dirs: 1,
+                ..RuleCount::default()
+            },
+        );
+        let hint = skipped_links_hint(&report).expect("escaped link: a hint");
+        assert!(
+            hint.contains("1 symlink was skipped")
+                && hint.ends_with("--follow-symlinks --follow-symlinks-outside-root"),
+            "{hint}"
         );
     }
 }

@@ -15,6 +15,10 @@
 //! defect is in how `main.rs` sequences the bind against the console
 //! bootstrap, which is invisible from inside `xerj-console-api` (its own unit
 //! tests pass a `bind_url` the caller already built correctly).
+#![allow(
+    clippy::disallowed_methods,
+    reason = "integration test; the #1122 rule (engine/clippy.toml) guards the shipped node"
+)]
 
 use std::io::Read;
 use std::net::TcpListener;
@@ -48,7 +52,7 @@ disk_flood_stage_percent = 0
 
 fn two_free_ports() -> (u16, u16) {
     let held: Vec<TcpListener> = (0..2)
-        .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+        .map(|_| xerj_common::loopback_test::expect_loopback(TcpListener::bind("127.0.0.1:0")))
         .collect();
     let p: Vec<u16> = held
         .iter()

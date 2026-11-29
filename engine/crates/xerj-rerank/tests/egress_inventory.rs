@@ -86,6 +86,26 @@ const KNOWN: &[(&str, Role)] = &[
         Role::Node("**Cluster transport**"),
     ),
     ("xerj-mcp/src/lib.rs", Role::Client("`xerj mcp`")),
+    // Live database sources (#2984): the node opens a Postgres connection to
+    // the database the operator registered, reads a snapshot and then a
+    // logical-replication stream. Rows travel IN; outbound are the
+    // credentials, the SQL/replication commands and the applied LSN.
+    (
+        "xerj-sources/src/pg/wire.rs",
+        Role::Node("**Live database sources**"),
+    ),
+    // `xerj connect` / `xerj sources` only talk to the node URL given to them.
+    ("xerj-sources/src/cli.rs", Role::Client("`xerj connect`")),
+    // Opt-in host hooks send redacted exports/excerpts only to the configured
+    // loopback node, with redirects and proxies disabled. No node egress added.
+    (
+        "xerj-autoindex/src/session_memory.rs",
+        Role::Client("`xerj sessions hook`"),
+    ),
+    (
+        "xerj-autoindex/src/search_hints.rs",
+        Role::Client("`xerj init hook`"),
+    ),
     // Batch retrieval uses the same operator-selected node URL and auth as
     // `xerj mcp` (localhost:9200 by default). It sends queries to /_msearch
     // and optionally reads mappings; it adds no node-side egress path.
@@ -105,6 +125,13 @@ const KNOWN: &[(&str, Role)] = &[
     // the operator's own node, so DATA_EGRESS and the air-gapped rows do
     // not change.
     ("xerj-autoindex/src/xc.rs", Role::Client("`xerj code`")),
+    // `xerj autoindex <table> --facts <ns>` (#2988) writes facts through the
+    // node URL given to it (`/_facts/{ns}/_bulk`); the peer is the operator's
+    // own node, like every other client in the binary.
+    (
+        "xerj-autoindex/src/facts_rows.rs",
+        Role::Client("`xerj autoindex --facts`"),
+    ),
     // #2345: after a successful `xerj search` or MCP `xerj_search`,
     // staleness.rs POSTs one catalog search to the node URL that search
     // already used (`--url`, `XERJ_URL`, else localhost:9200). The body is a
@@ -184,6 +211,10 @@ const KNOWN: &[(&str, Role)] = &[
     // client (xerj-mcp/src/lib.rs, already classified); only its unit tests
     // construct one, to point at an unroutable address.
     ("xerj-mcp/src/map.rs", Role::TestOnly),
+    // #2594/#2613's xerj_status tool reuses the proxy's shared client
+    // (xerj-mcp/src/lib.rs, already classified); only its unit tests build
+    // one, against their own 127.0.0.1 listener.
+    ("xerj-mcp/src/status.rs", Role::TestOnly),
     // Corpus Hub v2 (discussion #1374): `xerj hub …` and `xerj code --def` are
     // command-line clients in the same binary; both run and exit before the
     // server starts (xerj-server/src/main.rs), so a default node opens none of

@@ -225,6 +225,19 @@ pub const REJECTED_QUERY_TYPES: &[&str] = &["has_child", "has_parent"];
 // Public entry points
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// ES's refusal for a search body whose `track_total_hits` is an integer below
+/// `-1`, or `None` when the value is fine.
+///
+/// Mirrors `SearchSourceBuilder#trackTotalHitsUpTo` (ES 8.13.4): `-1` turns
+/// tracking off, any other negative integer is an `illegal_argument_exception`
+/// with this reason. `_msearch` calls it on every item before running any, so
+/// one bad item refuses the whole request as it does in ES.
+pub fn track_total_hits_refusal(body: &Value) -> Option<String> {
+    let n = body.get("track_total_hits")?.as_i64()?;
+    (n < -1)
+        .then(|| format!("[track_total_hits] parameter must be positive or equals to -1, got {n}"))
+}
+
 /// Parse a complete ES search request body.
 ///
 /// ```json
@@ -308,14 +321,18 @@ pub fn parse_request(body: &Value) -> Result<SearchRequest> {
         .and_then(|v| serde_json::from_value(v.clone()).ok());
 
     // Parse track_total_hits: true | false | integer
+    if let Some(reason) = track_total_hits_refusal(body) {
+        return Err(QueryError::Parse(ParseError::Invalid(reason)));
+    }
     let track_total_hits = match obj.get("track_total_hits") {
         Some(Value::Bool(true)) | None => TrackTotalHits::True,
         Some(Value::Bool(false)) => TrackTotalHits::False,
         Some(Value::Number(n)) => {
-            // ES accepts `track_total_hits: -1` as an alias for `true`
-            // (track the exact total).
-            if n.as_i64().map(|v| v < 0).unwrap_or(false) {
-                TrackTotalHits::True
+            // `-1` is ES's TRACK_TOTAL_HITS_DISABLED, the value `false` sets
+            // (`SearchContext`, `SearchSourceBuilder#trackTotalHits`), so it
+            // turns tracking off. Anything below it was refused above.
+            if n.as_i64() == Some(-1) {
+                TrackTotalHits::False
             } else {
                 let limit = n.as_u64().unwrap_or(10_000);
                 TrackTotalHits::Limit(limit)
@@ -371,6 +388,8 @@ pub fn parse_request(body: &Value) -> Result<SearchRequest> {
         savings: SavingsMode::Off,
         // #1019: ids-only is engine-internal and never arrives from the wire.
         ids_only: false,
+        // #3018: hybrid-leg deferral is engine-internal too.
+        defer_source: false,
     })
 }
 
@@ -565,6 +584,34 @@ fn parse_match(params: &Value) -> Result<QueryNode> {
         .get("_name")
         .and_then(|v| v.as_str())
         .map(str::to_string);
+
+    // #3172: `fuzziness` was never read here, so a fuzzy `match` built a plain
+    // `Match` and typo queries returned nothing. Lower to per-token `Fuzzy`
+    // leaves, the shape the `bool_prefix` paths already build. `prefix_length`
+    // rides along on the leaves; `lenient` has no `Fuzzy` equivalent and is
+    // dropped, as in the `bool_prefix` fuzzy arm.
+    if let Some(fz) = vobj.get("fuzziness").map(parse_fuzziness) {
+        let prefix_length = parse_prefix_length(vobj);
+        let operator_and = matches!(operator, BoolOperator::And);
+        let node = fuzzy_match_clause(
+            &field,
+            &query,
+            operator_and,
+            minimum_should_match,
+            analyzer.as_deref(),
+            fz,
+            prefix_length,
+            true,
+        );
+        let node = match boost {
+            Some(b) => QueryNode::Boosted {
+                boost: b,
+                query: Box::new(node),
+            },
+            None => node,
+        };
+        return Ok(maybe_named(node, name));
+    }
 
     let node = QueryNode::Match {
         field,
@@ -887,16 +934,7 @@ fn parse_multi_match(params: &Value) -> Result<QueryNode> {
         let mm_ms = obj
             .get("minimum_should_match")
             .and_then(|v| parse_min_should_match(v).ok());
-        let fuzziness_opt = obj.get("fuzziness").map(|v| match v {
-            Value::String(s) if s.eq_ignore_ascii_case("auto") => crate::ast::Fuzziness::Auto,
-            Value::String(s) => s
-                .parse::<u32>()
-                .ok()
-                .map(crate::ast::Fuzziness::Fixed)
-                .unwrap_or(crate::ast::Fuzziness::Auto),
-            Value::Number(n) => crate::ast::Fuzziness::Fixed(n.as_u64().unwrap_or(0) as u32),
-            _ => crate::ast::Fuzziness::Auto,
-        });
+        let fuzziness_opt = obj.get("fuzziness").map(parse_fuzziness);
         // #848: `match` accepts `prefix_length` alongside `fuzziness`.
         let prefix_length = parse_prefix_length(obj);
         let raw_tokens: Vec<String> = if analyzer_opt.as_deref() == Some("keyword") {
@@ -1003,6 +1041,95 @@ fn parse_multi_match(params: &Value) -> Result<QueryNode> {
             },
             None => n,
         });
+    }
+
+    // #3172: plain (field-centric / term-centric) `multi_match` with
+    // `fuzziness`: the parameter was parsed nowhere and the query ran as a
+    // plain match, so typo queries returned nothing. Lower each field to the
+    // same per-token `Fuzzy` clause `parse_match` builds, then combine per
+    // type the way the engine combines per-field matches (see
+    // `query_node_to_fts`): best_fields goes to dis_max, most_fields and
+    // cross_fields to a bool should. `phrase` / `phrase_prefix` reject
+    // fuzziness in ES. Field patterns (`*`, `title*`) cannot expand at parse
+    // time, so they fall through to the plain node below, and fuzziness stays
+    // ignored there rather than silently zeroing the query.
+    if let Some(fz) = obj.get("fuzziness").map(parse_fuzziness) {
+        match type_str {
+            "phrase" | "phrase_prefix" => {
+                return invalid(format!("[fuzziness] not allowed for type [{type_str}]"));
+            }
+            "best_fields" | "most_fields" | "cross_fields" => {
+                // Field patterns (`*`, `title*`) cannot expand at parse
+                // time, so they fall through to the plain node below, and
+                // fuzziness stays ignored there rather than silently
+                // zeroing the query.
+                if !fields.iter().any(|f| f.contains(['*', '?'])) {
+                    let prefix_length = parse_prefix_length(obj);
+                    let operator = parse_bool_operator(obj.get("operator")).ok();
+                    let operator_and = matches!(operator, Some(BoolOperator::And));
+                    let msm = obj
+                        .get("minimum_should_match")
+                        .map(parse_min_should_match)
+                        .transpose()?;
+                    let analyzer = obj.get("analyzer").and_then(|v| v.as_str());
+                    let boost = obj.get("boost").and_then(|v| v.as_f64()).map(|b| b as f32);
+                    let tie_breaker = obj
+                        .get("tie_breaker")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0) as f32;
+                    let mut per_field: Vec<QueryNode> = Vec::new();
+                    for raw_field in &fields {
+                        // Strip any ^boost suffix (e.g. "title^2").
+                        let (field, fb): (&str, Option<f32>) = match raw_field.rfind('^') {
+                            Some(idx) => {
+                                (&raw_field[..idx], raw_field[idx + 1..].parse::<f32>().ok())
+                            }
+                            None => (raw_field.as_str(), None),
+                        };
+                        let clause = fuzzy_match_clause(
+                            field,
+                            &query,
+                            operator_and,
+                            msm.clone(),
+                            analyzer,
+                            fz,
+                            prefix_length,
+                            false,
+                        );
+                        per_field.push(match fb {
+                            Some(b) => QueryNode::Boosted {
+                                boost: b,
+                                query: Box::new(clause),
+                            },
+                            None => clause,
+                        });
+                    }
+                    let combined = if type_str == "best_fields" {
+                        QueryNode::DisMax {
+                            queries: per_field,
+                            tie_breaker,
+                        }
+                    } else {
+                        QueryNode::Bool {
+                            must: vec![],
+                            should: per_field,
+                            filter: vec![],
+                            must_not: vec![],
+                            minimum_should_match: None,
+                        }
+                    };
+                    return Ok(match boost {
+                        Some(b) => QueryNode::Boosted {
+                            boost: b,
+                            query: Box::new(combined),
+                        },
+                        None => combined,
+                    });
+                }
+            }
+            // Unknown type: fall through to the error below, as before.
+            _ => {}
+        }
     }
 
     let match_type = match type_str {
@@ -1179,6 +1306,13 @@ fn date_resolve_err(e: dates::DateResolveError, fmt: Option<&str>, value: &str) 
             format!("operator not supported for date math [{m}]")
         }
         UnknownTimeZone(tz) => format!("Unknown time-zone ID: {tz}"),
+        OutOfRange { instant, future } => {
+            let when = if future { "future" } else { "past" };
+            format!(
+                "date[{instant}] is too far in the {when} to be represented \
+                 in a long milliseconds variable"
+            )
+        }
     };
     QueryError::Parse(ParseError::Invalid(msg))
 }
@@ -2412,6 +2546,99 @@ fn parse_prefix_length(obj: &serde_json::Map<String, Value>) -> usize {
     }
 }
 
+/// Shared `fuzziness` read for the `match` family (`match`,
+/// `match_bool_prefix`, `multi_match`): `"AUTO"` (any case), an integer, or a
+/// numeric string. Anything else reads as `Auto`, the lenient read the two
+/// `bool_prefix` sites already used, consolidated here so all three agree;
+/// the standalone `fuzzy` query keeps its strict read in `parse_fuzzy`.
+fn parse_fuzziness(v: &Value) -> Fuzziness {
+    match v {
+        Value::String(s) if s.eq_ignore_ascii_case("auto") => Fuzziness::Auto,
+        Value::String(s) => s
+            .parse::<u32>()
+            .ok()
+            .map(Fuzziness::Fixed)
+            .unwrap_or(Fuzziness::Auto),
+        Value::Number(n) => Fuzziness::Fixed(n.as_u64().unwrap_or(0) as u32),
+        _ => Fuzziness::Auto,
+    }
+}
+
+/// Lower a `match`-family query carrying `fuzziness` to per-token
+/// `QueryNode::Fuzzy` leaves, the shape the `bool_prefix` paths already
+/// build, instead of a plain `QueryNode::Match`, whose evaluator never sees
+/// the fuzziness (#3172).
+///
+/// Tokenisation mirrors `parse_match_bool_prefix`: a `keyword` analyzer keeps
+/// the whole query as one token, anything else splits on whitespace, and
+/// tokens are lowercased unless the analyzer is case-preserving (`whitespace`
+/// / `keyword`). A single token collapses to the bare `Fuzzy` leaf; several
+/// combine per `operator` (AND goes to `must`, otherwise `should` with
+/// `minimum_should_match`, as the `Match` doc-scan does).
+///
+/// `case_insensitive` folds the doc side for keyword fields: the tokens are
+/// already lowercased at parse time, so without the fold an uppercase keyword
+/// value could never match. Text fields are unaffected, the FTS lowering
+/// forces case-insensitive off there and the doc scan folds either way.
+#[allow(clippy::too_many_arguments)] // one parameter per match option, as parsed; no grouping exists
+fn fuzzy_match_clause(
+    field: &str,
+    query: &str,
+    operator_and: bool,
+    minimum_should_match: Option<MinShouldMatch>,
+    analyzer: Option<&str>,
+    fuzziness: Fuzziness,
+    prefix_length: usize,
+    case_insensitive: bool,
+) -> QueryNode {
+    let raw_tokens: Vec<String> = if analyzer == Some("keyword") {
+        vec![query.to_string()]
+    } else {
+        query.split_whitespace().map(str::to_string).collect()
+    };
+    let lowercases = !matches!(analyzer, Some("whitespace") | Some("keyword"));
+    let tokens: Vec<String> = raw_tokens
+        .into_iter()
+        .map(|t| if lowercases { t.to_lowercase() } else { t })
+        .collect();
+    // Callers turn an empty query string into `MatchNone` before reaching
+    // here, so a token list cannot be empty; an all-whitespace query is the
+    // same shape and degrades to no leaves rather than panicking.
+    let leaves: Vec<QueryNode> = tokens
+        .into_iter()
+        .map(|tok| QueryNode::Fuzzy {
+            field: field.to_string(),
+            value: tok,
+            fuzziness,
+            case_insensitive,
+            prefix_length,
+        })
+        .collect();
+    if leaves.is_empty() {
+        return QueryNode::MatchNone;
+    }
+    if leaves.len() == 1 {
+        return leaves.into_iter().next().unwrap();
+    }
+    if operator_and {
+        QueryNode::Bool {
+            must: leaves,
+            should: vec![],
+            filter: vec![],
+            must_not: vec![],
+            minimum_should_match: None,
+        }
+    } else {
+        QueryNode::Bool {
+            must: vec![],
+            should: leaves,
+            filter: vec![],
+            must_not: vec![],
+            minimum_should_match,
+        }
+    }
+}
+
 fn parse_regexp(params: &Value) -> Result<QueryNode> {
     let obj = params
         .as_object()
@@ -2857,6 +3084,31 @@ fn make_simple_query_node(
                 lenient,
             }
         }
+    } else if targets_every_field(fields) {
+        // No fields, or the bare `"*"` pattern (#2427). ES reads `["*"]` as
+        // "every searchable field" — it is also what an absent `fields`
+        // falls back to (`index.query.default_field` defaults to `*`) — so
+        // both spellings lower to the same field-less placeholder, which the
+        // engine projects onto every mapped text field of each segment's
+        // inverted index.
+        //
+        // `["*"]` used to lower to `Match { field: "*" }` instead. No FTS
+        // projection exists for a literal `"*"` field, so that node forced
+        // the per-document stored-section scan on EVERY segment: on the
+        // 1 GB autoindex gate one 5-hit query walked ~1.2M stored docs in
+        // pg-docs and ran into the 30 s request deadline (raw-surface p95
+        // 30.1 s). A `"*^2"` boost has no field to attach to on this node
+        // and is dropped, as it is for the phrase placeholder below.
+        //
+        // Quoted phrases keep their own arm above: the field-less
+        // placeholder is bag-of-words on the FTS path, so routing a phrase
+        // through it would loosen phrase matching.
+        QueryNode::QueryString {
+            query: term.to_string(),
+            default_field: None,
+            default_operator: None,
+            boost: None,
+        }
     } else if fields.len() == 1 {
         QueryNode::Match {
             field: fields[0].clone(),
@@ -2866,14 +3118,6 @@ fn make_simple_query_node(
             boost: None,
             minimum_should_match: None,
             lenient,
-        }
-    } else if fields.is_empty() {
-        // No fields specified — use a match_all-like placeholder.
-        QueryNode::QueryString {
-            query: term.to_string(),
-            default_field: None,
-            default_operator: None,
-            boost: None,
         }
     } else {
         QueryNode::MultiMatch {
@@ -3361,7 +3605,22 @@ fn parse_hybrid(params: &Value) -> Result<QueryNode> {
                 ))
             })?;
             let query = parse_query(q_val)?;
-            let weight = entry.get("weight").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+            // #3016: the weight is the per-leg RRF (or linear) multiplier, the
+            // knob that tilts fusion toward one leg. A weight that is not a
+            // finite, non-negative number used to fall back to 1 in silence, so
+            // a typo (`"weight": "0.3"`) ran an equal-weight fusion while the
+            // caller believed the vector leg was down-weighted.
+            let weight = match entry.get("weight") {
+                None | Some(Value::Null) => 1.0,
+                Some(v) => match v.as_f64() {
+                    Some(w) if w.is_finite() && w >= 0.0 && (w as f32).is_finite() => w as f32,
+                    _ => {
+                        return Err(qerr(format!(
+                            "`hybrid.queries[{i}].weight` must be a finite number >= 0, got {v}"
+                        )))
+                    }
+                },
+            };
             Ok(WeightedQuery { query, weight })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -3386,8 +3645,13 @@ fn parse_hybrid(params: &Value) -> Result<QueryNode> {
             let t = m.get("type").and_then(|v| v.as_str()).unwrap_or("rrf");
             match t {
                 "rrf" => {
-                    let k = m.get("k").and_then(|v| v.as_u64()).unwrap_or(60) as u32;
-                    FusionStrategy::Rrf { k }
+                    // `rank_constant` is the name the ES `rrf` retriever uses
+                    // for the same smoothing constant (#3016). Giving both is
+                    // ambiguous; a value that is not a whole number >= 0 used
+                    // to fall back to 60 in silence.
+                    FusionStrategy::Rrf {
+                        k: parse_rrf_rank_constant(m)?,
+                    }
                 }
                 "linear" => FusionStrategy::Linear,
                 // Learned fusion is not implemented — fail loud (see above).
@@ -3402,6 +3666,26 @@ fn parse_hybrid(params: &Value) -> Result<QueryNode> {
     };
 
     Ok(QueryNode::Hybrid { queries, fusion })
+}
+
+/// The RRF smoothing constant of an object-form `hybrid.fusion`: `k`, or
+/// `rank_constant` — the name the ES `rrf` retriever uses for it (#3016) —
+/// defaulting to 60. Giving both is ambiguous, and a value that is not a whole
+/// number >= 0 used to fall back to 60 in silence.
+fn parse_rrf_rank_constant(fusion: &serde_json::Map<String, Value>) -> Result<u32> {
+    let raw = match (fusion.get("k"), fusion.get("rank_constant")) {
+        (Some(_), Some(_)) => {
+            return invalid("`hybrid.fusion` takes `k` or its alias `rank_constant`, not both")
+        }
+        (Some(v), None) | (None, Some(v)) => v,
+        (None, None) => return Ok(60),
+    };
+    match raw.as_u64().map(u32::try_from) {
+        Some(Ok(k)) => Ok(k),
+        _ => invalid(format!(
+            "`hybrid.fusion` rrf `k` (`rank_constant`) must be a whole number >= 0, got {raw}"
+        )),
+    }
 }
 
 /// Parse a `function_score` query.
@@ -4703,16 +4987,7 @@ fn parse_match_bool_prefix(params: &Value) -> Result<QueryNode> {
                 .get("analyzer")
                 .and_then(Value::as_str)
                 .map(str::to_string);
-            let fuzziness = inner.get("fuzziness").map(|v| match v {
-                Value::String(s) if s.eq_ignore_ascii_case("auto") => crate::ast::Fuzziness::Auto,
-                Value::String(s) => s
-                    .parse::<u32>()
-                    .ok()
-                    .map(crate::ast::Fuzziness::Fixed)
-                    .unwrap_or(crate::ast::Fuzziness::Auto),
-                Value::Number(n) => crate::ast::Fuzziness::Fixed(n.as_u64().unwrap_or(0) as u32),
-                _ => crate::ast::Fuzziness::Auto,
-            });
+            let fuzziness = inner.get("fuzziness").map(parse_fuzziness);
             let prefix_length = parse_prefix_length(inner);
             (q, mm_val, op_and, analyzer, fuzziness, prefix_length)
         };
@@ -5279,6 +5554,167 @@ mod tests {
         }
     }
 
+    // ── #3172: match / multi_match honour fuzziness ─────────────────────────
+
+    #[test]
+    fn match_with_fuzziness_lowers_to_a_fuzzy_leaf() {
+        // Single token collapses to the bare leaf; "AUTO" (any case), an
+        // integer and a numeric string all read.
+        let node = q(json!({"match": {"title": {"query": "quikc", "fuzziness": "AUTO"}}}));
+        assert!(
+            matches!(node, QueryNode::Fuzzy { ref field, ref value, fuzziness: Fuzziness::Auto, prefix_length: 0, .. }
+            if field == "title" && value == "quikc")
+        );
+        let node = q(json!({"match": {"title": {"query": "qwick", "fuzziness": 1}}}));
+        assert!(matches!(
+            node,
+            QueryNode::Fuzzy {
+                fuzziness: Fuzziness::Fixed(1),
+                ..
+            }
+        ));
+        let node = q(json!({"match": {"title": {"query": "qwick", "fuzziness": "1"}}}));
+        assert!(matches!(
+            node,
+            QueryNode::Fuzzy {
+                fuzziness: Fuzziness::Fixed(1),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn match_with_fuzziness_combines_tokens_per_operator() {
+        let node = q(json!({"match": {"title": {"query": "quikc brown", "fuzziness": 1}}}));
+        match node {
+            QueryNode::Bool {
+                should,
+                minimum_should_match,
+                ..
+            } => {
+                assert_eq!(should.len(), 2);
+                assert!(should.iter().all(|c| matches!(c, QueryNode::Fuzzy { .. })));
+                assert_eq!(minimum_should_match, None);
+            }
+            other => panic!("expected Bool should, got {other:?}"),
+        }
+        let node = q(
+            json!({"match": {"title": {"query": "quikc brown", "operator": "and", "fuzziness": 1}}}),
+        );
+        match node {
+            QueryNode::Bool { must, should, .. } => {
+                assert_eq!(must.len(), 2);
+                assert!(should.is_empty());
+            }
+            other => panic!("expected Bool must, got {other:?}"),
+        }
+        // minimum_should_match survives the lowering on the OR path.
+        let node = q(
+            json!({"match": {"title": {"query": "a b c", "fuzziness": 1, "minimum_should_match": 2}}}),
+        );
+        match node {
+            QueryNode::Bool {
+                should,
+                minimum_should_match,
+                ..
+            } => {
+                assert_eq!(should.len(), 3);
+                assert_eq!(minimum_should_match, Some(MinShouldMatch::Fixed(2)));
+            }
+            other => panic!("expected Bool should, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn match_with_fuzziness_reads_prefix_length_and_boost() {
+        let node = q(
+            json!({"match": {"title": {"query": "qwick", "fuzziness": 1, "prefix_length": 2, "boost": 3.0}}}),
+        );
+        match node {
+            QueryNode::Boosted { boost, query } => {
+                assert_eq!(boost, 3.0);
+                assert!(matches!(
+                    *query,
+                    QueryNode::Fuzzy {
+                        prefix_length: 2,
+                        fuzziness: Fuzziness::Fixed(1),
+                        ..
+                    }
+                ));
+            }
+            other => panic!("expected Boosted, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn match_without_fuzziness_is_unchanged() {
+        // prefix_length alone does not change the node: without fuzziness
+        // there is nothing for it to constrain.
+        let node = q(json!({"match": {"title": {"query": "quick", "prefix_length": 1}}}));
+        assert!(matches!(node, QueryNode::Match { .. }));
+    }
+
+    #[test]
+    fn multi_match_with_fuzziness_combines_per_field_by_type() {
+        // best_fields goes to dis_max.
+        let node = q(
+            json!({"multi_match": {"query": "quikc", "fields": ["title", "body"], "fuzziness": 1}}),
+        );
+        match node {
+            QueryNode::DisMax {
+                queries,
+                tie_breaker,
+            } => {
+                assert_eq!(tie_breaker, 0.0);
+                assert_eq!(queries.len(), 2);
+                assert!(queries.iter().all(|c| matches!(c, QueryNode::Fuzzy { .. })));
+            }
+            other => panic!("expected DisMax, got {other:?}"),
+        }
+        // most_fields goes to a bool should; a ^boost suffix wraps the leaf.
+        let node = q(
+            json!({"multi_match": {"query": "quikc", "type": "most_fields", "fields": ["title^2", "body"], "fuzziness": "AUTO"}}),
+        );
+        match node {
+            QueryNode::Bool { should, .. } => {
+                assert_eq!(should.len(), 2);
+                assert!(matches!(&should[0], QueryNode::Boosted { boost, .. } if *boost == 2.0));
+                assert!(matches!(
+                    &should[1],
+                    QueryNode::Fuzzy {
+                        fuzziness: Fuzziness::Auto,
+                        ..
+                    }
+                ));
+            }
+            other => panic!("expected Bool should, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn multi_match_phrase_with_fuzziness_is_a_loud_error() {
+        let err = parse_query(&json!({
+            "multi_match": {"query": "quikc", "type": "phrase", "fields": ["title"], "fuzziness": 1}
+        }));
+        assert!(err.is_err(), "phrase multi_match must reject fuzziness");
+        assert!(
+            format!("{}", err.unwrap_err()).contains("not allowed for type [phrase]"),
+            "error should name the rejected combination"
+        );
+    }
+
+    #[test]
+    fn multi_match_unknown_type_still_errors_with_fuzziness() {
+        let err = parse_query(&json!({
+            "multi_match": {"query": "quikc", "type": "bogus", "fields": ["title"], "fuzziness": 1}
+        }));
+        assert!(err.is_err(), "unknown type must still error");
+        assert!(
+            format!("{}", err.unwrap_err()).contains("unknown multi_match type"),
+            "error should name the unknown type"
+        );
+    }
+
     /// #1504: a long-form `match` that leaves `operator` out is not the same
     /// node as one that says `"operator": "or"`. The log-index default can
     /// fill the gap; it must not override an explicit OR.
@@ -5320,9 +5756,17 @@ mod tests {
         let req = parse_request(&json!({"track_total_hits": 10_000})).unwrap();
         assert_eq!(req.track_total_hits, TrackTotalHits::Limit(10_000));
 
-        // -1 is the ES alias for `true` (exact), NOT a 10k cap.
+        // -1 is ES's "tracking off" (the value `false` sets), NOT exact.
         let req = parse_request(&json!({"track_total_hits": -1})).unwrap();
-        assert_eq!(req.track_total_hits, TrackTotalHits::True);
+        assert_eq!(req.track_total_hits, TrackTotalHits::False);
+
+        // Below -1 is refused with ES's reason.
+        let err = parse_request(&json!({"track_total_hits": -2})).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("[track_total_hits] parameter must be positive or equals to -1, got -2"),
+            "{err}"
+        );
     }
 
     // ── match_phrase ──────────────────────────────────────────────────────────
@@ -6527,6 +6971,55 @@ mod tests {
             ),
             "{msg}"
         );
+    }
+
+    /// #3016: per-leg weights and the RRF constant are the tuning knobs, so a
+    /// value that cannot be one is a 400, never a silent default.
+    #[test]
+    fn hybrid_weight_and_rank_constant_are_validated() {
+        let legs = |weight: Value| {
+            json!([
+                {"query": {"match": {"title": "rust"}}, "weight": weight},
+                {"query": {"match": {"title": "go"}}}
+            ])
+        };
+        for bad in [json!("0.3"), json!(-0.5), json!(true), json!([1])] {
+            let err = parse_query(&json!({"hybrid": {"queries": legs(bad.clone())}})).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("`hybrid.queries[0].weight` must be a finite number >= 0"),
+                "{bad}: {err}"
+            );
+        }
+        for (raw, want) in [(json!(0), 0.0f32), (json!(2.5), 2.5), (Value::Null, 1.0)] {
+            let QueryNode::Hybrid { queries, .. } =
+                q(json!({"hybrid": {"queries": legs(raw.clone())}}))
+            else {
+                panic!("wrong variant");
+            };
+            assert_eq!(queries[0].weight, want, "{raw}");
+            assert_eq!(queries[1].weight, 1.0);
+        }
+
+        let fusion = |f: Value| json!({"hybrid": {"queries": legs(json!(1)), "fusion": f}});
+        for (f, want) in [
+            (json!({"type": "rrf", "rank_constant": 20}), 20u32),
+            (json!({"type": "rrf", "k": 0}), 0),
+            (json!({"type": "rrf"}), 60),
+        ] {
+            let QueryNode::Hybrid { fusion, .. } = q(fusion(f.clone())) else {
+                panic!("wrong variant");
+            };
+            assert_eq!(fusion, FusionStrategy::Rrf { k: want }, "{f}");
+        }
+        for bad in [
+            json!({"type": "rrf", "k": -1}),
+            json!({"type": "rrf", "k": "40"}),
+            json!({"type": "rrf", "rank_constant": 1.5}),
+            json!({"type": "rrf", "k": 10, "rank_constant": 10}),
+        ] {
+            assert!(parse_query(&fusion(bad.clone())).is_err(), "{bad}");
+        }
     }
 
     #[test]

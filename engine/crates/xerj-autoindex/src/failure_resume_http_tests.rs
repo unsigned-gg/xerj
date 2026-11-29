@@ -10,7 +10,7 @@ use super::*;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -137,6 +137,12 @@ struct MockState {
     /// `timed_out`. Models a node that accepted the writes and then could
     /// not finish a count (merge, deadline). Must not look like zero docs.
     fail_counts: bool,
+    /// Opt-in (#2407): `_count` on these indices answers 0. The fixture keeps
+    /// one document map for every index, so this is how a test models one
+    /// dataset index holding nothing while its siblings are live.
+    empty_count_indices: Vec<String>,
+    /// Independent failed counts, including their size:0 search fallback.
+    unknown_count_indices: Vec<String>,
     /// Answer the catalog's duplicate-alias sweep — and ONLY that request —
     /// with a 500 whose body names the condition. Scoped to the one call so
     /// the fixture proves the sweep is what wedged the run (#345), not that a
@@ -157,6 +163,9 @@ struct MockState {
     /// and the type is not a block, so the run continues and must still
     /// report the rejection.
     reject_first_data_item: bool,
+    /// As `reject_first_data_item`, with the server's per-document size
+    /// refusal, which a retry cannot clear (#2807).
+    reject_first_data_item_as_too_large: bool,
     /// Opt-in (#929): refuse the create-index PUT — which on this path carries
     /// the dataset's whole mapping — of every index whose name contains one of
     /// these, with the 400 a real engine returns for a field it cannot map.
@@ -195,7 +204,7 @@ impl MockEndpoint {
     }
 
     fn start_with_delay(fail_data_bulk: usize, response_delay_ms: u64) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = crate::test_loopback::bind();
         listener.set_nonblocking(true).unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let state = Arc::new(Mutex::new(MockState {
@@ -289,7 +298,9 @@ fn handle(mut stream: TcpStream, state: &Arc<Mutex<MockState>>) {
         thread::sleep(std::time::Duration::from_millis(response_delay_ms));
     }
 
-    let (status, response) = if method == "GET" && path == "/v1/embedding/identity" {
+    let (status, response) = if method == "GET" && path == "/" {
+        (200, crate::test_loopback::xerj_root())
+    } else if method == "GET" && path == "/v1/embedding/identity" {
         let identity = state.lock().unwrap().embedding_identity_sha256.clone();
         (
             200,
@@ -466,17 +477,36 @@ fn handle(mut stream: TcpStream, state: &Arc<Mutex<MockState>>) {
         }
         (200, json!({"deleted": removed, "failures": []}))
     } else if method == "GET" && path.ends_with("/_count") {
-        if state.lock().unwrap().fail_counts {
+        let locked = state.lock().unwrap();
+        if locked.fail_counts
+            || locked
+                .unknown_count_indices
+                .iter()
+                .any(|index| path == format!("/{index}/_count"))
+        {
             (200, json!({"error": "count unavailable"}))
+        } else if locked
+            .empty_count_indices
+            .iter()
+            .any(|index| path == format!("/{index}/_count"))
+        {
+            (200, json!({"count": 0}))
         } else {
-            (200, json!({"count": state.lock().unwrap().docs.len()}))
+            (200, json!({"count": locked.docs.len()}))
         }
     } else if method == "POST"
         && path.ends_with("/_search")
         && serde_json::from_slice::<Value>(&body)
             .ok()
             .is_some_and(|query| query.get("size").and_then(Value::as_u64) == Some(0))
-        && state.lock().unwrap().fail_counts
+        && {
+            let locked = state.lock().unwrap();
+            locked.fail_counts
+                || locked
+                    .unknown_count_indices
+                    .iter()
+                    .any(|index| path == format!("/{index}/_search"))
+        }
     {
         (
             200,
@@ -891,15 +921,27 @@ fn bulk_response(body: &[u8], state: &Arc<Mutex<MockState>>) -> Value {
     if locked.swallow_data_bulks {
         return json!({"errors": false, "items": []});
     }
-    if locked.reject_first_data_item {
+    if locked.reject_first_data_item || locked.reject_first_data_item_as_too_large {
+        let too_large = locked.reject_first_data_item_as_too_large;
         let mut items = Vec::new();
         for (nth, pair) in lines.as_chunks::<2>().0.iter().enumerate() {
             if nth == 0 {
+                let action: Value = serde_json::from_slice(pair[0]).unwrap();
                 items.push(json!({"index": {
+                    "_id": action.pointer("/index/_id").cloned().unwrap_or(Value::Null),
                     "status": 400,
-                    "error": {
-                        "type": "document_parsing_exception",
-                        "reason": "refused: value could not be parsed"
+                    "error": if too_large {
+                        json!({
+                            "type": "engine_exception",
+                            "reason": "document is 16590136 bytes, over the 8388608 byte \
+                                       limit for one indexed JSON document; it was not \
+                                       indexed. Split it into smaller documents"
+                        })
+                    } else {
+                        json!({
+                            "type": "document_parsing_exception",
+                            "reason": "refused: value could not be parsed"
+                        })
                     }
                 }}));
                 continue;
@@ -959,6 +1001,7 @@ fn cfg(root: &Path, state_dir: &Path, url: &str) -> IndexCfg {
         follow_symlinks: false,
         follow_symlinks_outside_root: false,
         stub_globs: Vec::new(),
+        default_stubs: true,
         ignore: crate::ignore_rules::IgnoreOptions::default(),
         max_file_bytes: 1 << 30,
         sample: 50,
@@ -987,6 +1030,7 @@ fn cfg(root: &Path, state_dir: &Path, url: &str) -> IndexCfg {
         label: None,
         debounce: std::time::Duration::from_millis(0),
         exclude_rels: Vec::new(),
+        exclude: Vec::new(),
         skip_corpus_data: false,
     }
 }
@@ -1618,6 +1662,7 @@ fn a_resume_whose_plan_predates_new_files_reports_a_stale_plan_not_junk() {
         "{done}"
     );
     assert!(!done.contains("reason=completed-with-junk"), "{done}");
+    assert!(done.contains("ok=false"), "{done}");
     {
         let locked = endpoint.state.lock().unwrap();
         let live: Vec<&str> = locked
@@ -1659,7 +1704,9 @@ fn a_resume_whose_plan_predates_new_files_reports_a_stale_plan_not_junk() {
         .unwrap_or_else(|| panic!("no JSON done event:\n{stream}"));
     assert_eq!(done["exit"], 3, "{done}");
     assert_eq!(done["reason"], "stale-resume-plan", "{done}");
-    assert_eq!(done["ok"], true, "{done}");
+    // #2411: a completed run over a stale plan does not include these files.
+    // Other partial outcomes have their own fields; ok is not a coverage proof.
+    assert_eq!(done["ok"], false, "{done}");
     assert_eq!(done["skipped_appeared"], 2, "{done}");
     assert_eq!(
         done["skipped_appeared_files"],
@@ -3268,6 +3315,91 @@ fn existing_completion_is_invalidated_and_partial_visibility_is_deleted_on_resum
 }
 
 #[test]
+fn stage_finish_failure_preserves_previous_records_and_resume_replaces_them() {
+    let _guard = FAILPOINT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let _io_guard = state::FILE_DONE_IO_FAILPOINT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let corpus = tempfile::tempdir().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
+    let path = corpus.path().join("records.csv");
+    fs::write(&path, "id,value\n0,old\n1,old\n").unwrap();
+    let endpoint = MockEndpoint::start(usize::MAX);
+    let config = cfg(corpus.path(), state_dir.path(), &endpoint.url);
+    assert_eq!(run_index(config.clone()).unwrap(), 0);
+    let (old_docs, old_deletes, old_bulks) = {
+        let state = endpoint.state.lock().unwrap();
+        (
+            state.docs.clone(),
+            state.delete_calls,
+            state.data_bulk_number,
+        )
+    };
+    assert!(!old_docs.is_empty());
+    fs::write(&path, "id,value\n0,new\n1,new\n").unwrap();
+
+    // Compression can buffer a successful write until into_reader finishes
+    // the frame. This local failure must precede the remote replacement.
+    arm_replacement_failpoint(5, state_dir.path());
+    let error = run_index(config.clone()).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("injected replacement crash boundary 5"),
+        "{error:#}"
+    );
+    {
+        let state = endpoint.state.lock().unwrap();
+        assert_eq!(
+            state.delete_calls, old_deletes,
+            "deleted before stage finished"
+        );
+        assert_eq!(state.data_bulk_number, old_bulks);
+        assert_eq!(
+            state.docs, old_docs,
+            "previous records must remain readable"
+        );
+    }
+    assert_eq!(file_done_count(state_dir.path()), 1);
+    let replay = state::Journal::open(
+        state_dir.path(),
+        &config.root.to_string_lossy(),
+        &config.url,
+        &config.prefix,
+        config.bulk_timeout_secs,
+        false,
+    )
+    .unwrap();
+    assert!(
+        replay.done.is_empty(),
+        "failed replacement cannot be committed"
+    );
+    assert_eq!(replay.pending_replacements.len(), 1);
+    drop(replay);
+
+    assert_eq!(run_index(config.clone()).unwrap(), 0);
+    assert_eq!(file_done_count(state_dir.path()), 2);
+    let (new_docs, new_bulks) = {
+        let state = endpoint.state.lock().unwrap();
+        assert_eq!(state.delete_calls, old_deletes + 1);
+        let rows: Vec<_> = state
+            .docs
+            .values()
+            .filter(|doc| doc.get("value").is_some())
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|doc| doc["value"].as_str() == Some("new")));
+        (state.docs.clone(), state.data_bulk_number)
+    };
+    // A zero-work rerun must retain the completed replacement unchanged.
+    assert_eq!(run_index(config).unwrap(), 0);
+    let state = endpoint.state.lock().unwrap();
+    assert_eq!(state.docs, new_docs);
+    assert_eq!(state.data_bulk_number, new_bulks);
+    assert_eq!(state.delete_calls, old_deletes + 1);
+}
+
+#[test]
 fn resume_repairs_kills_after_plan_delete_and_final_bulk_before_file_done() {
     let _guard = FAILPOINT_TEST_LOCK
         .lock()
@@ -3820,6 +3952,9 @@ fn write_block_rejections_are_backend_fatal_and_the_file_stays_pending() {
 /// The rejection count is therefore reported in the one place a rejected run
 /// ever reaches: the abort message, where it supplies the scale that
 /// `bulk_errors`' first-five sample cannot.
+///
+/// The file that carried the refused record is named and stays un-journaled,
+/// so the rerun the message asks for really retries it (#2807).
 #[test]
 fn backend_rejected_records_abort_the_run_before_any_map_is_written() {
     let _guard = FAILPOINT_TEST_LOCK
@@ -3852,23 +3987,24 @@ fn backend_rejected_records_abort_the_run_before_any_map_is_written() {
         "the abort must state how many records were refused, not just sample the errors: {error}"
     );
 
-    // Measured, and deliberately pinned even though it is NOT what the abort
-    // message implies: `record_bulk_outcome` treats a per-item rejection as
-    // non-fatal to the worker (only `server_errors` set `send_err`), so the
-    // file is journaled COMPLETE and the run aborts only at the end. A rerun
-    // therefore resumes past this file and never retries the refused record,
-    // while the message says failed sources "were not journaled complete".
-    //
-    // That divergence predates this branch — it is `main`'s behaviour for the
-    // item-error class — and fixing it means changing when a worker treats a
-    // rejection as fatal, which is a resume-semantics change with nothing to
-    // do with map metadata. Recorded here so the next reader finds the fact
-    // rather than the assumption; tracked in the PR body as a known gap.
+    // #2807: the refused record's source file is named and is NOT journaled
+    // complete, as the message says. It used to be journaled, so a rerun
+    // resumed past it, reported success and never sent the refused record.
+    assert!(
+        error.contains("records.csv"),
+        "the abort must name the file whose record was refused: {error}"
+    );
     assert_eq!(
         file_done_count(state_dir.path()),
-        1,
-        "pre-existing: a per-item rejection still journals the source complete"
+        0,
+        "a source with a refused record must not be journaled complete"
     );
+
+    // With the refusal gone, the same command resumes and sends every record.
+    endpoint.state.lock().unwrap().reject_first_data_item = false;
+    let config = cfg(corpus.path(), state_dir.path(), &endpoint.url);
+    run_index_report(config).unwrap();
+    assert_eq!(file_done_count(state_dir.path()), 1);
 }
 
 /// #195 last-resort gate: a backend that ACCEPTS every bulk but persists
@@ -3908,6 +4044,119 @@ fn zero_live_documents_after_journaled_records_fails_the_run() {
         error.contains("may belong to another data dir"),
         "a reused journal must say it may belong to another data dir: {error}"
     );
+}
+
+/// #2407: the zero-live gate summed live documents over every dataset, so a
+/// populated sibling hid an index that held nothing. The reporter's re-run
+/// printed `ok: indexed and searchable` over a 0-document `-docs` index
+/// beside a live `-json` one. The empty dataset must fail the run by name,
+/// and it must not be the all-empty error `xerj brain` reads as a wiped
+/// destination.
+#[test]
+fn an_empty_dataset_beside_a_live_one_fails_the_run() {
+    let _guard = FAILPOINT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let _io_guard = state::FILE_DONE_IO_FAILPOINT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let write_corpus = |root: &Path| {
+        fs::write(root.join("rows.csv"), "id,value\n1,first\n2,second\n").unwrap();
+        fs::write(
+            root.join("notes.md"),
+            "# Notes\n\nTiered merge policy picks segments of similar size.\n",
+        )
+        .unwrap();
+    };
+    let corpus = tempfile::tempdir().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
+    write_corpus(corpus.path());
+    let endpoint = MockEndpoint::start(usize::MAX);
+    let config = cfg(corpus.path(), state_dir.path(), &endpoint.url);
+    let prefix = config.prefix.clone();
+    assert_eq!(run_index(config.clone()).unwrap(), 0);
+    // Learn the prose dataset's index rather than hard-coding the slug scheme.
+    let prose = {
+        let locked = endpoint.state.lock().unwrap();
+        let slug = data_rows(&locked)
+            .into_iter()
+            .find(|doc| doc["ax_path"] == "notes.md")
+            .and_then(|doc| doc["ax_dataset"].as_str())
+            .expect("notes.md is indexed")
+            .to_owned();
+        format!("{prefix}-{slug}")
+    };
+
+    let completed = || -> Vec<Value> {
+        fs::read_to_string(state_dir.path().join("journal.ndjson"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|row| row["kind"] == "file_done")
+            .collect()
+    };
+    let before_journal = completed();
+    let before_docs = endpoint.state.lock().unwrap().docs.clone();
+    let sibling = {
+        let locked = endpoint.state.lock().unwrap();
+        let slug = data_rows(&locked)
+            .into_iter()
+            .find(|doc| doc["ax_path"] == "rows.csv")
+            .and_then(|doc| doc["ax_dataset"].as_str())
+            .unwrap()
+            .to_owned();
+        format!("{prefix}-{slug}")
+    };
+    endpoint.state.lock().unwrap().empty_count_indices = vec![prose.clone()];
+    // A known live sibling and an unknown sibling must both leave the
+    // independently confirmed missing dataset visible as a verification error.
+    for unknown in [false, true] {
+        endpoint.state.lock().unwrap().unknown_count_indices = if unknown {
+            vec![sibling.clone()]
+        } else {
+            vec![]
+        };
+        let error = run_index(config.clone()).unwrap_err();
+        assert!(
+            !error.is::<crate::ZeroLiveVerificationError>(),
+            "partial evidence must not claim a wiped destination: {error:#}"
+        );
+        let error = format!("{error:#}");
+        assert!(error.contains("verification failed"), "{error}");
+        assert!(
+            error.contains(&format!("{prose} (")) && error.contains("record(s) from 1 file(s))"),
+            "the empty index is named with attributable journal counts: {error}"
+        );
+        assert!(error.contains("1 of the 2 dataset index(es)"), "{error}");
+        assert!(error.contains("--fresh"), "{error}");
+        assert_eq!(
+            completed(),
+            before_journal,
+            "completed file authority survives verification failure"
+        );
+        assert_eq!(
+            endpoint.state.lock().unwrap().docs,
+            before_docs,
+            "verification failure must retain existing records"
+        );
+    }
+    // Exercise the recovery the diagnostic recommends, then an ordinary resume.
+    {
+        let mut locked = endpoint.state.lock().unwrap();
+        locked.empty_count_indices.clear();
+        locked.unknown_count_indices.clear();
+    }
+    let mut rebuild = config.clone();
+    rebuild.fresh = true;
+    assert_eq!(run_index(rebuild).unwrap(), 0);
+    assert_eq!(run_index(config).unwrap(), 0);
+    let locked = endpoint.state.lock().unwrap();
+    assert!(data_rows(&locked)
+        .iter()
+        .any(|doc| doc["ax_path"] == "notes.md"));
+    assert!(data_rows(&locked)
+        .iter()
+        .any(|doc| doc["ax_path"] == "rows.csv"));
 }
 
 /// A node that accepted the bulks and then could not count (the size:0
@@ -3985,7 +4234,7 @@ fn a_run_reports_progress_through_every_phase_and_closes_the_stream() {
 
     let buffer = Arc::new(Mutex::new(Vec::new()));
     let (code, _report) = {
-        let _sink = crate::progress::install_test_sink(&buffer);
+        let _sink = crate::progress::install_test_sink_with_frozen_bar_clock(&buffer);
         run_index_report(config).unwrap()
     };
     let stream = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
@@ -4021,11 +4270,14 @@ fn a_run_reports_progress_through_every_phase_and_closes_the_stream() {
     // ...and the same run hands the agent something it can show a person.
     // Asserted on the REAL pipeline rather than on a hand-built snapshot.
     //
-    // This corpus indexes in ~0.3 s, so it is also the end-to-end proof of the
-    // burst floor: every one of its phase changes falls inside `BAR_MIN_GAP`,
-    // and a run that short must therefore relay ONE display line, not one per
-    // phase. The machine lines above already proved every phase is on the
-    // stream — the relay is deliberately quieter than the record.
+    // This is also the end-to-end proof of the burst floor: the bar clock is
+    // frozen (`install_test_sink_with_frozen_bar_clock`), so every one of the
+    // run's phase changes falls inside `BAR_MIN_GAP` however long the run
+    // took, and it must therefore relay ONE display line, not one per phase.
+    // The machine lines above already proved every phase is on the stream —
+    // the relay is deliberately quieter than the record. With the real clock
+    // this assertion depended on the run finishing inside 2 s, which a loaded
+    // box does not promise (the floor then correctly drew a second bar).
     let bars: Vec<&str> = stream
         .lines()
         .filter(|line| line.starts_with("xerj-bar "))
@@ -4033,7 +4285,8 @@ fn a_run_reports_progress_through_every_phase_and_closes_the_stream() {
     assert_eq!(
         bars.len(),
         1,
-        "a sub-2s run relays exactly one bar, whatever its phase count:\n{stream}"
+        "a run whose phase changes all fall inside the floor relays exactly one bar, \
+         whatever its phase count:\n{stream}"
     );
     assert!(
         bars[0].starts_with("xerj-bar [") && bars[0].contains(']'),
@@ -4983,4 +5236,116 @@ fn a_refused_dataset_on_the_graph_path_costs_that_dataset_not_the_run() {
         .find(|line| line.starts_with("xerj-done "))
         .unwrap();
     assert!(done.contains("datasets_refused=1"), "{done}");
+}
+
+/// #2807: a record the server refuses as over its per-document size limit is
+/// refused again on every rerun, so its file is set aside as junk and the run
+/// completes (exit 3) instead of aborting. The file's accepted records are
+/// removed, it is not journaled, and it indexes once the refusal goes away.
+#[test]
+fn a_record_refused_as_too_large_sets_its_file_aside() {
+    let _guard = FAILPOINT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let _io_guard = state::FILE_DONE_IO_FAILPOINT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let corpus = tempfile::tempdir().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
+    fs::write(
+        corpus.path().join("records.csv"),
+        "id,value\n0,kept\n1,kept\n2,kept\n",
+    )
+    .unwrap();
+    let endpoint = MockEndpoint::start(usize::MAX);
+    endpoint
+        .state
+        .lock()
+        .unwrap()
+        .reject_first_data_item_as_too_large = true;
+
+    for round in 0..2 {
+        let (code, _) = run_index_report(cfg(corpus.path(), state_dir.path(), &endpoint.url))
+            .unwrap_or_else(|error| panic!("round {round} must not abort: {error:#}"));
+        assert_eq!(code, 3, "round {round}: completed with junk");
+        let state = endpoint.state.lock().unwrap();
+        let catalog = serde_json::to_string(&state.catalog_docs).unwrap();
+        assert!(
+            catalog.contains("set aside at index time") && catalog.contains("records.csv"),
+            "round {round}: the file is listed as junk with the reason: {catalog}"
+        );
+        assert!(
+            !serde_json::to_string(&state.docs)
+                .unwrap()
+                .contains("\"kept\""),
+            "round {round}: the file's accepted records are removed"
+        );
+        drop(state);
+        assert_eq!(file_done_count(state_dir.path()), 0, "round {round}");
+    }
+
+    endpoint
+        .state
+        .lock()
+        .unwrap()
+        .reject_first_data_item_as_too_large = false;
+    let (code, _) = run_index_report(cfg(corpus.path(), state_dir.path(), &endpoint.url)).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(file_done_count(state_dir.path()), 1);
+}
+
+/// #3279: an ordinary rerun (no `--fresh`) after an in-place edit leaves one
+/// dataset with 0 live documents. The rerun must not fail verification and
+/// ask for `--fresh`: the dataset is empty because its files say so now, not
+/// because writes were lost. The other dataset is untouched.
+#[test]
+fn an_edit_that_empties_a_dataset_passes_verify_without_fresh() {
+    let _guards = http_test_guards();
+    for (label, emptied) in [("header only", "id,value\n"), ("empty file", "")] {
+        let corpus = tempfile::tempdir().unwrap();
+        let state_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            corpus.path().join("people.csv"),
+            "name,age,city\nann,31,oslo\nbob,42,rome\n",
+        )
+        .unwrap();
+        fs::write(
+            corpus.path().join("notes.csv"),
+            "id,value\n1,before\n2,also\n",
+        )
+        .unwrap();
+        let endpoint = MockEndpoint::start(usize::MAX);
+        let config = cfg(corpus.path(), state_dir.path(), &endpoint.url);
+        assert_eq!(run_index(config.clone()).unwrap(), 0, "{label}: first run");
+        assert!(
+            dataset_catalog_docs(&endpoint).len() >= 2,
+            "{label}: two datasets"
+        );
+
+        fs::write(corpus.path().join("notes.csv"), emptied).unwrap();
+        let (code, _) = run_index_report(config.clone()).unwrap_or_else(|error| {
+            panic!("{label}: an edit that empties a dataset must not fail verify: {error:#}")
+        });
+        assert_ne!(code, 1, "{label}");
+        let locked = endpoint.state.lock().unwrap();
+        let values: Vec<&str> = locked
+            .docs
+            .values()
+            .filter_map(|doc| doc["value"].as_str())
+            .collect();
+        assert!(
+            values.is_empty(),
+            "{label}: the emptied rows are gone: {values:?}"
+        );
+        let names: Vec<&str> = locked
+            .docs
+            .values()
+            .filter_map(|doc| doc["name"].as_str())
+            .collect();
+        assert_eq!(names.len(), 2, "{label}: the other dataset is untouched");
+        drop(locked);
+        let (code, _) = run_index_report(config)
+            .unwrap_or_else(|error| panic!("{label}: second rerun after emptying: {error:#}"));
+        assert_ne!(code, 1, "{label}: second rerun");
+    }
 }

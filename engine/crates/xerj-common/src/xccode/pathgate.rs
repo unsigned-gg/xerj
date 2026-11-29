@@ -104,9 +104,15 @@ pub fn index_safe_corpus_name(name: &str) -> String {
 /// cleaned.
 pub fn valid_repo_name(repo: &str) -> Result<(), String> {
     let mut chars = repo.chars();
-    let first_ok = chars
-        .next()
-        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+    let first_ok = match chars.next() {
+        Some(c) if c.is_ascii_alphanumeric() || c == '_' => true,
+        // A dot-leading repo name (`.tmux`, `.github`, `.dotfiles`) is a real
+        // GitHub name and not a path escape: only `.` and `..` are, and both are
+        // rejected here. A dot followed by another dot could still spell `..`,
+        // so that shape stays out.
+        Some('.') => !matches!(chars.next(), None | Some('.')),
+        _ => false,
+    };
     let rest_ok = chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
     if first_ok && rest_ok {
         return Ok(());
@@ -115,26 +121,55 @@ pub fn valid_repo_name(repo: &str) -> Result<(), String> {
         "repo name '{repo}' is not a plain directory name. It is used as a path under the \
          corpus directory and is then force-checked-out and cleaned, so a name containing \
          '/' or '..' would overwrite files outside the corpus. Allowed: letters, digits, \
-         '.', '_' and '-', not starting with '.' or '-'."
+         '.', '_' and '-'; '.' and '..' are not names, a leading '-' is reserved for \
+         flags, and a leading '.' must be followed by a letter, digit or '_'."
     ))
 }
 
-/// How many directories one repo entry may name. A harvest is a few
-/// subtrees (`data/osv`), not a file list; past this, name a parent.
+/// Validate a pack source slug from an untrusted manifest: 1-64 chars of
+/// `[A-Za-z0-9._-]`, not starting with `.`.
+///
+/// The slug becomes a directory under the corpus
+/// (`corpora/<name>/<slug>`), so the rule is the one the recipe build path
+/// has always applied locally: a `/` or a leading `.` would let a crafted
+/// pack write or delete outside the corpus dir on consume (#3166). The
+/// build path and the consume path now share this one gate, so a pack the
+/// builder accepts is a pack the consumer accepts, and nothing else.
+pub fn valid_slug(slug: &str) -> Result<(), String> {
+    let ok = !slug.is_empty()
+        && slug.len() <= 64
+        && slug
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+        && !slug.starts_with('.');
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "source slug '{slug}' must be 1-64 chars of [A-Za-z0-9._-], not starting with '.'. \
+             It becomes a directory under the corpus, so a '/' or '..' would escape it."
+        ))
+    }
+}
+
+/// How many paths one repo entry may name. A harvest is a few subtrees
+/// (`data/osv`) or files, not a file list; past this, name a parent.
 pub const MAX_SPARSE_PATHS: usize = 32;
 
 /// Validate one `paths` entry from an untrusted hub manifest and return the
-/// normalized directory (`data/osv`, no leading or trailing slash).
+/// normalized path (`data/osv`, no leading or trailing slash). It may name a
+/// directory or a file; the checkout decides which at the pin (#2486).
 ///
-/// The entry becomes a non-cone sparse-checkout pattern `/{path}/`. That
-/// pattern is gitignore syntax, so a glob, a negation, or `..` is not a
-/// directory name — it is an instruction. Reject those before git sees them.
+/// The entry becomes a non-cone sparse-checkout pattern, `/{path}/` for a
+/// directory and `/{path}` for a file. That pattern is gitignore syntax, so a
+/// glob, a negation, or `..` is not a path name; it is an instruction.
+/// Reject those before git sees them.
 /// An absolute path is rejected rather than stripped: stripping `/etc` into
 /// `etc` would harvest a different directory than the one the manifest named.
 pub fn valid_sparse_path(raw: &str) -> Result<String, String> {
     let reject = |why: &str| {
         Err(format!(
-            "'paths' entry {raw:?} {why}. Name a relative directory such as \
+            "'paths' entry {raw:?} {why}. Name a relative directory or file such as \
              \"data/osv\"; omit 'paths' to harvest the whole pin"
         ))
     };
@@ -174,8 +209,8 @@ pub fn valid_sparse_path(raw: &str) -> Result<String, String> {
             return reject("must not start a path component with '-'");
         }
         if component.contains(':') {
-            // `git cat-file <sha>:<path>` treats the first colon as the
-            // separator, so a colon in the directory name is not a path.
+            // git reads `<sha>:<path>` and `:(magic)` pathspecs specially,
+            // so a colon in the path name is not a path.
             return reject("contains ':'");
         }
         if component
@@ -273,7 +308,11 @@ mod tests {
         for bad in [
             "../escape",
             "a/b",
-            ".hidden",
+            ".",
+            "..",
+            "...",
+            "..hidden",
+            ".hidden/escape",
             "-flag",
             "",
             "repo name",
@@ -285,8 +324,47 @@ mod tests {
                 "the message must say why: {err}"
             );
         }
-        for good in ["valkey", "ClickHouse", "x_2", "a.b-c", "Sled"] {
+        for good in [
+            "valkey",
+            "ClickHouse",
+            "x_2",
+            "a.b-c",
+            "Sled",
+            // #2939: real GitHub repo names that are directories, not escapes.
+            ".tmux",
+            ".github",
+            ".dotfiles",
+            ".x",
+            "_private",
+        ] {
             assert!(valid_repo_name(good).is_ok(), "{good:?}");
+        }
+    }
+
+    /// #3166: the pack source slug becomes a directory under the corpus,
+    /// so the consume path and the recipe build path share this gate. The
+    /// build path's old charset is kept exactly (uppercase and a leading
+    /// `-` included), so a pack the builder accepted still consumes.
+    #[test]
+    fn unsafe_pack_slugs_are_rejected_with_the_path_escape_reason() {
+        let too_long = "x".repeat(65);
+        for bad in [
+            "../escape",
+            "a/b",
+            ".hidden",
+            "..",
+            "",
+            "a b",
+            too_long.as_str(),
+        ] {
+            let err = valid_slug(bad).unwrap_err();
+            assert!(
+                err.contains("escapes") || err.contains("escape"),
+                "the message must say why: {err}"
+            );
+        }
+        for good in ["rustsec", "osv-crates-io", "a.b_c-1", "X9", "-lead", "a"] {
+            assert!(valid_slug(good).is_ok(), "{good:?}");
         }
     }
 

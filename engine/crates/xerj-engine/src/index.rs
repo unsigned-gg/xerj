@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use regex::Regex;
@@ -37,6 +37,7 @@ use xerj_vector::hnsw::{HnswIndex, HnswParams};
 use xerj_vector::{Sq8CodeStore, Sq8Params};
 
 use crate::aggs::run_aggs_with_schema;
+use crate::read_budget::{ReadPermit, ReadTransientBudget};
 use crate::segment_cache_budget::{
     CacheResident, SegmentCacheCategory, SegmentHydrationBudget, CATEGORY_COUNT,
 };
@@ -45,7 +46,13 @@ use crate::segment_cache_estimates as cache_estimates;
 pub(crate) type Resident<T> = Arc<CacheResident<T>>;
 pub(crate) type DocValueMap = std::collections::BTreeMap<String, xerj_storage::doc_values::Column>;
 
-fn index_segment_hydration_budget(_config: &Config) -> Arc<SegmentHydrationBudget> {
+fn index_segment_hydration_budget(config: &Config) -> Arc<SegmentHydrationBudget> {
+    #[cfg(test)]
+    if let Some(budget) = isolated_test_hydration_budget(config) {
+        return budget;
+    }
+    #[cfg(not(test))]
+    let _ = config;
     if let Some(governor) = crate::governor::global() {
         return governor.segment_hydration_budget();
     }
@@ -61,6 +68,232 @@ fn index_segment_hydration_budget(_config: &Config) -> Arc<SegmentHydrationBudge
     #[cfg(not(test))]
     panic!("Index construction requires the process ResourceGovernor to be initialised");
 }
+
+/// Test-only hydration budgets, keyed by an engine's `server.data_dir`.
+///
+/// The hydration budget is process-wide (the governor's), and the governor
+/// re-targets it from the process RSS. In the lib test binary that one
+/// budget is shared by every test running at the same time, so a test that
+/// asserts on its own index's charges, or moves the target, races the others
+/// and changes their admissions. A test that needs a budget of its own
+/// registers its data dir before opening the engine.
+#[cfg(test)]
+static ISOLATED_TEST_HYDRATION_BUDGETS: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<String, Arc<SegmentHydrationBudget>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Give every index of the engine opened on `data_dir` one unlimited
+/// hydration budget of its own, outside the governor. Returns that budget.
+#[cfg(test)]
+pub(crate) fn isolate_test_hydration_budget(data_dir: &Path) -> Arc<SegmentHydrationBudget> {
+    let key = data_dir.to_string_lossy().into_owned();
+    let mut budgets = ISOLATED_TEST_HYDRATION_BUDGETS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        budgets
+            .entry(key)
+            .or_insert_with(|| SegmentHydrationBudget::new(u64::MAX)),
+    )
+}
+
+#[cfg(test)]
+fn isolated_test_hydration_budget(config: &Config) -> Option<Arc<SegmentHydrationBudget>> {
+    ISOLATED_TEST_HYDRATION_BUDGETS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&config.server.data_dir)
+        .map(Arc::clone)
+}
+
+/// Reserve `bytes` of transient read memory unless the hydration cache has
+/// room to keep the value (#2427/#1122). A value the cache admits is
+/// accounted there; only one it will refuse is a per-query allocation.
+fn transient_read_permit(
+    hydration: &SegmentHydrationBudget,
+    read_budget: &Arc<ReadTransientBudget>,
+    bytes: u64,
+) -> Option<ReadPermit> {
+    if hydration.has_headroom(bytes) {
+        None
+    } else {
+        Some(read_budget.acquire(bytes))
+    }
+}
+
+/// #2427: [`transient_read_permit`] for a value sized by its segment rather
+/// than by the request, where a refusal can be reported: when the cache
+/// cannot keep it, the parent breaker (`governor`) first refuses with a 429 a
+/// value that would carry the process past its hard memory limit, then the
+/// read budget reserves it.
+fn admit_transient_read(
+    hydration: &SegmentHydrationBudget,
+    read_budget: &Arc<ReadTransientBudget>,
+    governor: Option<&crate::governor::ResourceGovernor>,
+    bytes: u64,
+    label: &str,
+) -> std::result::Result<Option<ReadPermit>, xerj_common::XerjError> {
+    if hydration.has_headroom(bytes) {
+        return Ok(None);
+    }
+    if let Some(governor) = governor {
+        governor.check_read_transient(bytes, label)?;
+    }
+    Ok(Some(read_budget.acquire(bytes)))
+}
+
+/// The budgets one read-side transient is admitted against (#2427). Search
+/// paths use the process-wide ones; tests pin their own.
+#[derive(Clone)]
+struct ReadAdmission {
+    hydration: Arc<SegmentHydrationBudget>,
+    read_budget: Arc<ReadTransientBudget>,
+    governor: Option<Arc<crate::governor::ResourceGovernor>>,
+}
+
+impl ReadAdmission {
+    fn admit(
+        &self,
+        bytes: u64,
+        label: &str,
+    ) -> std::result::Result<Option<ReadPermit>, xerj_common::XerjError> {
+        admit_transient_read(
+            &self.hydration,
+            &self.read_budget,
+            self.governor.as_deref(),
+            bytes,
+            label,
+        )
+    }
+
+    /// [`Self::admit`] for a caller on an async runtime worker: the same
+    /// parent-breaker 429, but the reservation is accounted without waiting
+    /// for room. `acquire` parks the thread on a condvar for up to its
+    /// max wait, and parking a tokio worker stalls every task scheduled on
+    /// it, so the exact kNN scan only records what it is about to build.
+    fn admit_on_runtime(
+        &self,
+        bytes: u64,
+        label: &str,
+    ) -> std::result::Result<Option<ReadPermit>, xerj_common::XerjError> {
+        if self.hydration.has_headroom(bytes) {
+            return Ok(None);
+        }
+        if let Some(governor) = self.governor.as_deref() {
+            governor.check_read_transient(bytes, label)?;
+        }
+        Ok(Some(self.read_budget.reserve_built(bytes)))
+    }
+}
+
+/// Peak of a whole-segment stored-values load over its decompressed size:
+/// the decompressed bytes and the parsed `Value` tree (a number-heavy row
+/// parses to ~3.5x its JSON text) are alive together during the parse.
+const STORED_VALUES_PEAK_FACTOR: u64 = 4;
+
+/// Pre-build size of a per-segment vector column (#2427): `docs` pooled
+/// vectors of `dims` `f32`s plus each document's entry, slot and identity.
+/// Passage-chunked documents hold more; the reservation is trued up to the
+/// built column's measured size.
+fn vector_column_estimate(docs: usize, dims: usize) -> u64 {
+    const PER_DOC_OVERHEAD: u64 = 112;
+    (docs as u64).saturating_mul(
+        (dims as u64)
+            .saturating_mul(std::mem::size_of::<f32>() as u64)
+            .saturating_add(PER_DOC_OVERHEAD),
+    )
+}
+
+/// A cold stored-values load as its single-flight followers see it: the
+/// parsed section, or the 429 that refused the decode (#2427).
+type StoredValuesLoad = std::result::Result<Resident<Vec<Value>>, Arc<str>>;
+
+/// How long a rayon worker polls a segment's stored-decode flight lock
+/// before decoding on its own (#2427).
+const STORED_FLIGHT_WORKER_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// #2427: take a segment's stored-decode single-flight lock (`None`: decode
+/// without it).
+///
+/// The lock is held across a whole stored-section decode, and that decode
+/// fans its columns out on the global rayon pool. A rayon worker that
+/// blocked on the lock could therefore deadlock forever: while it waits in a
+/// `join` it steals a query's hydration job that wants the lock, so the
+/// decode job the holder is waiting for sits beneath a frame that never
+/// returns. A post-ingest node froze in exactly this cycle (a cold-stored
+/// warm held the lock; a query's `hydrate_deferred_cold_sources` job on
+/// `xerj-search-4` waited on it), and every later search touching the
+/// segment hung to the 30 s request deadline. Threads outside the pool keep
+/// the blocking single-flight; a worker polls for a bounded time, then pays
+/// a duplicate decode rather than block.
+fn lock_stored_flight(flight: &std::sync::Mutex<()>) -> Option<std::sync::MutexGuard<'_, ()>> {
+    if rayon::current_thread_index().is_none() {
+        return flight.lock().ok();
+    }
+    let deadline = std::time::Instant::now() + STORED_FLIGHT_WORKER_WAIT;
+    loop {
+        match flight.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(std::sync::TryLockError::Poisoned(_)) => return None,
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+/// Retained-size bound of a `StoredSlices` built from `raw` (the framing-only
+/// estimator; a zstd frame without a content size falls back to 8x raw).
+fn stored_slices_bound(raw: &[u8], expect_docs: u64) -> u64 {
+    xerj_storage::stored_codec::stored_slices_retained_upper_bound(raw, expect_docs)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| {
+            (raw.len() as u64)
+                .saturating_mul(8)
+                .saturating_add(expect_docs.saturating_mul(8))
+        })
+}
+
+/// #2427: whether a publish-time stored-slices warm whose retained size is
+/// at most `bound` may decode at all: the hydration cache must have room to
+/// keep it, and when the parent RSS watermark is armed (`rss_room` is the
+/// distance to it) the decode must not carry the node over the watermark.
+///
+/// #2917: the RSS side charges the decode's transient, not only what it
+/// keeps. `decode_stored` holds every column's decompressed text and the
+/// reassembled rows at once, about twice the retained rows
+/// ([`PUBLISH_STORED_WARM_TRANSIENT_NUMERATOR`]). A warm checked on the
+/// retained size alone could still peak a node that far past the watermark
+/// right after a forcemerge.
+fn publish_stored_warm_fits(
+    budget: &SegmentHydrationBudget,
+    bound: u64,
+    rss_room: Option<u64>,
+) -> bool {
+    budget.has_headroom(bound)
+        && rss_room
+            .is_none_or(|room| bound.saturating_mul(PUBLISH_STORED_WARM_TRANSIENT_NUMERATOR) < room)
+}
+
+/// Peak bytes of a publish-time stored decode per retained byte (#2917): the
+/// decompressed column texts plus the reassembled rows.
+const PUBLISH_STORED_WARM_TRANSIENT_NUMERATOR: u64 = 2;
+
+#[cfg(test)]
+thread_local! {
+    /// Publish-time stored-section decodes on this thread (#2427 tests).
+    static PUBLISH_STORED_WARM_DECODES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Row-selective GET decodes on this thread, one per segment (#3498 tests).
+    static GET_ROW_DECODES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Turns the #3498 GET row route off (an ignored before/after bench only).
+#[cfg(test)]
+static GET_ROW_DECODE_OFF: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Wait for a publication test barrier, on the runtime and bounded.
 ///
@@ -87,6 +320,13 @@ fn index_segment_hydration_budget(_config: &Config) -> Arc<SegmentHydrationBudge
 /// runner it often does not.  That is the entire 2-core dependence of this
 /// family of flakes.
 ///
+/// That growth rule was tokio 1.52.0's sharded blocking queue
+/// (tokio-rs/tokio#7757), reverted upstream in 1.52.1; the lockfile is on
+/// 1.53.2 since #3353, where the spawner counts the idle thread down itself.
+/// The production flush path hit the same starvation (object_storage_e2e).
+/// The on-runtime wait below stays: it costs nothing and does not depend on
+/// a pool detail.
+///
 /// Waiting here keeps the waiter on the runtime and leaves the blocking pool
 /// free for the work that produces the signal.  The bound preserves the #158
 /// diagnostic: an unreached publication point fails in 20 s naming the barrier
@@ -103,6 +343,149 @@ async fn await_publication_barrier<T>(rx: tokio::sync::oneshot::Receiver<T>, wha
         Ok(Err(e)) => panic!("publication barrier `{what}` sender dropped ({e:?})"),
         Err(e) => panic!("publication barrier `{what}` never fired ({e:?})"),
     }
+}
+
+/// Dead HNSW nodes below this count are never worth a rebuild (#2796).
+const HNSW_COMPACT_MIN_DEAD: usize = 1024;
+
+/// Whether a graph with `live` and `dead` nodes should be compacted:
+/// once dead nodes are at least as many as live ones (#2796).
+fn hnsw_compaction_due(live: usize, dead: usize) -> bool {
+    dead >= HNSW_COMPACT_MIN_DEAD && dead >= live
+}
+
+/// Heap held by the bucket arrays of the HNSW id maps (#2427). hashbrown
+/// keeps one `(K, V)` slot and one control byte per bucket, and its bucket
+/// count is the power of two above `capacity * 8 / 7`. The doc-id strings
+/// are counted separately by [`hnsw_id_key_bytes`].
+fn hnsw_id_table_bytes(map: &HashMap<HnswDocId, u64>, rev: &HashMap<u64, HnswDocId>) -> usize {
+    fn table(cap: usize, slot: usize) -> usize {
+        if cap == 0 {
+            return 0;
+        }
+        let buckets = (cap.saturating_mul(8) / 7).next_power_of_two();
+        buckets * (slot + 1)
+    }
+    table(map.capacity(), std::mem::size_of::<(HnswDocId, u64)>())
+        + table(rev.capacity(), std::mem::size_of::<(u64, HnswDocId)>())
+}
+
+/// A doc id held by the HNSW id maps. The forward map's key and the
+/// reverse map's value share one allocation (#2427: two `String` copies
+/// per graphed doc were ~half of the maps' heap).
+type HnswDocId = Arc<str>;
+
+/// `hnsw/ids.json`, serialized without an intermediate `serde_json::Value`
+/// (#2427). Field order matches the loader's historical `json!` layout.
+#[derive(serde::Serialize)]
+struct HnswIdsSnapshot<'a> {
+    next_id: u64,
+    map: HnswIdMapJson<'a>,
+    field: Option<String>,
+    seq_no: u64,
+    stale: bool,
+    passage_guard_version: u32,
+    passage_chunk_fields: Vec<String>,
+}
+
+/// The doc-id → node map of [`HnswIdsSnapshot`], streamed in map order.
+struct HnswIdMapJson<'a>(&'a HashMap<HnswDocId, u64>);
+
+impl serde::Serialize for HnswIdMapJson<'_> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_map(self.0.iter().map(|(doc_id, node)| (&**doc_id, *node)))
+    }
+}
+
+fn write_hnsw_ids_snapshot(
+    file: &mut std::fs::File,
+    snapshot: &HnswIdsSnapshot<'_>,
+) -> std::io::Result<()> {
+    let mut out = std::io::BufWriter::with_capacity(1024 * 1024, file);
+    serde_json::to_writer(&mut out, snapshot).map_err(std::io::Error::other)?;
+    std::io::Write::flush(&mut out)
+}
+
+#[cfg(test)]
+mod hnsw_ids_snapshot_tests {
+    use super::*;
+
+    /// The streamed ids.json must be byte-identical to the `json!` layout
+    /// it replaced, so old and new binaries read each other's files.
+    #[test]
+    fn streamed_ids_json_matches_value_layout() {
+        let mut id_map: HashMap<HnswDocId, u64> = HashMap::new();
+        for i in 0..64u64 {
+            id_map.insert(Arc::from(format!("doc-\"{i}\"\u{e9}").as_str()), i * 3);
+        }
+        for (field, chunks) in [
+            (
+                Some("body".to_string()),
+                vec!["a".to_string(), "b".to_string()],
+            ),
+            (None, Vec::new()),
+        ] {
+            let legacy = serde_json::json!({
+                "next_id": 192u64,
+                "map": id_map
+                    .iter()
+                    .map(|(doc_id, node)| (doc_id.to_string(), serde_json::Value::from(*node)))
+                    .collect::<serde_json::Map<String, serde_json::Value>>(),
+                "field": field.clone(),
+                "seq_no": 41u64,
+                "stale": true,
+                "passage_guard_version": 1,
+                "passage_chunk_fields": chunks.clone(),
+            });
+            let snapshot = HnswIdsSnapshot {
+                next_id: 192,
+                map: HnswIdMapJson(&id_map),
+                field,
+                seq_no: 41,
+                stale: true,
+                passage_guard_version: 1,
+                passage_chunk_fields: chunks,
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("ids.json");
+            xerj_common::fsio::write_file_durable_streaming(&path, |file| {
+                write_hnsw_ids_snapshot(file, &snapshot)
+            })
+            .unwrap();
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                serde_json::to_vec(&legacy).unwrap()
+            );
+        }
+    }
+}
+
+/// Heap bytes of one shared doc id: the string plus the `Arc` counts.
+fn hnsw_id_key_cost(doc_id: &str) -> usize {
+    doc_id.len() + 2 * std::mem::size_of::<usize>()
+}
+
+/// Doc-id bytes held by the HNSW id maps: one shared allocation per id.
+fn hnsw_id_key_bytes(map: &HashMap<HnswDocId, u64>) -> usize {
+    map.keys().map(|k| hnsw_id_key_cost(k)).sum()
+}
+
+/// Build the forward and reverse id maps over shared doc ids.
+fn hnsw_id_maps_from(
+    pairs: impl IntoIterator<Item = (String, u64)>,
+    capacity: usize,
+) -> (HashMap<HnswDocId, u64>, HashMap<u64, HnswDocId>) {
+    let mut id_map: HashMap<HnswDocId, u64> = HashMap::with_capacity(capacity);
+    let mut id_rev: HashMap<u64, HnswDocId> = HashMap::with_capacity(capacity);
+    for (doc_id, nid) in pairs {
+        let key: HnswDocId = Arc::from(doc_id);
+        id_rev.insert(nid, Arc::clone(&key));
+        id_map.insert(key, nid);
+    }
+    (id_map, id_rev)
 }
 
 /// Forcemerge batch selection over segments sorted smallest first: chunks
@@ -224,6 +607,45 @@ mod merge_long_effort_tests {
         for v in ["1", "true", "TRUE", " yes ", "on"] {
             assert!(uses(false, Some(v)), "{v}");
         }
+    }
+}
+
+#[cfg(test)]
+mod shared_memtable_source_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// #2427: a document written through the per-document path used to be
+    /// deep-copied twice and both copies kept until the next flush, once in
+    /// the storage memtable and once in the FTS memtable. A late-run heap
+    /// profile of a 1 GB `_bulk` load had these two copies at ~470 MB of
+    /// ~1.75 GB in use. Both memtables now hold the same `Arc`.
+    #[tokio::test]
+    async fn per_doc_write_keeps_one_parsed_source_for_both_memtables_2427() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.server.data_dir = dir.path().to_string_lossy().into_owned();
+        let engine = crate::Engine::new(config).unwrap();
+        let mut schema = Schema::empty();
+        schema
+            .add_field(FieldConfig::new("body", FieldType::Text))
+            .unwrap();
+        engine.create_index("shared-source-2427", schema).unwrap();
+        let idx = engine.get_index("shared-source-2427").unwrap();
+        idx.abort_background_tasks();
+        idx.index_document(Some("one".into()), json!({"body": "alpha beta"}))
+            .await
+            .unwrap();
+
+        let fts = idx.memtable.get_doc_source_arc("one").unwrap();
+        assert_eq!(fts["body"], "alpha beta");
+        // Owners: the FTS memtable, the storage memtable and `fts` itself.
+        // A private FTS copy would leave only two.
+        assert_eq!(
+            Arc::strong_count(&fts),
+            3,
+            "the FTS memtable must share the storage memtable's source, not deep-copy it"
+        );
     }
 }
 
@@ -1308,6 +1730,302 @@ mod collection_publication_fail_closed_tests {
             .is_none());
     }
 
+    /// #2427: the raw batch path took its analyze reservation before the
+    /// parse and held it across the schema reads, schema evolution and the
+    /// WAL append. A batch parked on any of those waits kept its estimate
+    /// "reserved" without allocating it, and concurrent bulks were refused
+    /// with 429s far below the watermark. The parse and the analysis now
+    /// each hold a reservation only while they allocate.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn raw_batch_holds_no_analyze_reservation_across_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.server.data_dir = dir.path().to_string_lossy().into_owned();
+        let engine = crate::Engine::new(config).unwrap();
+        engine
+            .create_index("raw-reservation-scope", text_schema())
+            .unwrap();
+        let idx = engine.get_index("raw-reservation-scope").unwrap();
+        let governor = crate::governor::ResourceGovernor::with_analyze_headroom_for_test(1 << 40);
+        *idx.analyze_governor_override.write() = Some(Arc::clone(&governor));
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        {
+            let governor = Arc::clone(&governor);
+            let seen = Arc::clone(&seen);
+            idx.set_publication_test_hook(Some(Arc::new(move |_, point| {
+                if matches!(
+                    point,
+                    PublicationTestPoint::RawBeforeCollectionBegin
+                        | PublicationTestPoint::RawAfterAnalyze
+                        | PublicationTestPoint::RawAfterWalVersionMap
+                ) {
+                    seen.lock()
+                        .push((point, governor.analyze_reserved_for_test()));
+                }
+            })));
+        }
+        idx.index_batch_turbo_raw(vec![
+            (
+                "one".into(),
+                Arc::<[u8]>::from(br#"{"body":"alpha beta gamma"}"#.as_slice()),
+            ),
+            (
+                "two".into(),
+                Arc::<[u8]>::from(br#"{"body":"delta epsilon"}"#.as_slice()),
+            ),
+        ])
+        .await
+        .unwrap();
+        idx.set_publication_test_hook(None);
+        assert_eq!(
+            *seen.lock(),
+            vec![
+                (PublicationTestPoint::RawBeforeCollectionBegin, 0),
+                (PublicationTestPoint::RawAfterAnalyze, 0),
+                (PublicationTestPoint::RawAfterWalVersionMap, 0),
+            ],
+            "no reservation may be held while the batch waits on the schema or the WAL"
+        );
+        assert_eq!(governor.analyze_reserved_for_test(), 0);
+        idx.refresh().await.unwrap();
+        assert!(idx.get_document("one").await.unwrap().is_some());
+        assert!(idx.get_document("two").await.unwrap().is_some());
+    }
+
+    /// #2427: the token reservation is now taken after the schema waits. When
+    /// memory filled up during those waits it refuses the batch with a 429,
+    /// and the refusal must leave nothing published or written to the WAL.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn raw_batch_refused_after_schema_wait_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.server.data_dir = dir.path().to_string_lossy().into_owned();
+        let engine = crate::Engine::new(config).unwrap();
+        engine
+            .create_index("raw-reservation-refused", text_schema())
+            .unwrap();
+        let idx = engine.get_index("raw-reservation-refused").unwrap();
+        let governor = crate::governor::ResourceGovernor::with_analyze_headroom_for_test(1 << 40);
+        *idx.analyze_governor_override.write() = Some(Arc::clone(&governor));
+        {
+            let governor = Arc::clone(&governor);
+            idx.set_publication_test_hook(Some(Arc::new(move |_, point| {
+                if point == PublicationTestPoint::RawBeforeCollectionBegin {
+                    // Memory filled up while this batch waited on the schema.
+                    governor.set_analyze_headroom_for_test(0);
+                }
+            })));
+        }
+        let error = idx
+            .index_batch_turbo_raw(vec![(
+                "late".into(),
+                Arc::<[u8]>::from(br#"{"body":"alpha"}"#.as_slice()),
+            )])
+            .await
+            .unwrap_err();
+        idx.set_publication_test_hook(None);
+        let EngineError::Common(error) = error else {
+            panic!("expected a 429, got {error:?}");
+        };
+        assert_eq!(error.http_status(), 429, "{error}");
+        assert_eq!(governor.analyze_reserved_for_test(), 0);
+        assert!(!idx.collection_publication.state().2);
+        assert!(idx.store.version_map.get("late").is_none());
+        assert!(idx.get_document("late").await.unwrap().is_none());
+    }
+
+    /// #3324: a bulk batch appends to the WAL before it opens the collection
+    /// publication bracket. WAL maintenance and the batched fsync hold a WAL
+    /// shard lock across disk waits (25 s measured under ext4 journal
+    /// pressure); a batch queued on that lock used to be inside the bracket
+    /// already, so every search on the index waited the same 25 s and came
+    /// back `timed_out` with no hits.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn search_is_not_held_behind_a_bulk_waiting_on_the_wal_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.server.data_dir = dir.path().to_string_lossy().into_owned();
+        let engine = crate::Engine::new(config).unwrap();
+        engine
+            .create_index("wal-lock-readers", text_schema())
+            .unwrap();
+        let idx = engine.get_index("wal-lock-readers").unwrap();
+        idx.index_batch_turbo_raw(vec![(
+            "seed".into(),
+            Arc::<[u8]>::from(br#"{"body":"alpha"}"#.as_slice()),
+        )])
+        .await
+        .unwrap();
+        idx.refresh().await.unwrap();
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let entered_tx = parking_lot::Mutex::new(Some(entered_tx));
+        idx.set_publication_test_hook(Some(Arc::new(move |_, point| {
+            if point == PublicationTestPoint::RawBeforeCollectionBegin {
+                if let Some(tx) = entered_tx.lock().take() {
+                    let _ = tx.send(());
+                }
+            }
+        })));
+        // Stands in for a maintenance pass or fsync that holds the lock.
+        let wal_locks = idx.store.hold_wal_shards_for_test();
+        let writer_idx = Arc::clone(&idx);
+        let writer = tokio::spawn(async move {
+            writer_idx
+                .index_batch_turbo_raw(vec![(
+                    "late".into(),
+                    Arc::<[u8]>::from(br#"{"body":"alpha"}"#.as_slice()),
+                )])
+                .await
+        });
+        tokio::task::spawn_blocking(move || {
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("bulk never reached the WAL append")
+        })
+        .await
+        .unwrap();
+        // Let the batch reach the lock and park on it.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            !writer.is_finished(),
+            "the bulk must be parked on the WAL lock"
+        );
+
+        let mut request = xerj_query::parse_request(&json!({
+            "query": {"match": {"body": "alpha"}}, "size": 10
+        }))
+        .unwrap();
+        request.timeout_ms = Some(2_000);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), idx.search(&request))
+            .await
+            .expect("search hung")
+            .unwrap();
+        assert!(
+            !result.timed_out,
+            "search waited out its deadline behind a bulk parked on the WAL lock"
+        );
+        assert_eq!(result.hits.len(), 1);
+        assert_eq!(result.hits[0].id, "seed");
+
+        drop(wal_locks);
+        tokio::time::timeout(std::time::Duration::from_secs(10), writer)
+            .await
+            .expect("bulk did not finish after the WAL lock was released")
+            .unwrap()
+            .unwrap();
+        idx.set_publication_test_hook(None);
+        assert!(!idx.collection_publication.state().2);
+        assert!(idx.get_document("late").await.unwrap().is_some());
+    }
+
+    /// #3324: the flush publication bracket closes as soon as the segment is
+    /// published. Its guard used to live to the end of the finalizer, across
+    /// `after_flush_publish` (snapshot fsync, WAL rotate and prune), so
+    /// every search on the index waited out that disk work. Here the WAL
+    /// maintenance is parked on held WAL locks after the publish.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn search_is_not_held_behind_post_flush_wal_maintenance() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.server.data_dir = dir.path().to_string_lossy().into_owned();
+        let engine = crate::Engine::new(config).unwrap();
+        engine
+            .create_index("post-flush-readers", text_schema())
+            .unwrap();
+        let idx = engine.get_index("post-flush-readers").unwrap();
+        idx.index_batch_turbo_raw(vec![(
+            "doc".into(),
+            Arc::<[u8]>::from(br#"{"body":"alpha"}"#.as_slice()),
+        )])
+        .await
+        .unwrap();
+        assert!(idx.store.snapshot().segments.is_empty());
+
+        // The first flush of a store always runs WAL maintenance (its 1 s
+        // gate starts open); with the WAL locks held it parks there.
+        let wal_locks = idx.store.hold_wal_shards_for_test();
+        let flush_idx = Arc::clone(&idx);
+        let flush = tokio::spawn(async move { flush_idx.flush().await });
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while idx.store.snapshot().segments.is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("flush never published its segment");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            !flush.is_finished(),
+            "the flush must be parked in post-publish WAL maintenance"
+        );
+
+        let mut request = xerj_query::parse_request(&json!({
+            "query": {"match": {"body": "alpha"}}, "size": 10
+        }))
+        .unwrap();
+        request.timeout_ms = Some(2_000);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), idx.search(&request))
+            .await
+            .expect("search hung")
+            .unwrap();
+        assert!(
+            !result.timed_out,
+            "search waited out its deadline behind post-flush WAL maintenance"
+        );
+        assert_eq!(result.hits.len(), 1);
+
+        drop(wal_locks);
+        tokio::time::timeout(std::time::Duration::from_secs(10), flush)
+            .await
+            .expect("flush did not finish after the WAL locks were released")
+            .unwrap()
+            .unwrap();
+        assert!(!idx.collection_publication.state().2);
+    }
+
+    /// #3324: a WAL write failure happens before the publication bracket
+    /// opens, so it fails the batch without poisoning the index (inside the
+    /// bracket, the early return dropped an uncommitted guard).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn raw_wal_write_failure_does_not_poison_the_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.server.data_dir = dir.path().to_string_lossy().into_owned();
+        let engine = crate::Engine::new(config).unwrap();
+        engine
+            .create_index("wal-write-fails", text_schema())
+            .unwrap();
+        let idx = engine.get_index("wal-write-fails").unwrap();
+        // No write has materialized a WAL file yet (#873), so with the WAL
+        // directory gone the first append cannot create its generation.
+        let wal_dir = idx.store.wal_dir();
+        let moved = wal_dir.with_extension("away");
+        std::fs::rename(&wal_dir, &moved).unwrap();
+        let error = idx
+            .index_batch_turbo_raw(vec![(
+                "lost".into(),
+                Arc::<[u8]>::from(br#"{"body":"alpha"}"#.as_slice()),
+            )])
+            .await;
+        std::fs::rename(&moved, &wal_dir).unwrap();
+        error.unwrap_err();
+        assert!(
+            !idx.collection_publication.state().2,
+            "a WAL write error must not poison the index"
+        );
+        assert!(idx.store.version_map.get("lost").is_none());
+        idx.index_batch_turbo_raw(vec![(
+            "kept".into(),
+            Arc::<[u8]>::from(br#"{"body":"alpha"}"#.as_slice()),
+        )])
+        .await
+        .unwrap();
+        idx.refresh().await.unwrap();
+        assert!(idx.get_document("kept").await.unwrap().is_some());
+        assert!(idx.get_document("lost").await.unwrap().is_none());
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn raw_cancellation_before_publication_does_not_poison_or_write() {
         let dir = tempfile::tempdir().unwrap();
@@ -1648,6 +2366,13 @@ mod flush_publication_recovery_tests {
 
     static FLUSH_FAULT_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+    /// Hang guard for a wait on an event, not a latency budget. Each wait it
+    /// bounds ends when the event happens, so only an event that never comes
+    /// reaches the guard. A 1 s or 5 s bound on "the search finishes" or "the
+    /// finalizer publishes" fails a correct engine whenever a starved
+    /// runtime does not schedule the task in time (load 200+).
+    const EVENT_HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(60);
+
     fn data_dir_format_version(index: &Index) -> u64 {
         let marker: serde_json::Value =
             serde_json::from_slice(&std::fs::read(index.data_dir.join("xerj_meta.json")).unwrap())
@@ -1677,6 +2402,105 @@ mod flush_publication_recovery_tests {
             .add_field(FieldConfig::new("embedding", FieldType::Vector))
             .unwrap();
         schema
+    }
+
+    /// #2427: after the graph's vectors, the doc-id <-> node-id maps beside
+    /// it were the next-largest live heap on the cap-2048 ingest run (about
+    /// 110 MB of 1.3 GB in a late heap profile) and no ledger category
+    /// counted them. They are part of `vector_graph` now, and a re-index of
+    /// the same ids must not count them twice.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn vector_graph_bytes_counts_hnsw_id_maps_2427() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.server.data_dir = dir.path().to_string_lossy().into_owned();
+        let engine = crate::Engine::new(config).unwrap();
+        engine.create_index("vg-id-maps", vector_schema()).unwrap();
+        let idx = engine.get_index("vg-id-maps").unwrap();
+        idx.abort_background_tasks();
+        let n = 1500usize;
+        let id = |i: usize| format!("doc-{i:060}");
+        for round in 0..2 {
+            for i in 0..n {
+                idx.index_document(
+                    Some(id(i)),
+                    json!({"embedding": [1.0, i as f64, round as f64 + 0.5]}),
+                )
+                .await
+                .unwrap();
+            }
+        }
+        assert_eq!(idx.hnsw_id_map.read().await.len(), n);
+        let graph = idx
+            .hnsw
+            .read()
+            .await
+            .as_ref()
+            .map_or(0, HnswIndex::heap_bytes);
+        let key_bytes = n * hnsw_id_key_cost(&id(0));
+        let table_floor = n * (std::mem::size_of::<(HnswDocId, u64)>() + 1) * 2;
+        let reported = idx.vector_graph_bytes();
+        assert!(
+            reported >= graph + key_bytes + table_floor,
+            "vector_graph reports {reported} B; graph {graph} B + id keys {key_bytes} B + id tables >= {table_floor} B"
+        );
+        assert_eq!(
+            idx.hnsw_id_key_bytes.load(Ordering::Relaxed),
+            key_bytes,
+            "re-indexing the same ids must not grow the key bytes"
+        );
+    }
+
+    /// #2427: every graphed doc id was held as two `String`s — one key in
+    /// the forward map, one value in the reverse map. The two maps now share
+    /// one allocation per id, through inserts, re-indexes, deletes and a
+    /// reload from ids.json.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hnsw_id_maps_share_one_doc_id_allocation_2427() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.server.data_dir = dir.path().to_string_lossy().into_owned();
+        let engine = crate::Engine::new(config).unwrap();
+        engine.create_index("vg-id-share", vector_schema()).unwrap();
+        let idx = engine.get_index("vg-id-share").unwrap();
+        idx.abort_background_tasks();
+        let n = 300usize;
+        let id = |i: usize| format!("doc-{i:040}");
+        for round in 0..2 {
+            for i in 0..n {
+                idx.index_document(
+                    Some(id(i)),
+                    json!({"embedding": [1.0, i as f64, round as f64 + 0.5]}),
+                )
+                .await
+                .unwrap();
+            }
+        }
+        idx.delete_document(&id(0)).await.unwrap();
+        async fn assert_shared(idx: &Index, live: usize, what: &str) {
+            let id_map = idx.hnsw_id_map.read().await;
+            let id_rev = idx.hnsw_id_rev.read().await;
+            assert_eq!(id_map.len(), live, "{what}: forward map size");
+            assert_eq!(id_rev.len(), live, "{what}: reverse map size");
+            for (doc_id, node) in id_map.iter() {
+                let rev = id_rev.get(node).expect("reverse entry");
+                assert_eq!(**doc_id, **rev, "{what}: maps disagree");
+                assert_eq!(
+                    doc_id.as_ptr(),
+                    rev.as_ptr(),
+                    "{what}: doc id {doc_id} is stored twice (forward key and reverse value are separate allocations)"
+                );
+            }
+            assert_eq!(
+                idx.hnsw_id_key_bytes.load(Ordering::Relaxed),
+                hnsw_id_key_bytes(&id_map),
+                "{what}: key bytes ledger drifted"
+            );
+        }
+        assert_shared(&idx, n - 1, "after ingest").await;
+        idx.save_hnsw_to_disk().await.unwrap();
+        assert!(idx.load_hnsw_from_disk().await.unwrap(), "snapshot reloads");
+        assert_shared(&idx, n - 1, "after reload").await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1730,7 +2554,7 @@ mod flush_publication_recovery_tests {
         let read_idx = Arc::clone(&idx);
         let read_request = request.clone();
         let read = tokio::spawn(async move { read_idx.search(&read_request).await });
-        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        tokio::time::timeout(EVENT_HANG_GUARD, async {
             while idx.collection_publication.reader_admission_attempts() == attempts_before {
                 tokio::task::yield_now().await;
             }
@@ -1740,14 +2564,22 @@ mod flush_publication_recovery_tests {
         // #1015: the detached finalizer is parked in the BUILD phase, which
         // holds no publication bracket — the search must run to completion
         // against the frozen generation instead of waiting out the flush.
-        let early = tokio::time::timeout(std::time::Duration::from_secs(1), read)
+        // Nothing else can open a bracket while the build is parked, so the
+        // search cannot be refused admission: the bracket count says it,
+        // without reading a clock, and the join below is the event.
+        assert_eq!(
+            idx.collection_publication.state().1,
+            0,
+            "the parked flush build must hold no publication bracket"
+        );
+        let early = tokio::time::timeout(EVENT_HANG_GUARD, read)
             .await
             .expect("search stayed blocked across the detached flush build")
             .unwrap()
             .unwrap();
         assert_eq!(early.hits[0].id, "winner");
         release_tx.send(()).unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(EVENT_HANG_GUARD, async {
             while idx.store.snapshot().segments.is_empty()
                 || idx.dataset_version.load(Ordering::Acquire) == version_before_flush
             {
@@ -2015,6 +2847,455 @@ mod flush_publication_recovery_tests {
         assert_eq!(idx.search(&request).await.unwrap().hits[0].id, "survivor");
     }
 
+    /// #2427: publish-time warming must size a stored-slices warm BEFORE it
+    /// decompresses the section. A merged segment's section decodes to
+    /// hundreds of MB; when the hydration cache has no room the result is
+    /// refused right after the build, so the decode was nothing but a
+    /// transient RSS spike on an ingesting node.
+    ///
+    /// Fails before the fix: the full-budget warm still decodes the section
+    /// once (and the cache then refuses it).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn publish_warm_skips_a_stored_decode_the_cache_would_refuse_2427() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = crate::Engine::new(topk_projection_config(dir.path())).unwrap();
+        engine
+            .create_index("publish-warm-fit", topk_projection_schema())
+            .unwrap();
+        let idx = engine.get_index("publish-warm-fit").unwrap();
+        idx.abort_background_tasks();
+        for i in 0..512u64 {
+            idx.index_document(
+                Some(format!("doc-{i}")),
+                json!({"title": format!("title {i}"), "body": format!("body text {i}"), "blob": "x".repeat(64)}),
+            )
+            .await
+            .unwrap();
+        }
+        idx.flush().await.unwrap();
+        let seg = idx.store.snapshot().segments[0].clone();
+        idx.release_memory();
+        assert!(
+            !idx.stored_slices_cache.contains_key(&seg.id),
+            "precondition: cold"
+        );
+        let segments_dir = idx.data_dir.join("segments");
+        let decodes = || PUBLISH_STORED_WARM_DECODES.with(|n| n.get());
+
+        // No room in the cache: the section is not decompressed at all.
+        let mut caches = idx.publish_warm_caches();
+        caches.budget = SegmentHydrationBudget::new(0);
+        let before = decodes();
+        warm_segment_at_publish(&idx.store, &segments_dir, &caches, &seg.id, seg.doc_count);
+        assert_eq!(
+            decodes() - before,
+            0,
+            "a warm the hydration cache would refuse must not decode the stored section"
+        );
+        assert!(!idx.stored_slices_cache.contains_key(&seg.id));
+
+        // Room in the cache: warmed and kept, exactly as before.
+        caches.budget = SegmentHydrationBudget::new(u64::MAX);
+        let before = decodes();
+        warm_segment_at_publish(&idx.store, &segments_dir, &caches, &seg.id, seg.doc_count);
+        assert_eq!(decodes() - before, 1);
+        assert!(idx.stored_slices_cache.contains_key(&seg.id));
+    }
+
+    /// #2427: the RSS side of the publish-warm fit — a warm that would carry
+    /// the node to the parent watermark is skipped even with cache room.
+    #[test]
+    fn publish_stored_warm_fit_respects_cache_room_and_rss_watermark_2427() {
+        let roomy = SegmentHydrationBudget::new(u64::MAX);
+        let full = SegmentHydrationBudget::new(0);
+        assert!(publish_stored_warm_fits(&roomy, 100, None), "watermark off");
+        // #2917: the decode's transient (2x the retained rows) must fit.
+        assert!(publish_stored_warm_fits(&roomy, 100, Some(201)));
+        assert!(!publish_stored_warm_fits(&roomy, 100, Some(200)));
+        assert!(!publish_stored_warm_fits(&roomy, 100, Some(101)));
+        assert!(!publish_stored_warm_fits(&roomy, 100, Some(100)));
+        assert!(!publish_stored_warm_fits(&roomy, u64::MAX, Some(u64::MAX)));
+        assert!(!publish_stored_warm_fits(&roomy, 100, Some(0)));
+        assert!(!publish_stored_warm_fits(&full, 100, None), "no cache room");
+    }
+
+    /// #2427/#1122: a stored-slices build the hydration cache cannot hold is
+    /// transient, and it must hold a read-budget reservation for as long as a
+    /// query holds the value — so concurrent cold queries are bounded by the
+    /// read budget instead of stacking whole stored sections. A build the
+    /// cache can hold reserves nothing (the cache accounts it).
+    ///
+    /// Fails before the fix (with `transient_read_permit` returning `None`):
+    /// the read budget never sees the transient bytes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn transient_stored_slices_hold_a_read_reservation_until_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = crate::Engine::new(topk_projection_config(dir.path())).unwrap();
+        engine
+            .create_index("read-budget", topk_projection_schema())
+            .unwrap();
+        let idx = engine.get_index("read-budget").unwrap();
+        idx.abort_background_tasks();
+        for i in 0..512u64 {
+            idx.index_document(
+                Some(format!("doc-{i}")),
+                json!({"title": format!("title {i}"), "body": format!("body text {i}"), "blob": "x".repeat(64)}),
+            )
+            .await
+            .unwrap();
+        }
+        idx.flush().await.unwrap();
+        let seg = idx.store.snapshot().segments[0].clone();
+        let read = ReadTransientBudget::new(1 << 30, std::time::Duration::from_secs(5));
+        idx.release_memory();
+        assert!(
+            !idx.stored_slices_cache.contains_key(&seg.id),
+            "precondition: cold"
+        );
+
+        // No room in the cache: transient, reserved until the value drops.
+        let full = SegmentHydrationBudget::new(0);
+        let slices = idx
+            .stored_slices_for_with(&seg.id, seg.doc_count, &full, &read)
+            .expect("slices build");
+        assert!(!idx.stored_slices_cache.contains_key(&seg.id));
+        let held = read.snapshot().current;
+        assert!(
+            held >= slices.bytes.len() as u64,
+            "the transient build must reserve at least its decoded bytes ({} held, {} decoded)",
+            held,
+            slices.bytes.len()
+        );
+        let second = Arc::clone(&slices);
+        drop(slices);
+        assert_eq!(read.snapshot().current, held, "a live reader keeps it");
+        drop(second);
+        assert_eq!(read.snapshot().current, 0, "released with the last reader");
+
+        // Room in the cache: admitted, nothing reserved.
+        let roomy = SegmentHydrationBudget::new(u64::MAX);
+        let cached = idx
+            .stored_slices_for_with(&seg.id, seg.doc_count, &roomy, &read)
+            .expect("slices build");
+        assert!(idx.stored_slices_cache.contains_key(&seg.id));
+        assert_eq!(read.snapshot().current, 0);
+        assert_eq!(
+            read.snapshot().admitted,
+            1,
+            "only the transient build reserved"
+        );
+        drop(cached);
+    }
+
+    /// #2427: a doc-values decode the hydration cache refuses is rebuilt by
+    /// every query, and it must hold a read-budget reservation for as long
+    /// as a query holds it, the same as a transient stored-slices build. A
+    /// decode the cache keeps reserves nothing.
+    ///
+    /// Fails before the fix: the refused decode was served uncached with no
+    /// reservation, so the read budget saw 0 bytes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn transient_doc_values_hold_a_read_reservation_until_dropped_2427() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = crate::Engine::new(topk_projection_config(dir.path())).unwrap();
+        let mut schema = Schema::empty();
+        schema
+            .add_field(FieldConfig::new("status", FieldType::Keyword))
+            .unwrap();
+        schema
+            .add_field(FieldConfig::new("bytes", FieldType::Long))
+            .unwrap();
+        engine.create_index("dv-read-budget", schema).unwrap();
+        let idx = engine.get_index("dv-read-budget").unwrap();
+        idx.abort_background_tasks();
+        for i in 0..2048u64 {
+            idx.index_document(
+                Some(format!("doc-{i}")),
+                json!({"status": format!("s{}", i % 37), "bytes": i * 7}),
+            )
+            .await
+            .unwrap();
+        }
+        idx.flush().await.unwrap();
+        let seg = idx.store.snapshot().segments[0].clone();
+        let segments_dir = idx.data_dir.join("segments");
+        assert!(
+            segments_dir.join(format!("{}.dv", seg.id)).exists(),
+            "precondition: the segment has a doc-values sidecar"
+        );
+        let read = ReadTransientBudget::new(1 << 30, std::time::Duration::from_secs(5));
+        idx.release_memory();
+        assert!(!idx.dv_cache.contains_key(&seg.id), "precondition: cold");
+
+        // No room in the cache: transient, reserved until the value drops.
+        let full = SegmentHydrationBudget::new(0);
+        let cols = idx
+            .dv_columns_for_with(&segments_dir, &seg.id, &full, &read)
+            .expect("doc values decode");
+        assert!(!idx.dv_cache.contains_key(&seg.id));
+        let decoded: u64 = cols
+            .value()
+            .values()
+            .map(|c| c.estimated_retained_bytes())
+            .sum();
+        let held = read.snapshot().current;
+        assert!(
+            decoded > 0 && held >= decoded,
+            "the transient decode must reserve at least its decoded bytes ({held} held, {decoded} decoded)"
+        );
+        let second = Arc::clone(&cols);
+        drop(cols);
+        assert_eq!(read.snapshot().current, held, "a live reader keeps it");
+        drop(second);
+        assert_eq!(read.snapshot().current, 0, "released with the last reader");
+
+        // Room in the cache: admitted, nothing reserved.
+        let roomy = SegmentHydrationBudget::new(u64::MAX);
+        let cached = idx
+            .dv_columns_for_with(&segments_dir, &seg.id, &roomy, &read)
+            .expect("doc values decode");
+        assert!(idx.dv_cache.contains_key(&seg.id));
+        assert_eq!(read.snapshot().current, 0);
+        assert_eq!(
+            read.snapshot().admitted,
+            1,
+            "only the transient decode reserved"
+        );
+        drop(cached);
+    }
+
+    async fn vector_index_2427(engine: &crate::Engine, name: &str, docs: u64) -> Arc<Index> {
+        engine.create_index(name, Schema::empty()).unwrap();
+        let idx = engine.get_index(name).unwrap();
+        idx.abort_background_tasks();
+        for i in 0..docs {
+            let x = (i as f32 + 1.0) / docs as f32;
+            idx.index_document(
+                Some(format!("doc-{i}")),
+                json!({"title": format!("title {i}"), "embedding": [x, 1.0 - x, 0.5, 0.25]}),
+            )
+            .await
+            .unwrap();
+        }
+        idx.flush().await.unwrap();
+        idx.release_memory();
+        idx.stored_value_cache.clear();
+        idx.vector_column_cache.clear();
+        idx
+    }
+
+    /// Wait until every cold stored-values load task has finished.
+    ///
+    /// The reader is woken by the load task's `send`, and the task drops its
+    /// senders after that, on its own worker. Until then the watch channel
+    /// still holds the value it sent, and with it an uncached load's read
+    /// reservation, so asserting `current == 0` straight after the reader
+    /// returned raced that task. Under load (24 parallel copies, load 48-73)
+    /// `knn_scan_transients_reserve_read_memory_and_429_at_the_limit_2427`
+    /// failed 18 of 600 runs with `left: 449280`. Waiting for an empty
+    /// single-flight map was not enough (1 of 600 each): `DashMap::remove`
+    /// frees the slot before the returned sender is dropped. The task count
+    /// drops only after every sender is gone, so after this the reservation
+    /// lives exactly as long as the test's readers.
+    async fn await_stored_value_load_task_2427(idx: &Index) {
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            while idx.test_stored_value_load_tasks.load(Ordering::Acquire) != 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the stored-values load task never finished");
+        assert!(idx.stored_value_loads.is_empty());
+    }
+
+    fn pinned_admission_2427(
+        hydration: u64,
+        governor: Option<Arc<crate::governor::ResourceGovernor>>,
+    ) -> ReadAdmission {
+        ReadAdmission {
+            hydration: SegmentHydrationBudget::new(hydration),
+            read_budget: ReadTransientBudget::new(1 << 30, std::time::Duration::from_secs(5)),
+            governor,
+        }
+    }
+
+    /// #2427: a whole-segment stored-values decode the hydration cache
+    /// refuses reserves its size in the read budget before decoding and holds
+    /// it until the last reader drops the value; one the cache keeps
+    /// reserves nothing.
+    ///
+    /// Fails before the fix: the cold load decoded and parsed the section
+    /// with no reservation, so the read budget saw 0 bytes and 0 admissions.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn transient_stored_values_hold_a_read_reservation_until_dropped_2427() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = crate::Engine::new(topk_projection_config(dir.path())).unwrap();
+        let idx = vector_index_2427(&engine, "sv-read-budget", 256).await;
+        let seg = idx.store.snapshot().segments[0].clone();
+
+        let full = pinned_admission_2427(0, None);
+        let docs = idx
+            .stored_values_load_with(&seg.id, full.clone())
+            .await
+            .unwrap()
+            .expect("stored values load");
+        assert_eq!(docs.len() as u64, seg.doc_count);
+        assert!(!idx.stored_value_cache.contains_key(&seg.id));
+        let held = full.read_budget.snapshot().current;
+        assert!(held > 0, "the transient decode must hold a reservation");
+        assert_eq!(full.read_budget.snapshot().admitted, 1);
+        let second = Arc::clone(&docs);
+        drop(docs);
+        assert_eq!(full.read_budget.snapshot().current, held);
+        drop(second);
+        await_stored_value_load_task_2427(&idx).await;
+        assert_eq!(
+            full.read_budget.snapshot().current,
+            0,
+            "released with the last reader"
+        );
+
+        let roomy = pinned_admission_2427(u64::MAX, None);
+        let cached = idx
+            .stored_values_load_with(&seg.id, roomy.clone())
+            .await
+            .unwrap()
+            .expect("stored values load");
+        assert!(idx.stored_value_cache.contains_key(&seg.id));
+        assert_eq!(roomy.read_budget.snapshot().current, 0);
+        assert_eq!(roomy.read_budget.snapshot().admitted, 0);
+        drop(cached);
+    }
+
+    /// #2427: a cold stored-values decode that would carry the process past
+    /// its hard memory limit is refused with a 429 before it allocates —
+    /// every single-flight follower sees the 429, nothing is cached or
+    /// reserved, and the single-flight slot is freed for a later retry.
+    ///
+    /// Fails before the fix: the decode ran unconditionally (no `Err` path).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cold_stored_values_decode_over_the_hard_limit_is_a_429_2427() {
+        const MIB: u64 = 1024 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        let engine = crate::Engine::new(topk_projection_config(dir.path())).unwrap();
+        let idx = vector_index_2427(&engine, "sv-breaker", 256).await;
+        let seg = idx.store.snapshot().segments[0].clone();
+        let at_limit =
+            crate::governor::ResourceGovernor::with_rss_and_limit_for_test(1024 * MIB, 1024 * MIB);
+        let tripped = pinned_admission_2427(0, Some(at_limit));
+        let err = match idx.stored_values_load_with(&seg.id, tripped.clone()).await {
+            Err(err) => err,
+            Ok(value) => panic!("expected a 429, got a value: {}", value.is_some()),
+        };
+        assert!(
+            matches!(
+                &err,
+                EngineError::Common(xerj_common::XerjError::CircuitBreaking { .. })
+            ),
+            "{err:?}"
+        );
+        assert!(format!("{err}").contains("stored_values_decode"), "{err}");
+        assert!(!idx.stored_value_cache.contains_key(&seg.id));
+        assert_eq!(tripped.read_budget.snapshot().admitted, 0);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !idx.stored_value_loads.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the refused load must free its single-flight slot");
+
+        // Room under the limit: the same load succeeds.
+        let roomy_node =
+            crate::governor::ResourceGovernor::with_rss_and_limit_for_test(MIB, 64 * 1024 * MIB);
+        let ok = idx
+            .stored_values_load_with(&seg.id, pinned_admission_2427(0, Some(roomy_node)))
+            .await
+            .unwrap();
+        assert!(ok.is_some());
+    }
+
+    /// #2427: the exact kNN scan's per-query vector column (built from the
+    /// stored documents when the cache refuses it) reserves read memory, and
+    /// a scan whose transients would cross the hard limit answers 429 rather
+    /// than allocating — the kNN search fails with `circuit_breaking_exception`
+    /// instead of silently skipping the segment or growing RSS into an OOM.
+    ///
+    /// Fails before the fix: the scan made no read reservation (admitted 0),
+    /// and a refused load was `None`, so the segment was skipped (`continue`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn knn_scan_transients_reserve_read_memory_and_429_at_the_limit_2427() {
+        const MIB: u64 = 1024 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        let engine = crate::Engine::new(topk_projection_config(dir.path())).unwrap();
+        let idx = vector_index_2427(&engine, "knn-breaker", 256).await;
+        let request = SearchRequest {
+            timeout_ms: Some(10_000),
+            ..SearchRequest::default()
+        };
+        let query = [1.0_f32, 0.0, 0.5, 0.25];
+
+        // Cache full: the stored values and the column are both transient.
+        let full = pinned_admission_2427(0, None);
+        *idx.test_read_admission.lock() = Some(full.clone());
+        let result = idx
+            .run_knn_brute_force(
+                &request,
+                "embedding",
+                &query,
+                3,
+                Some(Box::new(QueryNode::MatchAll)),
+                "cosine",
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.hits.len(), 3);
+        assert_eq!(result.hits[0].id, "doc-255");
+        drop(result);
+        await_stored_value_load_task_2427(&idx).await;
+        let snap = full.read_budget.snapshot();
+        assert!(
+            snap.admitted >= 2,
+            "stored values and vector column must both reserve ({snap:?})"
+        );
+        assert_eq!(snap.current, 0, "released when the query drops them");
+        assert!(idx.vector_column_cache.is_empty());
+
+        // At the hard limit: a 429, not a partial answer.
+        let at_limit =
+            crate::governor::ResourceGovernor::with_rss_and_limit_for_test(1024 * MIB, 1024 * MIB);
+        *idx.test_read_admission.lock() = Some(pinned_admission_2427(0, Some(at_limit)));
+        let err = idx
+            .run_knn_brute_force(
+                &request,
+                "embedding",
+                &query,
+                3,
+                Some(Box::new(QueryNode::MatchAll)),
+                "cosine",
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        match &err {
+            EngineError::Common(e) => assert_eq!(e.http_status(), 429, "{e}"),
+            other => panic!("expected a 429 circuit_breaking_exception, got {other:?}"),
+        }
+        *idx.test_read_admission.lock() = None;
+    }
+
+    fn topk_projection_config(dir: &std::path::Path) -> Config {
+        let mut config = Config::default();
+        config.server.data_dir = dir.to_string_lossy().into_owned();
+        // These tests exercise large, columnar segments. The CPU-dependent
+        // default can split the fixture below the row-window or ZBS2 threshold.
+        config.engine.ingest_shards = 1;
+        config
+    }
+
     fn topk_projection_schema() -> Schema {
         let mut schema = Schema::empty();
         for f in ["title", "body", "blob"] {
@@ -2023,6 +3304,242 @@ mod flush_publication_recovery_tests {
                 .unwrap();
         }
         schema
+    }
+
+    /// #3486: `function_score { match_all, field_value_factor }` on
+    /// a field no document carries had no doc-values column to read, so the
+    /// columnar path bailed and the brute stored scan parsed every doc to
+    /// score each one as `missing` (11-16 s on a 504k-doc autoindex index).
+    /// An unmapped, column-less field now scores every row as missing on the
+    /// columnar path, with the same page as the brute scan; a mapped field
+    /// without a column (a suppressed array) still bails.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fvf_on_an_absent_field_is_served_columnarly() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut schema = topk_projection_schema();
+        schema
+            .add_field(FieldConfig::new("rank", FieldType::Long))
+            .unwrap();
+        let engine = crate::Engine::new(topk_projection_config(dir.path())).unwrap();
+        engine.create_index("fvf-absent", schema).unwrap();
+        let idx = engine.get_index("fvf-absent").unwrap();
+        idx.abort_background_tasks();
+        for i in 0..3000u64 {
+            idx.index_document(
+                Some(format!("doc-{i}")),
+                json!({ "title": format!("title {i}"), "rank": i % 97, "tags": [i, i + 1] }),
+            )
+            .await
+            .unwrap();
+        }
+        idx.flush().await.unwrap();
+        for i in 3000..3040u64 {
+            idx.index_document(
+                Some(format!("doc-{i}")),
+                json!({ "title": "tail", "rank": 1 }),
+            )
+            .await
+            .unwrap();
+        }
+        let snap = idx.store.snapshot();
+        let segments_dir = idx.data_dir.join("segments");
+        let schema = idx.schema().await;
+        let fvf = |field: &str, missing: Option<f64>| FieldValueFactor {
+            field: field.to_string(),
+            factor: 1.0,
+            modifier: Modifier::None,
+            missing,
+        };
+        assert!(
+            idx.function_score_columnar(
+                &fvf("nope", Some(2.0)),
+                &snap.segments,
+                &segments_dir,
+                10,
+                &schema,
+                true,
+                &std::sync::OnceLock::new()
+            )
+            .is_some(),
+            "an unmapped field with no column scores every row as missing"
+        );
+        assert!(
+            idx.function_score_columnar(
+                &fvf("tags", Some(2.0)),
+                &snap.segments,
+                &segments_dir,
+                10,
+                &schema,
+                true,
+                &std::sync::OnceLock::new()
+            )
+            .is_none(),
+            "a mapped field whose column was suppressed keeps the brute scan"
+        );
+        assert!(
+            idx.function_score_columnar(
+                &fvf("title", None),
+                &snap.segments,
+                &segments_dir,
+                10,
+                &schema,
+                true,
+                &std::sync::OnceLock::new()
+            )
+            .is_none(),
+            "a non-numeric column keeps the brute scan"
+        );
+
+        // Same page as the brute scan (`min_score` defeats the columnar gate):
+        // every doc ties at the missing value, so insertion order decides.
+        let page = |body: Value| {
+            let idx = idx.clone();
+            async move {
+                let r = idx
+                    .search(&xerj_query::parse_request(&body).unwrap())
+                    .await
+                    .unwrap();
+                let hits: Vec<(String, f32)> =
+                    r.hits.iter().map(|h| (h.id.clone(), h.score)).collect();
+                (hits, r.total.value)
+            }
+        };
+        let f = json!({ "field": "nope", "missing": 2.5 });
+        let fast = page(json!({ "size": 12, "query": { "function_score": {
+            "query": { "match_all": {} }, "field_value_factor": f } } }))
+        .await;
+        let brute = page(
+            json!({ "size": 12, "min_score": 0, "query": { "function_score": {
+            "query": { "match_all": {} }, "field_value_factor": f } } }),
+        )
+        .await;
+        assert_eq!(fast.0.len(), 12);
+        assert!(fast.0.iter().all(|(_, s)| *s == 2.5), "{fast:?}");
+        assert_eq!(fast.0, brute.0);
+        assert_eq!(fast.0[0].0, "doc-0");
+
+        // With no `missing`, a doc without the field fails the request on
+        // both paths, as ES does (`Missing value for field [nope]`).
+        let missing = std::sync::OnceLock::new();
+        assert!(idx
+            .function_score_columnar(
+                &fvf("nope", None),
+                &snap.segments,
+                &segments_dir,
+                10,
+                &schema,
+                true,
+                &missing
+            )
+            .is_none());
+        assert_eq!(missing.get().map(String::as_str), Some("nope"));
+        for min_score in [Value::Null, json!(0)] {
+            let mut body = json!({ "size": 12, "query": { "function_score": {
+                "query": { "match_all": {} }, "field_value_factor": { "field": "nope" } } } });
+            if !min_score.is_null() {
+                body["min_score"] = min_score;
+            }
+            let err = idx
+                .search(&xerj_query::parse_request(&body).unwrap())
+                .await
+                .expect_err("no `missing` on an absent field must fail");
+            assert!(
+                err.to_string().contains("Missing value for field [nope]"),
+                "{err}"
+            );
+        }
+    }
+
+    /// #3500 under a `runtime` schema: unmapped keys stay in `_source`
+    /// without a mapping, so "unmapped" no longer proves "absent". `obj.r`
+    /// under an unmapped `obj` has no column (objects never get one) and the
+    /// brute scorer reads it from `_source`; the columnar path must not score
+    /// it as missing. Ingest uses several shards so segment rows are not in
+    /// arrival order (#3506), and the tied cases must still equal the scan.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fvf_columnar_page_equals_scan_under_runtime_mapping_and_ties() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = topk_projection_config(dir.path());
+        config.engine.ingest_shards = 4;
+        let engine = crate::Engine::new(config).unwrap();
+        engine
+            .create_index("fvf-runtime", topk_projection_schema())
+            .unwrap();
+        let idx = engine.get_index("fvf-runtime").unwrap();
+        idx.abort_background_tasks();
+        idx.schema.write().await.dynamic = xerj_common::schema::DynamicMapping::Runtime;
+        for i in 1..=40u64 {
+            idx.index_document(
+                Some(i.to_string()),
+                json!({ "title": format!("t{i}"), "r": i, "obj": { "r": i } }),
+            )
+            .await
+            .unwrap();
+        }
+        idx.flush().await.unwrap();
+        let schema = idx.schema().await;
+        assert!(schema.field("obj").is_none() && schema.field("r").is_none());
+
+        let snap = idx.store.snapshot();
+        let segments_dir = idx.data_dir.join("segments");
+        let fvf = FieldValueFactor {
+            field: "obj.r".to_string(),
+            factor: 1.0,
+            modifier: Modifier::None,
+            missing: Some(1.0),
+        };
+        assert!(
+            idx.function_score_columnar(
+                &fvf,
+                &snap.segments,
+                &segments_dir,
+                3,
+                &schema,
+                false,
+                &std::sync::OnceLock::new()
+            )
+            .is_none(),
+            "an unmapped field under a runtime schema may be in _source"
+        );
+
+        let page = |body: Value| {
+            let idx = idx.clone();
+            async move {
+                let r = idx
+                    .search(&xerj_query::parse_request(&body).unwrap())
+                    .await
+                    .unwrap();
+                r.hits
+                    .iter()
+                    .map(|h| (h.id.clone(), h.score))
+                    .collect::<Vec<_>>()
+            }
+        };
+        let cases = [
+            (
+                json!({ "field": "obj.r", "missing": 1 }),
+                ["40", "39", "38"],
+            ),
+            (json!({ "field": "r", "missing": 1 }), ["40", "39", "38"]),
+            (json!({ "field": "absent", "missing": 1 }), ["1", "2", "3"]),
+            (
+                json!({ "field": "r", "factor": 0, "missing": 1 }),
+                ["1", "2", "3"],
+            ),
+        ];
+        for (f, want) in cases {
+            let fast = page(json!({ "size": 3, "query": { "function_score": {
+                "query": { "match_all": {} }, "field_value_factor": f } } }))
+            .await;
+            let brute = page(
+                json!({ "size": 3, "min_score": 0, "query": { "function_score": {
+                "query": { "match_all": {} }, "field_value_factor": f } } }),
+            )
+            .await;
+            let ids: Vec<&str> = fast.iter().map(|(id, _)| id.as_str()).collect();
+            assert_eq!(ids, want, "{f}");
+            assert_eq!(fast, brute, "{f}: columnar page != stored scan");
+        }
     }
 
     /// #2422: a broad query (most rows of a segment match) on a cold
@@ -2035,9 +3552,7 @@ mod flush_publication_recovery_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cold_broad_topk_reads_identities_and_hydrates_only_winners() {
         let dir = tempfile::tempdir().unwrap();
-        let mut config = Config::default();
-        config.server.data_dir = dir.path().to_string_lossy().into_owned();
-        let engine = crate::Engine::new(config).unwrap();
+        let engine = crate::Engine::new(topk_projection_config(dir.path())).unwrap();
         engine
             .create_index("broad-cold", topk_projection_schema())
             .unwrap();
@@ -2068,9 +3583,7 @@ mod flush_publication_recovery_tests {
         drop(engine);
 
         let reopen = || {
-            let mut c = Config::default();
-            c.server.data_dir = dir.path().to_string_lossy().into_owned();
-            let engine = crate::Engine::new(c).unwrap();
+            let engine = crate::Engine::new(topk_projection_config(dir.path())).unwrap();
             let idx = engine.get_index("broad-cold").unwrap();
             idx.abort_background_tasks();
             // Hold the background warm back so each query is observed alone.
@@ -2168,6 +3681,217 @@ mod flush_publication_recovery_tests {
         drop(engine);
     }
 
+    /// #3470: the columnar executors (`scored_columnar` serves a plain
+    /// `match_all` page, `function_score_columnar` a `field_value_factor`
+    /// one) pick winners from doc-values columns and then hydrated each
+    /// winner through `stored_slices_for` — a whole stored-section decode per
+    /// hit whenever the hydration budget refused to keep it (820 s for the
+    /// zero-hit hint's `match_all size:256` on a 504k-doc index). On a cold
+    /// segment the page must read only its winning rows and leave the
+    /// section undecoded, with the same answer as the warm read.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cold_columnar_page_reads_only_winning_rows_3470() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut schema = topk_projection_schema();
+        schema
+            .add_field(FieldConfig::new("kind", FieldType::Keyword))
+            .unwrap();
+        schema
+            .add_field(FieldConfig::new("rank", FieldType::Long))
+            .unwrap();
+        let engine = crate::Engine::new(topk_projection_config(dir.path())).unwrap();
+        engine.create_index("columnar-cold", schema).unwrap();
+        let idx = engine.get_index("columnar-cold").unwrap();
+        idx.abort_background_tasks();
+        for i in 0..4096u64 {
+            let kind = ["code", "csv", "txt-prose"][(i % 3) as usize];
+            idx.index_document(
+                Some(format!("doc-{i}")),
+                json!({
+                    "title": format!("title {i}"),
+                    "body": format!("body text {i}"),
+                    "blob": "x",
+                    "kind": kind,
+                    "rank": i % 997,
+                }),
+            )
+            .await
+            .unwrap();
+        }
+        idx.flush().await.unwrap();
+        drop(idx);
+        drop(engine);
+
+        let reopen = || {
+            let engine = crate::Engine::new(topk_projection_config(dir.path())).unwrap();
+            let idx = engine.get_index("columnar-cold").unwrap();
+            idx.abort_background_tasks();
+            let segs: Vec<_> = idx.store.snapshot().segments.clone();
+            assert!(segs.iter().any(|s| s.doc_count > 1024), "precondition");
+            // Hold the background warm back so each query is observed alone.
+            for s in &segs {
+                idx.cold_stored_warms.insert(s.id.to_string(), ());
+            }
+            (engine, idx, segs)
+        };
+        let all_cold = |idx: &Index, segs: &[xerj_storage::segment::SegmentMeta]| {
+            segs.iter().all(|s| {
+                !idx.stored_slices_cache.contains_key(&s.id)
+                    && !idx.decoded_stored_cache.contains_key(&s.id)
+            })
+        };
+        let key = |r: &xerj_query::executor::SearchResult| -> Vec<(String, u32, Value)> {
+            let mut v: Vec<_> = r
+                .hits
+                .iter()
+                .map(|h| (h.id.clone(), h.score.to_bits(), h.source.clone()))
+                .collect();
+            v.sort_by(|a, b| a.0.cmp(&b.0));
+            v
+        };
+        let requests: Vec<SearchRequest> = [
+            // The zero-hit `unknown_value` hint's sample request.
+            json!({"query": {"match_all": {}}, "size": 256}),
+            json!({"query": {"function_score": {
+                "query": {"match_all": {}},
+                "field_value_factor": {"field": "rank"},
+            }}, "size": 64}),
+        ]
+        .iter()
+        .map(|b| xerj_query::parse_request(b).unwrap())
+        .collect();
+
+        let (engine, idx, segs) = reopen();
+        let mut cold = Vec::new();
+        for r in &requests {
+            cold.push(idx.search(r).await.unwrap());
+            assert!(
+                all_cold(&idx, &segs),
+                "a columnar page must not decode the whole stored section"
+            );
+        }
+        assert_eq!(cold[0].hits.len(), 256);
+        assert_eq!(cold[1].hits.len(), 64);
+        assert!(cold[0].hits.iter().all(|h| h.source["kind"].is_string()));
+        drop(idx);
+        drop(engine);
+
+        let (engine, idx, segs) = reopen();
+        for s in &segs {
+            let warmed = idx.stored_slices_for(&s.id, s.doc_count).is_some();
+            assert!(warmed || s.doc_count <= 1024, "segment {} must warm", s.id);
+        }
+        for (r, cold) in requests.iter().zip(&cold) {
+            let warm = idx.search(r).await.unwrap();
+            assert_eq!(key(cold), key(&warm));
+            assert_eq!(cold.total.value, warm.total.value);
+        }
+        drop(idx);
+        drop(engine);
+    }
+
+    /// #2427: a cold query over a many-segment index must not start one
+    /// whole-section stored decode per segment at once. Before the fix every
+    /// cold segment the query hydrated from its winning rows spawned its own
+    /// background warm, all concurrently (54 on the 1 GB gate's pg-docs:
+    /// anon RSS ~1.0 -> ~4.7 GB after the query returned, cap 3 GiB). Now one
+    /// warm per index runs at a time and the rest are skipped, so one query
+    /// warms at most one segment; the answer is unchanged.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cold_query_runs_at_most_one_stored_warm_2427() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = crate::Engine::new(topk_projection_config(dir.path())).unwrap();
+        engine
+            .create_index("warm-bound", topk_projection_schema())
+            .unwrap();
+        let idx = engine.get_index("warm-bound").unwrap();
+        idx.abort_background_tasks();
+        let blob = "0.125 33.9 -118.4 ".repeat(50);
+        for batch in 0..6u64 {
+            for i in 0..400u64 {
+                let n = batch * 400 + i;
+                // Later segments score higher, so every segment holds
+                // candidates for the page and is hydrated from its rows.
+                let body = if n % 7 == 0 {
+                    format!("{}report {n}", "needle ".repeat(batch as usize + 1))
+                } else {
+                    format!("hay stack {n}")
+                };
+                idx.index_document(
+                    Some(format!("doc-{n}")),
+                    json!({"title": format!("title {n}"), "body": body, "blob": blob}),
+                )
+                .await
+                .unwrap();
+            }
+            idx.flush().await.unwrap();
+        }
+        drop(idx);
+        drop(engine);
+
+        let engine = crate::Engine::new(topk_projection_config(dir.path())).unwrap();
+        let idx = engine.get_index("warm-bound").unwrap();
+        idx.abort_background_tasks();
+        let segs: Vec<String> = {
+            let snapshot = idx.store.snapshot();
+            snapshot.segments.iter().map(|s| s.id.to_string()).collect()
+        };
+        assert!(
+            segs.len() >= 4,
+            "precondition: many segments, got {}",
+            segs.len()
+        );
+        let warmed = |idx: &Index| {
+            segs.iter()
+                .filter(|id| {
+                    idx.stored_slices_cache.contains_key(id.as_str())
+                        || idx.decoded_stored_cache.contains_key(id.as_str())
+                })
+                .count()
+        };
+        assert_eq!(warmed(&idx), 0, "precondition: stored caches cold");
+
+        let request = xerj_query::parse_request(&json!({
+            "query": {"match": {"body": "needle"}},
+            "size": 5,
+            "_source": ["title"]
+        }))
+        .unwrap();
+        let cold = idx.search(&request).await.unwrap();
+        assert_eq!(cold.hits.len(), 5);
+        let hydrated = idx.cold_row_hydrations.load(Ordering::Relaxed);
+        assert!(
+            hydrated >= 3,
+            "precondition: the query hydrates several cold segments, got {hydrated}"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !idx.cold_stored_warms.is_empty() {
+            assert!(std::time::Instant::now() < deadline, "warm never settled");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        // Let any (pre-fix) straggler publish before counting.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        // The bound is on warms running at once. A warm that finishes while
+        // the query is still hydrating lets the next cold segment start
+        // one, so the total warmed can exceed one on a fast runner (CI saw
+        // 2 of 6); the number in flight never does.
+        let peak = idx.cold_stored_warm_peak.load(Ordering::Acquire);
+        assert!(
+            peak <= 1,
+            "one cold query ran {peak} stored warms at once over {} segments",
+            segs.len()
+        );
+
+        // The warm answer equals the cold answer.
+        let warm = idx.search(&request).await.unwrap();
+        let ids = |r: &xerj_query::executor::SearchResult| {
+            r.hits.iter().map(|h| h.id.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&cold), ids(&warm));
+        drop(idx);
+        drop(engine);
+    }
+
     /// #2422/#2423: on a cold segment (after a restart, or evicted under the
     /// cache budget) a top-k query that names its `_source` fields must read
     /// only the winning rows and only the needed columns. Before the fix the
@@ -2178,9 +3902,13 @@ mod flush_publication_recovery_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cold_topk_with_source_includes_reads_only_winning_rows() {
         let dir = tempfile::tempdir().unwrap();
-        let mut config = Config::default();
-        config.server.data_dir = dir.path().to_string_lossy().into_owned();
-        let engine = crate::Engine::new(config).unwrap();
+        // The background warm is skipped when the hydration budget has no
+        // room for the slices. Shared, the budget is filled or re-targeted by
+        // whatever else runs in this process (see
+        // `fts_reader_displaces_decoded_sections_when_the_budget_is_full`),
+        // and the warm then never lands.
+        isolate_test_hydration_budget(dir.path());
+        let engine = crate::Engine::new(topk_projection_config(dir.path())).unwrap();
         engine
             .create_index("topk-cold", topk_projection_schema())
             .unwrap();
@@ -2205,9 +3933,7 @@ mod flush_publication_recovery_tests {
         drop(engine);
 
         let reopen = || {
-            let mut c = Config::default();
-            c.server.data_dir = dir.path().to_string_lossy().into_owned();
-            let engine = crate::Engine::new(c).unwrap();
+            let engine = crate::Engine::new(topk_projection_config(dir.path())).unwrap();
             let idx = engine.get_index("topk-cold").unwrap();
             idx.abort_background_tasks();
             (engine, idx)
@@ -2318,9 +4044,7 @@ mod flush_publication_recovery_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cold_stored_scan_with_source_includes_decodes_only_kept_columns() {
         let dir = tempfile::tempdir().unwrap();
-        let mut config = Config::default();
-        config.server.data_dir = dir.path().to_string_lossy().into_owned();
-        let engine = crate::Engine::new(config).unwrap();
+        let engine = crate::Engine::new(topk_projection_config(dir.path())).unwrap();
         engine
             .create_index("scan-cold", topk_projection_schema())
             .unwrap();
@@ -2351,13 +4075,13 @@ mod flush_publication_recovery_tests {
         drop(engine);
 
         let reopen = || {
-            let mut c = Config::default();
-            c.server.data_dir = dir.path().to_string_lossy().into_owned();
-            let engine = crate::Engine::new(c).unwrap();
+            let engine = crate::Engine::new(topk_projection_config(dir.path())).unwrap();
             let idx = engine.get_index("scan-cold").unwrap();
             idx.abort_background_tasks();
             let held: Vec<String> = {
                 let snapshot = idx.store.snapshot();
+                assert_eq!(snapshot.segments.len(), 1, "single-shard fixture");
+                assert_eq!(snapshot.segments[0].doc_count, 1500);
                 snapshot.segments.iter().map(|s| s.id.to_string()).collect()
             };
             for id in &held {
@@ -2426,16 +4150,14 @@ mod flush_publication_recovery_tests {
             .iter()
             .map(|h| (h.id.clone(), segs[0].clone()))
             .collect();
-        if segs.len() == 1 {
-            idx.locate_scan_projected_rows(&cold.hits, &seg_of, &mut row_projected);
-            assert_eq!(row_projected.len(), cold.hits.len());
-            for h in &cold.hits {
-                let (seg, pos) = &row_projected[&h.id];
-                let mut rows = idx.hydrate_fts_rows_cold(seg, &[*pos], None).unwrap();
-                let doc = rows.remove(pos).unwrap();
-                assert_eq!(doc["_id"].as_str(), Some(h.id.as_str()));
-                assert!(doc["_source"]["body_vector_chunks"].is_array());
-            }
+        idx.locate_scan_projected_rows(&cold.hits, &seg_of, &mut row_projected);
+        assert_eq!(row_projected.len(), cold.hits.len());
+        for h in &cold.hits {
+            let (seg, pos) = &row_projected[&h.id];
+            let mut rows = idx.hydrate_fts_rows_cold(seg, &[*pos], None).unwrap();
+            let doc = rows.remove(pos).unwrap();
+            assert_eq!(doc["_id"].as_str(), Some(h.id.as_str()));
+            assert!(doc["_source"]["body_vector_chunks"].is_array());
         }
         drop(idx);
         drop(engine);
@@ -2478,6 +4200,94 @@ mod flush_publication_recovery_tests {
         assert!(row_projection_keeps_column(&keep, "prefix"));
         assert!(!row_projection_keeps_column(&keep, "metadata"));
         assert!(!row_projection_keeps_column(&keep, "ab"));
+    }
+
+    /// #2427: a rayon worker must not block on a segment's stored-decode
+    /// flight lock. The holder (a cold-stored warm) waits on its own
+    /// rayon-parallel decode, so a worker parked on the lock can sit on top
+    /// of the very job the holder needs: a permanent deadlock that pinned
+    /// every later search of the segment at the 30 s request deadline.
+    /// Threads outside the pool still single-flight.
+    ///
+    /// Fails before the fix: the worker blocks on the held lock, so the
+    /// holder, which waits for the pool before it releases, times out.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rayon_worker_never_blocks_on_a_held_stored_flight_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = crate::Engine::new(topk_projection_config(dir.path())).unwrap();
+        engine
+            .create_index("flight-lock", topk_projection_schema())
+            .unwrap();
+        let idx = engine.get_index("flight-lock").unwrap();
+        idx.abort_background_tasks();
+        for i in 0..256u64 {
+            idx.index_document(
+                Some(format!("doc-{i}")),
+                json!({"title": format!("title {i}"), "body": format!("body text {i}")}),
+            )
+            .await
+            .unwrap();
+        }
+        idx.flush().await.unwrap();
+        let seg = idx.store.snapshot().segments[0].clone();
+        idx.release_memory();
+        assert!(
+            !idx.stored_slices_cache.contains_key(&seg.id),
+            "precondition: cold"
+        );
+
+        let flight = Arc::clone(
+            idx.stored_slices_build_locks
+                .entry(seg.id.clone())
+                .or_default()
+                .value(),
+        );
+        let held = flight.lock().unwrap();
+        let roomy = SegmentHydrationBudget::new(u64::MAX);
+        let read = ReadTransientBudget::new(1 << 30, std::time::Duration::from_secs(5));
+        let build = |idx: Arc<Index>,
+                     roomy: Arc<SegmentHydrationBudget>,
+                     read: Arc<ReadTransientBudget>| {
+            let (seg_id, docs) = (seg.id.clone(), seg.doc_count);
+            move || {
+                idx.stored_slices_for_with(&seg_id, docs, &roomy, &read)
+                    .is_some()
+            }
+        };
+
+        // Outside the pool: still single-flight, waits for the holder.
+        let (outside_tx, outside_rx) = std::sync::mpsc::channel();
+        let outside = build(Arc::clone(&idx), Arc::clone(&roomy), Arc::clone(&read));
+        let outside_thread = std::thread::spawn(move || outside_tx.send(outside()).unwrap());
+        assert!(
+            outside_rx
+                .recv_timeout(std::time::Duration::from_millis(500))
+                .is_err(),
+            "a caller outside the pool keeps the blocking single-flight"
+        );
+
+        // On a rayon worker: the holder waits for the pool, as a warm's
+        // parallel decode does; the worker must decode without the lock.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let (worker_tx, worker_rx) = std::sync::mpsc::channel();
+        let worker = build(Arc::clone(&idx), Arc::clone(&roomy), Arc::clone(&read));
+        pool.spawn(move || worker_tx.send(worker()).unwrap());
+        let worker_result = worker_rx.recv_timeout(std::time::Duration::from_secs(10));
+        drop(held);
+        assert_eq!(
+            worker_result,
+            Ok(true),
+            "a rayon worker must not block on a held stored flight lock"
+        );
+        assert_eq!(
+            outside_rx.recv_timeout(std::time::Duration::from_secs(10)),
+            Ok(true)
+        );
+        outside_thread.join().unwrap();
+        assert!(idx.stored_slices_cache.contains_key(&seg.id));
     }
 
     /// #950: building the id→position map must NOT materialise the full
@@ -3838,6 +5648,7 @@ mod flush_publication_recovery_tests {
             .unwrap();
 
         let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let gate = Arc::clone(&index.finalize_gate);
         let holder = std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -3845,10 +5656,7 @@ mod flush_publication_recovery_tests {
                 .unwrap();
             rt.block_on(async {
                 let permits = crate::pools::sizing().flush_finalize as u32;
-                let _held = crate::flush_finalize_gate()
-                    .acquire_many(permits)
-                    .await
-                    .unwrap();
+                let _held = gate.acquire_many(permits).await.unwrap();
                 held_tx.send(()).unwrap();
                 std::thread::sleep(std::time::Duration::from_millis(200));
             });
@@ -3862,10 +5670,65 @@ mod flush_publication_recovery_tests {
         holder.join().unwrap();
     }
 
+    /// #3324: the finalize gate belongs to a data dir, not to the process.
+    /// One engine holding every permit of its own gate (a wedged or very slow
+    /// finalize) must not stall a flush in another engine in the same
+    /// process, as one shared gate did for every test in a test binary.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_finalize_gate_does_not_stall_another_engine() {
+        let engine_at = |dir: &tempfile::TempDir| {
+            let mut config = Config::default();
+            config.server.data_dir = dir.path().to_string_lossy().into_owned();
+            crate::Engine::new(config).unwrap()
+        };
+        let (dir_a, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (engine_a, engine_b) = (engine_at(&dir_a), engine_at(&dir_b));
+        engine_a.create_index("gate-a", Schema::empty()).unwrap();
+        engine_a.create_index("gate-a2", Schema::empty()).unwrap();
+        engine_b.create_index("gate-b", Schema::empty()).unwrap();
+        let a = engine_a.get_index("gate-a").unwrap();
+        let a2 = engine_a.get_index("gate-a2").unwrap();
+        let b = engine_b.get_index("gate-b").unwrap();
+        assert!(
+            Arc::ptr_eq(&a.finalize_gate, &a2.finalize_gate),
+            "indices of one engine share one gate"
+        );
+        assert!(
+            !Arc::ptr_eq(&a.finalize_gate, &b.finalize_gate),
+            "two engines on two data dirs have two gates"
+        );
+        for idx in [&a, &b] {
+            idx.abort_background_tasks();
+            idx.index_document(Some("d".into()), json!({"body": "gate"}))
+                .await
+                .unwrap();
+        }
+        let permits = crate::pools::sizing().flush_finalize as u32;
+        let held = a.finalize_gate.acquire_many(permits).await.unwrap();
+        b.flush_admit_timeout_ms.store(100, Ordering::Relaxed);
+        tokio::time::timeout(std::time::Duration::from_secs(30), b.flush())
+            .await
+            .expect("flush of the other engine must not hang")
+            .expect("engine B must flush while engine A holds its whole gate");
+        assert_eq!(b.memtable.doc_count(), 0);
+        a.flush_admit_timeout_ms.store(100, Ordering::Relaxed);
+        let err = a
+            .flush()
+            .await
+            .expect_err("engine A's own flush still waits on its held gate");
+        assert!(err.to_string().contains("finalize gate"), "{err}");
+        drop(held);
+        a.flush_admit_timeout_ms.store(30_000, Ordering::Relaxed);
+        a.flush()
+            .await
+            .expect("engine A flushes once its gate is free");
+        assert_eq!(a.memtable.doc_count(), 0);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_flush_that_never_finishes_fails_that_index_and_the_run_continues() {
         // #1635 — `finalize-refresh` sat at items=0 with no error because
-        // `flush_finalize_gate().acquire()` (and the per-index flush
+        // the finalize-gate `acquire()` (and the per-index flush
         // semaphore) waited forever, and one stuck index blocked the refresh
         // of every later index. Hold every finalize-gate permit — a flush
         // that took one and never returned — and require the waiting index
@@ -3897,12 +5760,13 @@ mod flush_publication_recovery_tests {
         stuck.flush_admit_timeout_ms.store(100, Ordering::Relaxed);
 
         let permits_n = crate::pools::sizing().flush_finalize as u32;
-        let held = crate::flush_finalize_gate()
+        let held = stuck
+            .finalize_gate
             .acquire_many(permits_n)
             .await
             .expect("the test must be able to hold the finalize gate");
         assert_eq!(
-            crate::flush_finalize_gate().available_permits(),
+            stuck.finalize_gate.available_permits(),
             0,
             "the simulated flush must be holding every finalize permit"
         );
@@ -5144,6 +7008,144 @@ impl Drop for HnswPublicationGuard {
 }
 
 #[cfg(test)]
+mod knn_exact_cutover_tests {
+    use super::*;
+
+    #[test]
+    fn byte_rule_matches_the_documented_budget() {
+        let budget = KNN_EXACT_SCAN_MAX_KB_DEFAULT * 1024;
+        // #3006's indexes: 721 and 3,080 E5 vectors of 768 dims.
+        assert!(knn_prefers_exact_scan(721, 768, budget));
+        assert!(knn_prefers_exact_scan(3_080, 768, budget));
+        // 10,000 KiB / 3,072 B = 3,333.33 vectors of 768 dims.
+        assert!(knn_prefers_exact_scan(3_333, 768, budget));
+        assert!(!knn_prefers_exact_scan(3_334, 768, budget));
+        assert!(!knn_prefers_exact_scan(1_000_000, 384, budget));
+        // Low dimensions: the byte budget alone would take 1.28 M 2-d
+        // vectors; the document ceiling keeps those on the graph.
+        assert!(knn_prefers_exact_scan(16_384, 2, budget));
+        assert!(!knn_prefers_exact_scan(16_385, 2, budget));
+        assert!(!knn_prefers_exact_scan(1_000_000, 2, budget));
+        // `0` is the pre-#3006 gate: never prefer the scan.
+        assert!(!knn_prefers_exact_scan(1, 1, 0));
+        assert!(!knn_prefers_exact_scan(u64::MAX, usize::MAX, budget));
+    }
+
+    /// Over `HNSW_MIN_DOCS` with a complete graph, the production budget
+    /// sends an unfiltered kNN to the exact scan, and the served page is the
+    /// exact scan's page — same ids, scores, order and sources — at every
+    /// `from`/`size` window, while `total` stays the capped pool `k`.
+    #[tokio::test]
+    async fn small_vector_set_is_served_by_the_exact_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.server.data_dir = dir.path().to_string_lossy().into_owned();
+        let engine = crate::Engine::new(config).unwrap();
+        let mut schema = Schema::empty();
+        schema
+            .add_field(FieldConfig::new("embedding", FieldType::Vector))
+            .unwrap();
+        engine.create_index("cutover", schema).unwrap();
+        let index = engine.get_index("cutover").unwrap();
+        // Every 7th document repeats a vector, so the page has exact ties for
+        // the `seq_no, _id` tie-break to order.
+        // The raw ingest path is the one the ANN publication tests use.
+        let docs: Vec<(String, Arc<[u8]>)> = (0..HNSW_MIN_DOCS + 64)
+            .map(|i| {
+                let j = if i % 7 == 0 { 7 } else { i };
+                let x = (j + 1) as f32 / ((HNSW_MIN_DOCS + 64) as f32 * 2.0);
+                let source = serde_json::json!({"embedding": [x, 1.0 - x, 0.1], "n": i});
+                (
+                    format!("doc-{i:05}"),
+                    Arc::<[u8]>::from(serde_json::to_vec(&source).unwrap()),
+                )
+            })
+            .collect();
+        index.index_batch_turbo_raw(docs).await.unwrap();
+        let stats = index.hnsw_stats().await;
+        assert_eq!(stats["covered"], true, "{stats}");
+
+        let query = [1.0f32, 0.0, 0.0];
+        let k = 300;
+        let knn = |from: usize, size: usize| SearchRequest {
+            query: QueryNode::Knn {
+                field: "embedding".to_owned(),
+                vector: query.to_vec(),
+                k,
+                num_candidates: Some(k),
+                filter: None,
+                boost: None,
+                similarity: None,
+            },
+            from,
+            size,
+            ..SearchRequest::default()
+        };
+        let deadline = || std::time::Instant::now() + std::time::Duration::from_secs(30);
+
+        // Budget 0 (the unit-test default): the graph serves.
+        assert!(
+            index
+                .run_knn_hnsw(
+                    &knn(0, 10),
+                    deadline(),
+                    "embedding",
+                    &query,
+                    k,
+                    Some(k),
+                    "cosine"
+                )
+                .await
+                .is_some(),
+            "a complete graph must serve ANN at budget 0: {stats}"
+        );
+        index
+            .knn_exact_scan_max_bytes
+            .store(KNN_EXACT_SCAN_MAX_KB_DEFAULT * 1024, Ordering::Relaxed);
+        assert!(index
+            .run_knn_hnsw(
+                &knn(0, 10),
+                deadline(),
+                "embedding",
+                &query,
+                k,
+                Some(k),
+                "cosine"
+            )
+            .await
+            .is_none());
+
+        // The whole pool, hydrated: the oracle every window must agree with.
+        let oracle = index
+            .run_knn_brute_force(
+                &knn(0, k),
+                "embedding",
+                &query,
+                k,
+                None,
+                "cosine",
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(oracle.hits.len(), k);
+        for (from, size) in [(0, 10), (5, 20), (290, 50), (0, k), (k + 5, 10)] {
+            index.query_cache.clear();
+            let page = index.search(&knn(from, size)).await.unwrap();
+            assert_eq!(page.total.value, k as u64, "from={from} size={size}");
+            let want: Vec<_> = oracle.hits.iter().skip(from).take(size).collect();
+            assert_eq!(page.hits.len(), want.len(), "from={from} size={size}");
+            for (got, want) in page.hits.iter().zip(want) {
+                assert_eq!(got.id, want.id, "from={from} size={size}");
+                assert_eq!(got.score, want.score, "from={from} size={size}");
+                assert_eq!(got.source, want.source, "from={from} size={size}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod raw_vector_publication_tests {
     use super::*;
 
@@ -5820,9 +7822,8 @@ mod merge_publication_transaction_tests {
     /// stopped.
     ///
     /// Same contract as `hand_driven_index`: the restart half of these tests
-    /// asserts on a recovered segment set, and `Index::open` schedules its
-    /// own open-time merge check too (`request_merge_check`, #871 — an
-    /// opened index may carry pre-existing merge debt).
+    /// asserts on a recovered segment set, and any flush after the reopen
+    /// arms a background merge check (#871).
     fn reopen_hand_driven(dir: &TempDir, name: &str) -> (Engine, Arc<Index>) {
         let engine = Engine::new(config(dir)).unwrap();
         let index = engine.get_index(name).unwrap();
@@ -6149,6 +8150,104 @@ mod merge_publication_transaction_tests {
         })
         .await
         .expect("merge did not reach the pre-apply gate");
+    }
+
+    /// `n` one-document segments, background merging stopped.
+    async fn forced_yield_fixture(dir: &TempDir, n: usize) -> (Engine, Arc<Index>) {
+        let (engine, index) = hand_driven_index(dir, "forced-yield", Schema::empty());
+        for i in 0..n {
+            index
+                .index_document(Some(format!("d{i}")), serde_json::json!({"value": i}))
+                .await
+                .unwrap();
+            index.flush().await.unwrap();
+        }
+        assert_eq!(index.store.snapshot().segments.len(), n);
+        (engine, index)
+    }
+
+    fn segment_docs(index: &Index) -> u64 {
+        index
+            .store
+            .snapshot()
+            .segments
+            .iter()
+            .map(|meta| meta.doc_count)
+            .sum()
+    }
+
+    /// #2917 follow-up: a `_forcemerge` whose every pass stops one batch at
+    /// the memory limit but merges the others is making progress and must
+    /// converge. Pre-fix each such pass counted as a memory stop, so the
+    /// third one answered 429 with the index half merged.
+    ///
+    /// 12 segments, two per batch, the first batch of each of the first 5
+    /// passes stopped: 12 -> 7 -> 5 -> 4 -> 3 (merged 5, 2, 1, 1), then one
+    /// pass that merges nothing (its only batch stopped), then 3 -> 2 -> 1.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn forcemerge_converges_while_passes_merge_around_a_stopped_batch() {
+        let dir = TempDir::new().unwrap();
+        let (_engine, index) = forced_yield_fixture(&dir, 12).await;
+        index.test_forced_yield_passes.store(5, Ordering::Release);
+
+        let merged = index
+            .force_merge_with_memory_wait(1, std::time::Duration::from_secs(5))
+            .await
+            .expect("passes that merged something must not count towards the 429");
+
+        assert_eq!(index.test_forced_yield_passes.load(Ordering::Acquire), 0);
+        assert_eq!(index.store.snapshot().segments.len(), 1);
+        assert_eq!(segment_docs(&index), 12);
+        assert_eq!(merged, 5 + 2 + 1 + 1 + 1 + 1, "merged batches");
+    }
+
+    /// The 429 still fires on [`FORCE_MERGE_MEMORY_RETRIES`] + 1 passes IN A
+    /// ROW that merge nothing, with every input segment and document kept.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn forcemerge_429s_after_consecutive_passes_that_merge_nothing() {
+        let dir = TempDir::new().unwrap();
+        let (_engine, index) = forced_yield_fixture(&dir, 6).await;
+        index
+            .test_forced_yield_every_batch
+            .store(true, Ordering::Release);
+        index.test_forced_yield_passes.store(100, Ordering::Release);
+
+        let err = index
+            .force_merge_with_memory_wait(1, std::time::Duration::from_secs(5))
+            .await
+            .expect_err("passes that merge nothing must end in a 429");
+        match &err {
+            EngineError::Common(e) => assert_eq!(e.http_status(), 429, "{e}"),
+            other => panic!("expected a 429 circuit_breaking_exception, got {other:?}"),
+        }
+        assert_eq!(
+            100 - index.test_forced_yield_passes.load(Ordering::Acquire),
+            FORCE_MERGE_MEMORY_RETRIES + 1,
+            "passes run before the 429"
+        );
+        assert_eq!(index.store.snapshot().segments.len(), 6);
+        assert_eq!(segment_docs(&index), 6);
+
+        // The kept inputs are intact: once batches stop being stopped, the
+        // same index converges.
+        index.test_forced_yield_passes.store(0, Ordering::Release);
+        index
+            .force_merge_with_memory_wait(1, std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(index.store.snapshot().segments.len(), 1);
+        assert_eq!(segment_docs(&index), 6);
+    }
+
+    #[test]
+    fn forcemerge_memory_stops_count_only_passes_without_progress() {
+        let mut stops = 0;
+        for merged in [0, 0, 3, 0, 0, 1, 0] {
+            stops = force_merge_memory_stops_after_pass(stops, merged);
+        }
+        assert_eq!(stops, 1);
+        assert_eq!(force_merge_memory_stops_after_pass(2, 0), 3);
+        assert_eq!(force_merge_memory_stops_after_pass(2, 1), 0);
     }
 
     /// #2234 — `_refresh` must publish a new write while a merge encode is
@@ -6901,8 +9000,24 @@ mod merge_publication_transaction_tests {
     /// bumped epoch on the in-flight pass — the evaluation counter does not
     /// move until the encode returns. `std::thread::sleep` does not advance
     /// the paused clock, so it cannot itself schedule a merge check.
+    ///
+    /// Quiescence is judged by scheduler rounds, not by wall time. The pool
+    /// runs at nice +15 (`crate::merge_pool`), so on a loaded host one
+    /// encode can take far longer than any fixed budget while the scheduler
+    /// itself is doing nothing wrong: the old 10 s deadline failed 7/30
+    /// runs with "in progress true" when the test shared two cores with
+    /// sixteen nice-0 busy loops. Waiting on an in-flight pass is therefore
+    /// unbounded by design; what fails is a scheduler that keeps evaluating
+    /// with nothing in flight, which is the non-quiescence this guards.
     async fn settle_merge_scheduler(index: &Index) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        // Each round that moves the counter is one debounced evaluation.
+        // These fixtures hold at most a handful of segments, so the merge
+        // cascade ends in a few rounds; 64 is far past any real cascade.
+        const MAX_ROUNDS: u32 = 64;
+        // Not a pass/fail budget: only a merge flag that is never cleared
+        // (a leaked pass) gets here, and it should fail rather than hang.
+        let hung = std::time::Instant::now() + std::time::Duration::from_secs(600);
+        let mut rounds = 0;
         loop {
             let before = index.merge_evaluation_count();
             std::thread::sleep(std::time::Duration::from_millis(15));
@@ -6910,7 +9025,16 @@ mod merge_publication_transaction_tests {
             tokio::time::sleep(std::time::Duration::from_secs(30)).await;
             tokio::task::yield_now().await;
             let after = index.merge_evaluation_count();
-            if after == before && !index.is_merge_in_progress() {
+            if index.is_merge_in_progress() {
+                // An encode is on the merge pool. Its finish is the next
+                // event, however long the host makes it take.
+                assert!(
+                    std::time::Instant::now() < hung,
+                    "a merge pass held the merge flag for 10 minutes (evaluations {after})"
+                );
+                continue;
+            }
+            if after == before {
                 // A second window with no real sleep: a still-armed debounce
                 // is the only thing that can move the counter.
                 tokio::time::sleep(std::time::Duration::from_secs(30)).await;
@@ -6918,13 +9042,79 @@ mod merge_publication_transaction_tests {
                     return;
                 }
             }
+            rounds += 1;
             assert!(
-                std::time::Instant::now() < deadline,
-                "background merges did not quiesce (evaluations {}, in progress {})",
+                rounds <= MAX_ROUNDS,
+                "background merges did not quiesce after {MAX_ROUNDS} scheduler rounds \
+                 (evaluations {}, in progress {})",
                 index.merge_evaluation_count(),
                 index.is_merge_in_progress()
             );
         }
+    }
+
+    async fn seed_segments_for_reopen(dir: &TempDir, name: &str, segments: usize) {
+        let (engine, index) = hand_driven_index(dir, name, Schema::empty());
+        for n in 0..segments {
+            index
+                .index_document(Some(format!("d{n}")), serde_json::json!({"value": n}))
+                .await
+                .unwrap();
+            index.flush().await.unwrap();
+        }
+        assert_eq!(index.store.snapshot().segments.len(), segments);
+        drop(index);
+        drop(engine);
+    }
+
+    /// #2427 — a restarted node that receives no writes runs no catch-up
+    /// merges. In the 1 GB release gate every index on the restarted
+    /// search-only node merged its inherited segments a few seconds after
+    /// boot, while it served reads above the breaker watermark on a
+    /// 3,072 MB cap. On the old code the open-time
+    /// `request_merge_check` evaluates (and merges) within the 5 s
+    /// debounce, so the first assertion fails.
+    #[tokio::test(start_paused = true)]
+    async fn a_reopened_index_without_writes_runs_no_catch_up_merge() {
+        const SEGMENTS: usize = 6;
+        let dir = TempDir::new().unwrap();
+        seed_segments_for_reopen(&dir, "no-catchup", SEGMENTS).await;
+
+        // Background scheduling stays running: it is the subject.
+        let engine = Engine::new(config(&dir)).unwrap();
+        let index = engine.get_index("no-catchup").unwrap();
+        for _ in 0..30 {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            index.merge_evaluation_count(),
+            0,
+            "a reopened index with no writes evaluated a merge"
+        );
+        assert!(!index.is_merge_in_progress());
+        assert_eq!(index.store.snapshot().segments.len(), SEGMENTS);
+        let docs = index
+            .search(&SearchRequest::default())
+            .await
+            .unwrap()
+            .total
+            .value;
+        assert_eq!(docs, SEGMENTS as u64);
+
+        // The first write pays the inherited debt.
+        index
+            .index_document(Some("w".into()), serde_json::json!({"value": "w"}))
+            .await
+            .unwrap();
+        index.flush().await.unwrap();
+        settle_merge_scheduler(&index).await;
+        assert!(index.merge_evaluation_count() >= 1);
+        assert!(
+            index.store.snapshot().segments.len() < SEGMENTS,
+            "the first write did not pay the inherited merge debt"
+        );
+        index.abort_background_tasks();
     }
 
     /// #871 — merge scheduling must be event-driven: after an index's merge
@@ -7404,6 +9594,57 @@ mod semantic_deadline_regression_tests {
         );
     }
 
+    /// #2807: this server checks the per-document limit after it adds the
+    /// vectors, so autoindex sizes each record before it sends it with
+    /// `xerj_common::document_limit::semantic_vector_bytes`. A change to what
+    /// `apply_semantic_embeddings_batch` writes has to change that function.
+    #[tokio::test]
+    async fn semantic_vector_bytes_is_what_embedding_adds() {
+        let dir = TempDir::new().unwrap();
+        let engine_instance = engine(&dir);
+        let mut schema = Schema::empty();
+        let mut body = FieldConfig::new("body", FieldType::Text);
+        body.options.dimensions = Some(384);
+        body.options.similarity = Some("cosine".into());
+        body.embedding = Some(xerj_common::types::EmbeddingConfig {
+            endpoint: None,
+            model: None,
+            target_field: Some("body_vector".into()),
+        });
+        schema.add_field(body).unwrap();
+        let mut companion = FieldConfig::new("body_vector", FieldType::Vector);
+        companion.options.dimensions = Some(384);
+        companion.options.similarity = Some("cosine".into());
+        schema.add_field(companion).unwrap();
+        engine_instance
+            .create_index("sized-passages", schema)
+            .unwrap();
+        let idx = engine_instance.get_index("sized-passages").unwrap();
+
+        for text in [
+            "One short passage, caf\u{e9}.".to_string(),
+            "The quick brown fox jumps over the lazy dog. Pack my box with five dozen liquor jugs. "
+                .repeat(40),
+        ] {
+            let passages = xerj_ai::semantic_lexical::semantic_passage_offsets(&text);
+            let source = serde_json::json!({"title": "t", "body": text});
+            let before = serde_json::to_vec(&source).unwrap().len();
+            let embedded = idx.apply_semantic_embeddings(source).await.unwrap();
+            let after = serde_json::to_vec(&embedded).unwrap().len();
+            assert_eq!(
+                after - before,
+                xerj_common::document_limit::semantic_vector_bytes(
+                    "body",
+                    "body_vector",
+                    384,
+                    &passages
+                ),
+                "{} passages",
+                passages.len()
+            );
+        }
+    }
+
     #[tokio::test]
     async fn mixed_short_and_chunked_semantic_docs_use_exact_passage_winner() {
         let dir = TempDir::new().unwrap();
@@ -7692,6 +9933,167 @@ mod semantic_deadline_regression_tests {
         .expect("dedicated sync ingest thread panicked")
         .unwrap();
         assert!(sync_idx.passage_chunks_require_exact("body_vector"));
+    }
+
+    /// #2796: re-indexing the same ids tombstoned each old node and nothing
+    /// ever removed one, so `graph.bin` held every vector ever written
+    /// (87.7 MB for 1,000 live 1024-d vectors after 20 rounds). The graph
+    /// save now compacts once dead nodes reach the live count, so the node
+    /// count and the file stay within about twice the live set.
+    #[tokio::test]
+    async fn overwriting_the_same_ids_keeps_the_hnsw_graph_bounded_2796() {
+        const LIVE: usize = 1200;
+        const ROUNDS: usize = 6;
+        let dir = TempDir::new().unwrap();
+        let engine_instance = engine(&dir);
+        let mut schema = Schema::empty();
+        let mut vector = FieldConfig::new("v", FieldType::Vector);
+        vector.options.dimensions = Some(8);
+        vector.options.similarity = Some("cosine".into());
+        schema.add_field(vector).unwrap();
+        engine_instance
+            .create_index("overwrite-hnsw", schema)
+            .unwrap();
+        let idx = engine_instance.get_index("overwrite-hnsw").unwrap();
+
+        let vector_for = |doc: usize, round: usize| -> Vec<f32> {
+            (0..8u64)
+                .map(|d| {
+                    let seed = (round * LIVE + doc) as u64 * 8 + d + 1;
+                    let h = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                    ((h >> 40) % 2001) as f32 / 1000.0 - 1.0
+                })
+                .collect()
+        };
+        let mut first_graph_bytes = 0;
+        for round in 0..ROUNDS {
+            let docs: Vec<(String, Value)> = (0..LIVE)
+                .map(|doc| {
+                    (
+                        format!("doc-{doc}"),
+                        serde_json::json!({ "text": "t", "v": vector_for(doc, round) }),
+                    )
+                })
+                .collect();
+            idx.index_batch_turbo(docs, true, false).await.unwrap();
+            idx.save_hnsw_to_disk().await.unwrap();
+
+            let (live, dead) = {
+                let guard = idx.hnsw.read().await;
+                guard.as_ref().expect("graph built").live_and_dead_counts()
+            };
+            assert_eq!(live, LIVE, "round {round}");
+            assert!(
+                dead < LIVE.max(HNSW_COMPACT_MIN_DEAD),
+                "round {round}: {dead} dead nodes for {live} live ones"
+            );
+            let graph_bytes = std::fs::metadata(idx.hnsw_graph_path()).unwrap().len();
+            if round == 0 {
+                first_graph_bytes = graph_bytes;
+            }
+            assert!(
+                graph_bytes < first_graph_bytes * 5 / 2,
+                "round {round}: graph.bin {graph_bytes} bytes, {first_graph_bytes} after round 0"
+            );
+        }
+
+        // Ids and vectors survive the rebuilds: the id maps still resolve,
+        // the heap gauge tracks the compacted graph, and kNN finds every
+        // probe by its latest vector, never by an overwritten one.
+        assert_eq!(idx.hnsw_id_map.read().await.len(), LIVE);
+        assert_eq!(idx.vector_doc_count.load(Ordering::Relaxed), LIVE as u64);
+        let heap = idx.hnsw.read().await.as_ref().unwrap().heap_bytes();
+        assert_eq!(idx.hnsw_heap_bytes.load(Ordering::Relaxed), heap);
+        for probe in [0usize, 599, LIVE - 1] {
+            let hits = idx.knn_search(&vector_for(probe, ROUNDS - 1), 1).await;
+            assert_eq!(
+                hits.first().map(|h| h.0.as_str()),
+                Some(format!("doc-{probe}").as_str())
+            );
+        }
+        let saved = HnswIndex::load_from(&idx.hnsw_graph_path()).unwrap();
+        assert_eq!(saved.live_and_dead_counts().0, LIVE);
+        assert!(!idx.hnsw_stale.load(Ordering::Acquire));
+    }
+
+    /// #2427: a vector-bearing batch goes into the graph through one
+    /// parallel-planned `insert_batch`. Every doc must still get exactly one
+    /// live node, a doc id repeated inside the batch must tombstone its
+    /// earlier node (the per-doc update semantics), and the graph must
+    /// answer exact nearest-neighbour queries.
+    #[tokio::test]
+    async fn batched_hnsw_inserts_keep_per_doc_semantics_2427() {
+        let dir = TempDir::new().unwrap();
+        let engine_instance = engine(&dir);
+        let mut schema = Schema::empty();
+        let mut vector = FieldConfig::new("v", FieldType::Vector);
+        vector.options.dimensions = Some(8);
+        vector.options.similarity = Some("cosine".into());
+        schema.add_field(vector).unwrap();
+        engine_instance
+            .create_index("batched-hnsw", schema)
+            .unwrap();
+        let idx = engine_instance.get_index("batched-hnsw").unwrap();
+
+        let vector_for = |i: usize| -> Vec<f32> {
+            (0..8u64)
+                .map(|d| {
+                    let h = (i as u64 * 8 + d + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                    ((h >> 40) % 2001) as f32 / 1000.0 - 1.0
+                })
+                .collect()
+        };
+        let mut docs: Vec<(String, Value)> = (0..1500)
+            .map(|i| {
+                (
+                    format!("doc-{i}"),
+                    serde_json::json!({ "text": "t", "v": vector_for(i) }),
+                )
+            })
+            .collect();
+        // Re-index doc-7 later in the same batch with doc-1234's vector.
+        docs.push((
+            "doc-7".to_string(),
+            serde_json::json!({ "text": "t", "v": vector_for(1234) }),
+        ));
+        idx.index_batch_turbo(docs, true, false).await.unwrap();
+        // `knn_search` rescores graph candidates against their stored
+        // sources (the graph holds half-precision vectors), so make every
+        // doc readable before probing.
+        idx.refresh().await.unwrap();
+
+        let (graph_len, tombstones) = {
+            let guard = idx.hnsw.read().await;
+            let hnsw = guard.as_ref().expect("graph built");
+            (hnsw.len(), hnsw.tombstone_count())
+        };
+        assert_eq!(graph_len, 1501, "one node per inserted vector");
+        assert_eq!(
+            tombstones, 1,
+            "the in-batch update tombstones doc-7's first node"
+        );
+        let id_map = idx.hnsw_id_map.read().await.clone();
+        let id_rev = idx.hnsw_id_rev.read().await.clone();
+        assert_eq!(id_map.len(), 1500);
+        assert_eq!(id_rev.len(), 1500);
+        for (doc_id, node) in &id_map {
+            assert_eq!(id_rev.get(node), Some(doc_id));
+        }
+        assert_eq!(idx.vector_doc_count.load(Ordering::Relaxed), 1500);
+
+        for probe in [0usize, 333, 999, 1499] {
+            let hits = idx.knn_search(&vector_for(probe), 1).await;
+            assert_eq!(
+                hits.first().map(|h| h.0.as_str()),
+                Some(format!("doc-{probe}").as_str())
+            );
+        }
+        // doc-7 now carries doc-1234's vector; its old vector is gone.
+        let hits = idx.knn_search(&vector_for(1234), 2).await;
+        let ids: HashSet<&str> = hits.iter().map(|h| h.0.as_str()).collect();
+        assert_eq!(ids, HashSet::from(["doc-7", "doc-1234"]));
+        let hits = idx.knn_search(&vector_for(7), 1).await;
+        assert_ne!(hits.first().map(|h| h.0.as_str()), Some("doc-7"));
     }
 
     #[tokio::test]
@@ -9431,30 +11833,86 @@ mod semantic_deadline_regression_tests {
 #[path = "fast_aggs.rs"]
 mod fast_aggs;
 
+/// #3510: whether `q` is a pure conjunction (`bool` with only `must` /
+/// `filter`, nested, or under `constant_score`) whose every leaf passes
+/// `leaf_ok`. A leaf on its own is just checked. Used to admit a filter-only
+/// `bool` to the `size:0` agg fast path when each leaf would take that path by
+/// itself (`query_node_to_agg_filter` mirrors this shape).
+fn filter_conjunction_leaves_all(q: &QueryNode, leaf_ok: &dyn Fn(&QueryNode) -> bool) -> bool {
+    match q {
+        QueryNode::Bool {
+            must,
+            should,
+            must_not,
+            filter,
+            minimum_should_match,
+        } => {
+            should.is_empty()
+                && must_not.is_empty()
+                && minimum_should_match.is_none()
+                && must
+                    .iter()
+                    .chain(filter)
+                    .all(|c| filter_conjunction_leaves_all(c, leaf_ok))
+        }
+        QueryNode::Constant { query, .. } => filter_conjunction_leaves_all(query, leaf_ok),
+        leaf => leaf_ok(leaf),
+    }
+}
+
 /// Reconstruct the ES-JSON form of a query filter that the columnar fast-agg
 /// path (`fast_aggs::compile_top_pred` + `aggs::doc_matches_filter`) can
 /// evaluate over doc-values WITHOUT hydrating `_source`.  Returns `None` for
 /// any query that isn't a plain conjunctive filter over exact/numeric fields
-/// (FTS, wild/prefix, must_not/should bool, date-string ranges, numeric term
-/// keys, …) — the caller then keeps the exact brute path.
+/// (FTS, wild/prefix, must_not/should bool, numeric term keys on a field not
+/// mapped `long`/`double`, …) — the caller then keeps the exact brute path.
 ///
 /// Only the leaf/bool shapes that `doc_matches_filter` and `compile_pred`
 /// jointly support are emitted, so the memtable matcher and the columnar
 /// predicate stay byte-identical.
-fn query_node_to_agg_filter(node: &QueryNode) -> Option<Value> {
+fn query_node_to_agg_filter(node: &QueryNode, schema: &Schema) -> Option<Value> {
     match node {
         QueryNode::MatchAll => Some(serde_json::json!({ "match_all": {} })),
         // `constant_score` is pure filter context — matching is exactly the
         // inner filter's (the wrapper only changes scores, which a size:0
         // agg never sees).
-        QueryNode::Constant { query, .. } => query_node_to_agg_filter(query),
-        // Exact term — keyword (string) values only.  Numeric/bool term keys
-        // have typed-coercion subtleties, so bail (brute path handles them).
+        QueryNode::Constant { query, .. } => query_node_to_agg_filter(query, schema),
+        // Exact term — keyword (string) values.  A numeric value on a numeric
+        // field is the arm below; bool keys and anything else bail (brute).
+        // #3510: a `term` / `terms` on analysed text matches the token stream
+        // (#3259), which no doc-values column holds. A top-level one never
+        // got here (it needs FTS); inside a conjunctive `bool` it now would.
+        QueryNode::Term { field, .. } | QueryNode::Terms { field, .. }
+            if field_is_analyzed_text(schema, field) =>
+        {
+            None
+        }
         QueryNode::Term {
             field,
             value: Value::String(s),
             ..
         } => Some(serde_json::json!({ "term": { field: s } })),
+        // #3466: a numeric `term` on a field mapped `long`/`double` is the
+        // one-point `range` [N, N]. The brute comparator `json_scalar_equal`
+        // matches numbers by value, and so do both sides of the fast path:
+        // `doc_matches_filter`'s numeric range arm on the memtable, and
+        // `Pred::RangeNum` on a numeric column (a column of any other kind
+        // still bails). `seg_term_positions` counts a numeric term the same
+        // way. The mapping gate keeps keyword/date/text fields out: there
+        // the memtable range arm does not mirror the brute comparator.
+        // |N| < 2^53 only: there f64 is exact, so no stored integer can
+        // round onto N, which integers compared exactly would not match.
+        QueryNode::Term {
+            field,
+            value: Value::Number(n),
+            ..
+        } if declared_field(schema, field)
+            .is_some_and(|f| matches!(f.field_type, FieldType::Long | FieldType::Double)) =>
+        {
+            const EXACT: f64 = 9_007_199_254_740_992.0;
+            n.as_f64().filter(|f| f.is_finite() && f.abs() < EXACT)?;
+            Some(serde_json::json!({ "range": { field: { "gte": n, "lte": n } } }))
+        }
         QueryNode::Terms { field, values, .. } => {
             let mut strs: Vec<Value> = Vec::with_capacity(values.len());
             for v in values {
@@ -9537,7 +11995,7 @@ fn query_node_to_agg_filter(node: &QueryNode) -> Option<Value> {
             }
             let mut clauses: Vec<Value> = Vec::with_capacity(must.len() + filter.len());
             for c in must.iter().chain(filter.iter()) {
-                clauses.push(query_node_to_agg_filter(c)?);
+                clauses.push(query_node_to_agg_filter(c, schema)?);
             }
             if clauses.is_empty() {
                 // bool with no positive clauses == match_all
@@ -9970,6 +12428,7 @@ enum PublicationTestPoint {
     AfterFts,
     AfterHnsw,
     RawBeforeCollectionBegin,
+    RawAfterAnalyze,
     RawAfterWalVersionMap,
     SyncBeforeCollectionBegin,
     MergeAfterRepoint,
@@ -10032,6 +12491,16 @@ pub struct Index {
     /// API-layer state (`engine.index_mappings`); the engine propagates the
     /// flag on create/open/put-mapping via [`Index::set_date_detection`].
     date_detection: AtomicBool,
+    /// The ES mapping's root `dynamic` setting (#3514), as the engine mode
+    /// it means: 0 = not set (the schema's own `dynamic` applies), else
+    /// `1 + DynamicMapping as u8`. Owned here for the same reason as
+    /// `date_detection`, and propagated with it; read through
+    /// [`Index::dynamic_mode`].
+    es_dynamic: std::sync::atomic::AtomicU8,
+    /// What the ES mapping declares (#3514), consulted under `dynamic: false`
+    /// before a clause on a field the engine schema does not map is lowered
+    /// to "matches nothing". Propagated with `es_dynamic`.
+    es_coverage: std::sync::RwLock<Arc<xerj_common::mapping_dynamic::MappingCoverage>>,
     /// Fast bail for ingest date validation: true once the schema holds any
     /// `date`-typed field (set at construction and when dynamic inference
     /// adds one; never unset — a stale `true` only costs a schema read).
@@ -10056,6 +12525,11 @@ pub struct Index {
     collection_publication: Arc<crate::collection_publication::CollectionPublication>,
     #[cfg(test)]
     publication_test_hook: Arc<parking_lot::RwLock<Option<PublicationTestHook>>>,
+    /// Test-only governor for the analyze reservations of this index, so a
+    /// test can watch its own reservations without the process-wide one.
+    #[cfg(test)]
+    analyze_governor_override:
+        Arc<parking_lot::RwLock<Option<Arc<crate::governor::ResourceGovernor>>>>,
     #[cfg(test)]
     test_panic_after_merge_publish: Arc<AtomicBool>,
     #[cfg(test)]
@@ -10073,6 +12547,15 @@ pub struct Index {
     test_hold_merge_encode: Arc<AtomicBool>,
     #[cfg(test)]
     test_merge_encode_held: Arc<AtomicBool>,
+    /// #2917 follow-up — the next N forcemerge passes stop batches as if
+    /// RSS had reached the process limit: only the first batch of the pass
+    /// when `test_forced_yield_every_batch` is false, every batch when true.
+    /// Engine unit tests run without a governor, so the real stop cannot
+    /// fire.
+    #[cfg(test)]
+    test_forced_yield_passes: Arc<AtomicUsize>,
+    #[cfg(test)]
+    test_forced_yield_every_batch: Arc<AtomicBool>,
     /// #2234 — park `refresh` before it looks at the memtable. Off in release
     /// builds; `xerj-api` tests turn it on with the `refresh-test-hook` feature.
     #[cfg(any(test, feature = "refresh-test-hook"))]
@@ -10173,10 +12656,21 @@ pub struct Index {
     /// Optional HNSW index for dense-vector KNN search.
     /// Lazily created on first vector document insertion.
     pub hnsw: Arc<RwLock<Option<HnswIndex>>>,
+    /// Last observed `HnswIndex::heap_bytes` (#2427), refreshed under the
+    /// `hnsw` write guard on every insert and reload so the ingest-memory
+    /// sampler can read it without contending for the graph lock.
+    hnsw_heap_bytes: Arc<AtomicUsize>,
+    /// Bucket arrays of `hnsw_id_map` + `hnsw_id_rev`, refreshed whenever an
+    /// insert or reload can have grown them (#2427). Part of `vector_graph`.
+    hnsw_id_table_bytes: Arc<AtomicUsize>,
+    /// Doc-id string bytes held by the two id maps (one shared allocation
+    /// per id). Part of `vector_graph`.
+    hnsw_id_key_bytes: Arc<AtomicUsize>,
     /// Maps string doc-id → u64 node-id used by HNSW.
-    hnsw_id_map: Arc<RwLock<HashMap<String, u64>>>,
-    /// Maps u64 node-id → string doc-id (reverse of hnsw_id_map).
-    hnsw_id_rev: Arc<RwLock<HashMap<u64, String>>>,
+    hnsw_id_map: Arc<RwLock<HashMap<HnswDocId, u64>>>,
+    /// Maps u64 node-id → string doc-id (reverse of hnsw_id_map). Values
+    /// share their allocation with `hnsw_id_map`'s keys.
+    hnsw_id_rev: Arc<RwLock<HashMap<u64, HnswDocId>>>,
     /// Monotonic counter for HNSW node IDs.
     hnsw_next_id: Arc<AtomicU64>,
     /// Number of distinct live docs that CARRY the pinned vector field (item
@@ -10238,6 +12732,11 @@ pub struct Index {
     /// stale rebuild (RC4 W2 item 17, `rebuild_hnsw_from_docs`) once the
     /// graph has been re-derived from the authoritative doc set.
     hnsw_stale: Arc<std::sync::atomic::AtomicBool>,
+    /// #3006: an unfiltered kNN over at most this many bytes of stored f32
+    /// vectors (`vector_doc_count * dims * 4`) is served by the exact scan
+    /// even when a complete HNSW graph exists. See
+    /// [`knn_exact_scan_max_bytes_default`] and [`knn_prefers_exact_scan`].
+    knn_exact_scan_max_bytes: AtomicU64,
     /// True while `rebuild_hnsw_from_docs` is running (RC4 W2 item 17):
     /// guards against double-spawn and is surfaced in stats so operators
     /// can distinguish "healing" from "permanently degraded".
@@ -10297,8 +12796,16 @@ pub struct Index {
     test_hnsw_save_passage_snapshot_ready: Arc<AtomicBool>,
     #[cfg(test)]
     test_stored_value_load_delay_ms: Arc<AtomicU64>,
+    /// Pins the budgets read-side transients are admitted against (#2427).
+    #[cfg(test)]
+    test_read_admission: Arc<parking_lot::Mutex<Option<ReadAdmission>>>,
     #[cfg(test)]
     test_stored_value_load_count: Arc<AtomicU64>,
+    /// Cold stored-values load tasks not yet finished: decremented after the
+    /// task has dropped every sender, so at 0 the watch channels hold no
+    /// sent value (#2427 test sync).
+    #[cfg(test)]
+    test_stored_value_load_tasks: Arc<AtomicUsize>,
     #[cfg(test)]
     test_stored_value_load_pause_before_publish: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(test)]
@@ -10330,10 +12837,14 @@ pub struct Index {
     flush_sema: Arc<tokio::sync::Semaphore>,
 
     /// Milliseconds a shard flush may wait for `flush_sema` or the
-    /// process-global finalize gate before failing. The wait is before the
+    /// data-dir finalize gate before failing. The wait is before the
     /// memtable freeze (#1635). Production sets this once from
     /// `engine.flush_admit_timeout_secs`; tests shrink it.
     flush_admit_timeout_ms: AtomicU64,
+    /// The finalize gate of this index's data dir (#3324,
+    /// [`crate::flush_finalize_gate_for`]): shared by every index of one
+    /// engine, separate from other engines in the same process.
+    finalize_gate: Arc<tokio::sync::Semaphore>,
     /// Milliseconds `flush` / `refresh` waits for one index before returning
     /// an error that names the index. The publish coordinator is detached,
     /// not aborted (#1015, #1635).
@@ -10448,9 +12959,25 @@ pub struct Index {
     self_ref: std::sync::OnceLock<std::sync::Weak<Index>>,
     /// Segments with a background stored-slices warm queued or running.
     cold_stored_warms: dashmap::DashMap<String, ()>,
+    /// #2427: set while a background stored-slices warm runs. At most one
+    /// warm per index decodes at a time (see `schedule_cold_stored_warm`).
+    cold_stored_warm_running: std::sync::atomic::AtomicBool,
+    /// Test-only: the most cold stored warms that ever ran at once (#2427).
+    #[cfg(test)]
+    cold_stored_warm_peak: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    cold_stored_warm_live: std::sync::atomic::AtomicUsize,
+    /// Background warms not started because one was already running for
+    /// this index, or because the hydration budget had no room for the
+    /// slices they would build (#2427/#1122).
+    cold_stored_warms_skipped: AtomicU64,
     /// Cold segments answered by row-selective hydration (observability and
     /// tests).
     cold_row_hydrations: AtomicU64,
+    /// #3018: hybrid requests whose deferred page could not be hydrated as
+    /// the version the legs scored (a concurrent write or merge), and were
+    /// answered by the undeferred pass instead.
+    hybrid_deferred_hand_backs: AtomicU64,
     /// Per-(segment, field, bounds) Range pre-filter position sets.
     /// `build_range_prefilter_cached` was cached in name only — it re-ran
     /// the O(matches) `range_doc_ids` walk + HashSet build per query per
@@ -10500,7 +13027,7 @@ pub struct Index {
     /// publishes the immutable parsed section to every concurrent vector
     /// query; the detached producer survives cancellation of any requester.
     stored_value_loads:
-        Arc<dashmap::DashMap<String, tokio::sync::watch::Sender<Option<Resident<Vec<Value>>>>>>,
+        Arc<dashmap::DashMap<String, tokio::sync::watch::Sender<Option<StoredValuesLoad>>>>,
     /// Bounds simultaneous whole-segment decompression/parsing across distinct
     /// cold segments. Per-segment single-flight removes duplicate work; this
     /// bound prevents a many-segment cold storm from multiplying peak memory.
@@ -10590,6 +13117,14 @@ pub struct Index {
     /// served.  Only ever consulted while `deletes_present` is true;
     /// bounded by wholesale clear (see `ghost_positions_for`).
     ghost_positions_cache: Arc<dashmap::DashMap<String, (u64, Arc<Vec<u64>>)>>,
+    /// [#3467] Live-row doc-values views of segments with resident ghosts
+    /// (#3444), keyed `"<segment_id>\u{1}<column names>"`; each entry holds
+    /// the ghost bitmap it was built from and is served only while the
+    /// segment's current bitmap is identical (see
+    /// `fast_aggs::cached_live_row_view`). Charged to the hydration budget as
+    /// doc values, evicted by segment-id prefix when a merge retires the
+    /// segment, bounded by wholesale clear at `LIVE_VIEW_CACHE_MAX` keys.
+    dv_live_view_cache: Arc<dashmap::DashMap<String, fast_aggs::LiveViewEntry>>,
     /// Regexp term-dictionary expansion cache — keyed by
     /// `(segment_id, field, pattern)`, holds the exact union doc count
     /// plus the first `REGEXP_EXPANSION_POS_CAP` matching doc positions
@@ -10710,7 +13245,19 @@ pub struct Index {
     /// cross the memory watermark (#1122). The debounced check retries;
     /// a pass that merges everything leaves this false.
     merge_batches_deferred: std::sync::atomic::AtomicBool,
+    /// Batches of the pass that just finished that stopped under memory
+    /// pressure (#2427 yield, or the #2917 forced-merge limit). Read by
+    /// `force_merge`, which retries and then reports a 429 instead of
+    /// looping on a batch that cannot fit.
+    merge_last_pass_yields: std::sync::atomic::AtomicUsize,
 }
+
+/// Keeps one index's schema unavailable to statistics until dropped.
+#[cfg(any(test, feature = "lock-test-hook"))]
+#[doc(hidden)]
+pub struct TestSchemaWriteHold(
+    #[allow(dead_code)] tokio::sync::OwnedRwLockWriteGuard<ManagedSchema>,
+);
 
 /// Counts one `Index::refresh` that got past the test hold, on every exit.
 #[cfg(any(test, feature = "refresh-test-hook"))]
@@ -10978,6 +13525,8 @@ impl Index {
             name,
             schema: Arc::new(RwLock::new(managed)),
             date_detection: AtomicBool::new(true),
+            es_dynamic: std::sync::atomic::AtomicU8::new(0),
+            es_coverage: std::sync::RwLock::new(Arc::default()),
             has_date_fields: AtomicBool::new(has_dates),
             date_format_exclusions: std::sync::RwLock::new(Arc::new(Default::default())),
             store,
@@ -10992,6 +13541,8 @@ impl Index {
             #[cfg(test)]
             publication_test_hook: Arc::new(parking_lot::RwLock::new(None)),
             #[cfg(test)]
+            analyze_governor_override: Arc::new(parking_lot::RwLock::new(None)),
+            #[cfg(test)]
             test_panic_after_merge_publish: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             test_fail_merge_before_apply: Arc::new(AtomicBool::new(false)),
@@ -11003,6 +13554,10 @@ impl Index {
             test_hold_merge_encode: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             test_merge_encode_held: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            test_forced_yield_passes: Arc::new(AtomicUsize::new(0)),
+            #[cfg(test)]
+            test_forced_yield_every_batch: Arc::new(AtomicBool::new(false)),
             #[cfg(any(test, feature = "refresh-test-hook"))]
             test_pause_refresh: Arc::new(AtomicBool::new(false)),
             #[cfg(any(test, feature = "refresh-test-hook"))]
@@ -11059,7 +13614,11 @@ impl Index {
             #[cfg(test)]
             test_stored_value_load_delay_ms: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
+            test_read_admission: Arc::new(parking_lot::Mutex::new(None)),
+            #[cfg(test)]
             test_stored_value_load_count: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            test_stored_value_load_tasks: Arc::new(AtomicUsize::new(0)),
             #[cfg(test)]
             test_stored_value_load_pause_before_publish: Arc::new(
                 std::sync::atomic::AtomicBool::new(false),
@@ -11074,6 +13633,9 @@ impl Index {
             test_segment_cache_publish_ready_mask: Arc::new(AtomicU64::new(0)),
             enrichments: Arc::new(RwLock::new(HashMap::new())),
             hnsw: Arc::new(RwLock::new(None)),
+            hnsw_heap_bytes: Arc::new(AtomicUsize::new(0)),
+            hnsw_id_table_bytes: Arc::new(AtomicUsize::new(0)),
+            hnsw_id_key_bytes: Arc::new(AtomicUsize::new(0)),
             hnsw_id_map: Arc::new(RwLock::new(HashMap::new())),
             hnsw_id_rev: Arc::new(RwLock::new(HashMap::new())),
             hnsw_next_id: Arc::new(AtomicU64::new(1)),
@@ -11083,6 +13645,7 @@ impl Index {
             hnsw_field: Arc::new(std::sync::RwLock::new(None)),
             passage_chunk_fields: Arc::new(std::sync::RwLock::new(passage_chunk_fields_init)),
             hnsw_stale: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            knn_exact_scan_max_bytes: AtomicU64::new(knn_exact_scan_max_bytes_default()),
             hnsw_rebuilding: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             hnsw_rebuild_task: Arc::new(parking_lot::Mutex::new(None)),
             sq8_stores: Arc::new(parking_lot::RwLock::new(HashMap::new())),
@@ -11098,6 +13661,7 @@ impl Index {
                 config.engine.ingest_shards.max(4),
             )),
             flush_admit_timeout_ms: AtomicU64::new(flush_admit_ms),
+            finalize_gate: crate::flush_finalize_gate_for(data_dir),
             flush_timeout_ms: AtomicU64::new(flush_budget_ms),
             merge_in_progress: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             merge_config: config.merge.clone(),
@@ -11127,6 +13691,7 @@ impl Index {
             vector_column_cache: Arc::new(per_index_map()),
             shortcut_count_cache: Arc::new(per_index_map()),
             ghost_positions_cache: Arc::new(per_index_map()),
+            dv_live_view_cache: Arc::new(per_index_map()),
             regexp_expand_cache: Arc::new(per_index_map()),
             fast_date_cache: Arc::new(per_index_map()),
             fast_date_sorted_cache: Arc::new(per_index_map()),
@@ -11143,10 +13708,18 @@ impl Index {
             merge_evaluations: AtomicU64::new(0),
             merge_fts_reanalysed_docs: Arc::new(AtomicU64::new(0)),
             merge_batches_deferred: std::sync::atomic::AtomicBool::new(false),
+            merge_last_pass_yields: std::sync::atomic::AtomicUsize::new(0),
             schema_persist_failures: AtomicU64::new(0),
             self_ref: std::sync::OnceLock::new(),
             cold_stored_warms: dashmap::DashMap::new(),
+            cold_stored_warm_running: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            cold_stored_warm_peak: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            cold_stored_warm_live: std::sync::atomic::AtomicUsize::new(0),
+            cold_stored_warms_skipped: AtomicU64::new(0),
             cold_row_hydrations: AtomicU64::new(0),
+            hybrid_deferred_hand_backs: AtomicU64::new(0),
         });
         let _ = index.self_ref.set(Arc::downgrade(&index));
         // #871 — event-driven merge scheduling: the store fires this hook on
@@ -11169,6 +13742,11 @@ impl Index {
         for field in index.ensure_sq8_stores_from_schema(&managed_schema_for_sq8) {
             index.spawn_sq8_walk(&field);
         }
+        // #3513: the memtable's doc-values cells of a normalized keyword field
+        // hold the normalized value from the first write.
+        index.memtable.set_keyword_normalizers(
+            xerj_common::normalizer::KeywordNormalizers::from_schema(&managed_schema_for_sq8),
+        );
         Ok(index)
     }
 
@@ -11277,6 +13855,10 @@ impl Index {
                 Arc::clone(&registry),
                 config.engine.ingest_shards,
             );
+            // #3513: replayed documents get normalized doc-values cells too.
+            mem.set_keyword_normalizers(xerj_common::normalizer::KeywordNormalizers::from_schema(
+                &schema.schema,
+            ));
             let wal_dir = store.wal_dir();
             // Must use the sharded-aware discovery: with the 16-shard WAL
             // layout the entries live in wal/s{N}/, and a reader on the
@@ -11448,6 +14030,8 @@ impl Index {
             name,
             schema: Arc::new(RwLock::new(schema)),
             date_detection: AtomicBool::new(true),
+            es_dynamic: std::sync::atomic::AtomicU8::new(0),
+            es_coverage: std::sync::RwLock::new(Arc::default()),
             has_date_fields: AtomicBool::new(has_dates),
             date_format_exclusions: std::sync::RwLock::new(Arc::new(Default::default())),
             max_concurrent_queries: Arc::new(Semaphore::new(64)),
@@ -11472,7 +14056,11 @@ impl Index {
             #[cfg(test)]
             test_stored_value_load_delay_ms: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
+            test_read_admission: Arc::new(parking_lot::Mutex::new(None)),
+            #[cfg(test)]
             test_stored_value_load_count: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            test_stored_value_load_tasks: Arc::new(AtomicUsize::new(0)),
             #[cfg(test)]
             test_stored_value_load_pause_before_publish: Arc::new(
                 std::sync::atomic::AtomicBool::new(false),
@@ -11493,6 +14081,8 @@ impl Index {
             #[cfg(test)]
             publication_test_hook: Arc::new(parking_lot::RwLock::new(None)),
             #[cfg(test)]
+            analyze_governor_override: Arc::new(parking_lot::RwLock::new(None)),
+            #[cfg(test)]
             test_panic_after_merge_publish: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             test_fail_merge_before_apply: Arc::new(AtomicBool::new(false)),
@@ -11504,6 +14094,10 @@ impl Index {
             test_hold_merge_encode: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             test_merge_encode_held: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            test_forced_yield_passes: Arc::new(AtomicUsize::new(0)),
+            #[cfg(test)]
+            test_forced_yield_every_batch: Arc::new(AtomicBool::new(false)),
             #[cfg(any(test, feature = "refresh-test-hook"))]
             test_pause_refresh: Arc::new(AtomicBool::new(false)),
             #[cfg(any(test, feature = "refresh-test-hook"))]
@@ -11538,7 +14132,15 @@ impl Index {
             schema_hash_cache: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             schema_hash_epoch: Arc::new(AtomicU64::new(0)),
             last_flush_doc_count: Arc::new(AtomicU64::new(0)),
+            hnsw_heap_bytes: Arc::new(AtomicUsize::new(
+                hnsw_init.as_ref().map_or(0, HnswIndex::heap_bytes),
+            )),
             hnsw: Arc::new(RwLock::new(hnsw_init)),
+            hnsw_id_table_bytes: Arc::new(AtomicUsize::new(hnsw_id_table_bytes(
+                &id_map_init,
+                &id_rev_init,
+            ))),
+            hnsw_id_key_bytes: Arc::new(AtomicUsize::new(hnsw_id_key_bytes(&id_map_init))),
             hnsw_id_map: Arc::new(RwLock::new(id_map_init)),
             hnsw_id_rev: Arc::new(RwLock::new(id_rev_init)),
             hnsw_next_id: Arc::new(AtomicU64::new(next_id_init)),
@@ -11548,6 +14150,7 @@ impl Index {
             hnsw_field: Arc::new(std::sync::RwLock::new(hnsw_field_init)),
             passage_chunk_fields: Arc::new(std::sync::RwLock::new(passage_chunk_fields_init)),
             hnsw_stale: Arc::new(std::sync::atomic::AtomicBool::new(hnsw_stale_init)),
+            knn_exact_scan_max_bytes: AtomicU64::new(knn_exact_scan_max_bytes_default()),
             hnsw_rebuilding: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             hnsw_rebuild_task: Arc::new(parking_lot::Mutex::new(None)),
             sq8_stores: Arc::new(parking_lot::RwLock::new(HashMap::new())),
@@ -11563,6 +14166,7 @@ impl Index {
                 config.engine.ingest_shards.max(4),
             )),
             flush_admit_timeout_ms: AtomicU64::new(flush_admit_ms),
+            finalize_gate: crate::flush_finalize_gate_for(data_dir),
             flush_timeout_ms: AtomicU64::new(flush_budget_ms),
             merge_in_progress: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             merge_config: config.merge.clone(),
@@ -11592,6 +14196,7 @@ impl Index {
             vector_column_cache: Arc::new(per_index_map()),
             shortcut_count_cache: Arc::new(per_index_map()),
             ghost_positions_cache: Arc::new(per_index_map()),
+            dv_live_view_cache: Arc::new(per_index_map()),
             regexp_expand_cache: Arc::new(per_index_map()),
             fast_date_cache: Arc::new(per_index_map()),
             fast_date_sorted_cache: Arc::new(per_index_map()),
@@ -11608,10 +14213,18 @@ impl Index {
             merge_evaluations: AtomicU64::new(0),
             merge_fts_reanalysed_docs: Arc::new(AtomicU64::new(0)),
             merge_batches_deferred: std::sync::atomic::AtomicBool::new(false),
+            merge_last_pass_yields: std::sync::atomic::AtomicUsize::new(0),
             schema_persist_failures: AtomicU64::new(0),
             self_ref: std::sync::OnceLock::new(),
             cold_stored_warms: dashmap::DashMap::new(),
+            cold_stored_warm_running: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            cold_stored_warm_peak: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            cold_stored_warm_live: std::sync::atomic::AtomicUsize::new(0),
+            cold_stored_warms_skipped: AtomicU64::new(0),
             cold_row_hydrations: AtomicU64::new(0),
+            hybrid_deferred_hand_backs: AtomicU64::new(0),
         });
         let _ = index.self_ref.set(Arc::downgrade(&index));
         // #871 — event-driven merge scheduling (see `Index::create` and
@@ -11624,12 +14237,20 @@ impl Index {
                     idx.on_segments_changed();
                 }
             })));
-        // An opened index can carry pre-existing merge debt — a crash
-        // mid-cascade, or merge config lowered since the segments were
-        // written — that no future event would pay off on a read-only
-        // index. Schedule one debounced check now; it quiesces after a
-        // single evaluation when there is nothing to do.
-        index.request_merge_check();
+        // #2427 — no open-time merge check. An opened index can carry
+        // merge debt (a crash mid-cascade, or merge config lowered since
+        // the segments were written). Paying it at open made every index
+        // on a restarted node evaluate (and merge) a few seconds after
+        // boot: in the 1 GB release gate the search-only node, which
+        // received no writes, started merging its inherited segments while
+        // it served reads above the breaker watermark. Merging exists to
+        // bound the segment count that writes create; the debt does not
+        // affect correctness, and the index's first segment-set change
+        // (a flush, a tombstone-only segment, orphan recovery) fires the
+        // segments-changed hook above, which evaluates it then. An
+        // operator who wants it paid on a read-only index runs
+        // `_forcemerge`. This supersedes #2492's open-time quiet period,
+        // which only delayed the same burst by 120 s.
         // RC4 W2 item 17: a flush-time-stale HNSW snapshot used to stay
         // stale for the rest of the process lifetime (ingest kept paying
         // full graph-maintenance cost while the ANN path never served).
@@ -11955,7 +14576,11 @@ impl Index {
             self.collection_publication.handoff_to_readers().await;
             return Err(e.into());
         }
-        let seq_no = match self.store.index(&doc_id, source.clone()) {
+        // One parsed tree, shared by the storage memtable and the FTS
+        // memtable below; each used to hold its own deep copy until the next
+        // flush (#2427).
+        let source = Arc::new(source);
+        let seq_no = match self.store.index_shared(&doc_id, Arc::clone(&source)) {
             Ok(seq_no) => seq_no,
             Err(e) => {
                 collection_publication.cancel();
@@ -11979,7 +14604,12 @@ impl Index {
         {
             let mem = &*self.memtable;
             mem.remove(&doc_id);
-            mem.insert(doc_id.clone(), &source, &schema_guard.schema, seq_no);
+            mem.insert_shared(
+                doc_id.clone(),
+                Arc::clone(&source),
+                &schema_guard.schema,
+                seq_no,
+            );
         }
         drop(schema_guard);
         #[cfg(test)]
@@ -12272,19 +14902,27 @@ impl Index {
             None
         };
 
+        // #3324 — WAL write before the publication bracket, version map
+        // inside it; see `index_batch_turbo_raw`.
+        if self.collection_publication.state().2 {
+            return Err(collection_publication_interrupted());
+        }
+        let wal_t = std::time::Instant::now();
+        let seq_nos = self.store.wal_write_batch(&wal_refs)?;
+        let wal_elapsed = wal_t.elapsed();
         let mut collection_publication = self
             .collection_publication
             .begin()
             .map_err(|_| collection_publication_interrupted())?;
-        let wal_t = std::time::Instant::now();
-        let seq_nos = self.store.wal_append_batch(&wal_refs)?;
+        self.store
+            .publish_batch_versions(wal_refs.iter().map(|(id, _)| id.as_str()), &seq_nos);
         #[cfg(test)]
         if let Some(first) = processed.first() {
             self.publication_test_point(&first.id, PublicationTestPoint::TurboAfterWalVersionMap);
         }
         // RC4 W4 item 2: WAL durability-write latency.
         if let Some(m) = crate::engine_metrics() {
-            m.observe_wal_write(wal_t.elapsed().as_secs_f64());
+            m.observe_wal_write(wal_elapsed.as_secs_f64());
         }
         let t3_dur = t3.elapsed();
 
@@ -12397,7 +15035,7 @@ impl Index {
         {
             let schema_guard = self.schema.read().await;
             let is_dynamic = matches!(
-                schema_guard.dynamic,
+                self.dynamic_mode(&schema_guard),
                 xerj_common::schema::DynamicMapping::Dynamic
             );
             // Fast-path: for a stable, non-dynamic schema we can skip
@@ -12455,9 +15093,13 @@ impl Index {
                 })
                 .unwrap_or(false)
         }) {
-            for ingest in &processed {
-                self.index_vectors(&ingest.id, &ingest.source).await;
-            }
+            self.index_vectors_batch(
+                processed
+                    .iter()
+                    .map(|ingest| (ingest.id.as_str(), ingest.source.as_ref()))
+                    .collect(),
+            )
+            .await;
         }
 
         // ── Step 5: check flush threshold ─────────────────────────────────
@@ -12477,6 +15119,93 @@ impl Index {
         debug!(batch = batch_len, elapsed_ms, "turbo batch indexed");
 
         Ok(responses)
+    }
+
+    /// Batch-index documents that carry caller-chosen `_id`s (#2427).
+    ///
+    /// `_bulk` used to publish every explicit-id `index` action through its
+    /// own [`Index::index_document`] call: one WAL lock and append, one deep
+    /// copy into the storage memtable, and one publication bracket per
+    /// document. At eight concurrent bulks the node used about two cores and
+    /// sat on those per-document locks. This runs the same group through the
+    /// [`Index::index_batch_turbo_raw`] batch instead and keeps the per-doc
+    /// answers the per-doc path gave:
+    ///
+    /// * every id is held in the write-publication registry (sorted, so two
+    ///   batches cannot deadlock) for the whole batch, so no other writer of
+    ///   these ids can change the version map in between;
+    /// * `created`/`updated` and the per-document `_version` are derived from
+    ///   the version map read under those locks, counting repeats of one id
+    ///   inside the batch in request order — the same values
+    ///   `VersionMap::set` assigns as the batch appends;
+    /// * default-format date validation still rejects a document on its own.
+    ///
+    /// The outer `Err` is a whole-batch failure (write block, breaker,
+    /// back-pressure); an inner `Err` belongs to that one document.
+    pub(crate) async fn index_batch_explicit_ids_raw(
+        &self,
+        docs: Vec<(String, Arc<[u8]>)>,
+    ) -> Result<Vec<Result<IndexResponse>>> {
+        let mut results: Vec<Option<Result<IndexResponse>>> =
+            (0..docs.len()).map(|_| None).collect();
+        let mut positions = Vec::with_capacity(docs.len());
+        let mut batch = Vec::with_capacity(docs.len());
+        let check_dates = self.has_date_fields.load(Ordering::Relaxed);
+        for (position, (id, bytes)) in docs.into_iter().enumerate() {
+            // One oversized document would fail the whole turbo batch; the
+            // per-doc path refused only that document, so refuse it here.
+            if xerj_common::document_limit::indexed_document_too_large(bytes.len()) {
+                results[position] = Some(Err(EngineError::Common(
+                    xerj_common::XerjError::invalid_document_json(
+                        xerj_common::document_limit::indexed_document_refusal(bytes.len()),
+                    ),
+                )));
+                continue;
+            }
+            if check_dates {
+                if let Ok(source) = serde_json::from_slice::<Value>(&bytes) {
+                    if let Err(e) = self.validate_default_format_dates(&source).await {
+                        results[position] = Some(Err(e));
+                        continue;
+                    }
+                }
+            }
+            positions.push(position);
+            batch.push((id, bytes));
+        }
+        if !batch.is_empty() {
+            let _publication_guards = self
+                .write_publication
+                .lock_many(batch.iter().map(|(id, _)| id.clone()))
+                .await;
+            // (live, version) per id before this batch, read under the locks.
+            let mut prior: HashMap<String, (bool, u64)> = HashMap::with_capacity(batch.len());
+            for (id, _) in &batch {
+                prior.entry(id.clone()).or_insert_with(|| {
+                    self.store
+                        .version_map
+                        .get(id)
+                        .map(|entry| (!entry.deleted, entry.version))
+                        .unwrap_or((false, 0))
+                });
+            }
+            self.dataset_version.fetch_add(1, Ordering::Release);
+            let responses = self.index_batch_turbo_raw(batch).await?;
+            for (position, mut response) in positions.into_iter().zip(responses) {
+                let (live, version) = prior
+                    .get_mut(&response.id)
+                    .expect("turbo responses keep the request ids");
+                response.result = if *live { "updated" } else { "created" }.to_string();
+                *version += 1;
+                *live = true;
+                response.version = *version;
+                results[position] = Some(Ok(response));
+            }
+        }
+        Ok(results
+            .into_iter()
+            .map(|result| result.expect("every document has a result"))
+            .collect())
     }
 
     /// M5.11 — ULTRA-turbo raw-bytes ingest.
@@ -12546,10 +15275,13 @@ impl Index {
             }
         }
 
-        // Charge the token spike before the batch is parsed. Eight bulks can
-        // pass one RSS sample and then analyze together; the reservation
-        // makes the second one 429 while the first is still allocating (#1122).
-        let analyze_reservation = Self::reserve_batch_analyze(validated.docs())?;
+        // Charge the parse spike before the batch is parsed. Eight bulks can
+        // pass one RSS sample and then parse together; the reservation makes
+        // the second one 429 while the first is still allocating (#1122).
+        // It ends with the parse: the parsed values are live RSS from here on,
+        // and the batch is about to wait on schema locks it must not hold a
+        // reservation across (#2427).
+        let parse_reservation = self.reserve_batch_analyze(validated.docs())?;
         let dom_t = std::time::Instant::now();
         let validated = crate::ingest_pool()
             .install(|| xerj_storage::IndexStore::parse_validated_raw_batch(validated))
@@ -12559,6 +15291,7 @@ impl Index {
                 ),
                 error => EngineError::Storage(error),
             })?;
+        drop(parse_reservation);
         let raw_parse_elapsed = syntax_elapsed.saturating_add(dom_t.elapsed());
         let index_start = std::time::Instant::now();
         // THROWAWAY prof (XERJ_PROF): per-phase attribution of the turbo path.
@@ -12626,10 +15359,73 @@ impl Index {
             tokio::task::yield_now().await;
         }
 
-        let mut collection_publication = self
-            .collection_publication
-            .begin()
-            .map_err(|_| collection_publication_interrupted())?;
+        // Analyze every doc OUTSIDE the shard locks and before the WAL write.
+        // The schema text-field extraction + dynamic-mapping tree walk +
+        // analyzer tokenisation are the dominant per-doc CPU cost of
+        // `insert` (~30 s of tokenize per 1 M docs) and are pure — running
+        // them here on the rayon pool instead of inside `with_shard_mut` cuts
+        // the lock-held work from ~39 µs/doc to ~9 µs/doc, which is what lets
+        // 8 concurrent bulk clients scale instead of convoying on the shard
+        // write locks. Uses the exact same analyzer lookup as
+        // `FtsMemtable::insert`, so the postings are bit-identical.
+        //
+        // #2427: the token reservation is taken here, after every schema
+        // await above, and released as soon as the tokens exist. It used to
+        // be taken before the parse and held across the schema reads, schema
+        // evolution, the WAL append and the shard inserts, so a batch waiting
+        // on a lock or on the log kept hundreds of MB "reserved" that were
+        // never allocated, and concurrent bulks were refused with 429s at a
+        // fraction of the watermark. A refusal here is still safe: nothing
+        // has been published or written to the WAL yet, and the schema work
+        // above is additive preparation (see the comment before
+        // `evolve_schema_from_docs`).
+        let analyze_reservation = self.reserve_batch_analyze(validated.docs())?;
+        let analyzed: Vec<Vec<(String, Vec<xerj_fts::analyzer::Token>)>> = {
+            let schema = &publication_schema.schema;
+            let analyzer = self
+                .memtable
+                .default_analyzer()
+                .expect("standard analyzer always present");
+            let excluded_fts_fields = crate::memtable::fts_excluded_fields(schema);
+            let p_t = std::time::Instant::now();
+            let analyzed = crate::ingest_pool().install(|| {
+                sources_for_prepare
+                    .par_iter()
+                    .map(|source| {
+                        crate::memtable::analyze_doc_excluding(
+                            source.as_ref(),
+                            schema,
+                            &analyzer,
+                            &excluded_fts_fields,
+                        )
+                    })
+                    .collect()
+            });
+            if prof {
+                p_analyze_us = p_t.elapsed().as_micros();
+            }
+            analyzed
+        };
+        // The tokens are allocated, so live RSS now counts them; keeping the
+        // estimate as well would charge them twice while the batch waits on
+        // the WAL and the shard locks.
+        drop(analyze_reservation);
+        #[cfg(test)]
+        if let Some((doc, _)) = validated.docs().first() {
+            self.publication_test_point(doc, PublicationTestPoint::RawAfterAnalyze);
+            tokio::task::yield_now().await;
+        }
+
+        // #3324 — the WAL write runs BEFORE the publication bracket opens.
+        // It has no reader-visible effect, but it takes the WAL shard lock,
+        // which WAL maintenance and a strict-mode fsync hold across disk
+        // waits; inside the bracket every search on this index waited on
+        // that disk too. The version map and the memtable, which readers
+        // do see, are still published together inside the bracket.
+        // A poisoned index refuses the batch before it reaches the WAL.
+        if self.collection_publication.state().2 {
+            return Err(collection_publication_interrupted());
+        }
         let wal_t = std::time::Instant::now();
         let (docs, sources, seq_nos) = if has_copy_to {
             let (docs, _) = validated.into_parts();
@@ -12640,10 +15436,10 @@ impl Index {
                 .zip(&sources)
                 .map(|((id, _), source)| (id.clone(), Arc::clone(source)))
                 .collect();
-            let seq_nos = self.store.wal_append_batch(&wal_docs)?;
+            let seq_nos = self.store.wal_write_batch(&wal_docs)?;
             (docs, sources, seq_nos)
         } else {
-            let seq_nos = self.store.wal_append_batch_raw(&validated)?;
+            let seq_nos = self.store.wal_write_batch_raw(&validated)?;
             let (docs, parsed) = validated.into_parts();
             (
                 docs,
@@ -12651,6 +15447,13 @@ impl Index {
                 seq_nos,
             )
         };
+        let wal_elapsed = wal_t.elapsed();
+        let mut collection_publication = self
+            .collection_publication
+            .begin()
+            .map_err(|_| collection_publication_interrupted())?;
+        self.store
+            .publish_batch_versions(docs.iter().map(|(id, _)| id.as_str()), &seq_nos);
         #[cfg(test)]
         if let Some((doc, _)) = docs.first() {
             self.publication_test_point(doc, PublicationTestPoint::RawAfterWalVersionMap);
@@ -12658,7 +15461,7 @@ impl Index {
         }
         // RC4 W4 item 2: WAL durability-write latency.
         if let Some(m) = crate::engine_metrics() {
-            m.observe_wal_write(wal_t.elapsed().as_secs_f64());
+            m.observe_wal_write(wal_elapsed.as_secs_f64());
         }
         if prof {
             p_wal_us = p_t.elapsed().as_micros();
@@ -12711,41 +15514,7 @@ impl Index {
         // rayon worker holding that shard's lock exactly once — the
         // DocumentsWriterPerThread analogue.
         {
-            let schema = &publication_schema.schema;
             let mem = &*self.memtable;
-
-            // 3a. Pre-analyze every doc OUTSIDE the shard locks.  The
-            // schema text-field extraction + dynamic-mapping tree walk
-            // + analyzer tokenisation are the dominant per-doc CPU cost
-            // of `insert` (~30 s of tokenize per 1 M docs) and are pure
-            // — running them here on the rayon pool instead of inside
-            // `with_shard_mut` cuts the lock-held work from ~39 µs/doc
-            // to ~9 µs/doc, which is what lets 8 concurrent bulk
-            // clients actually scale instead of convoying on the shard
-            // write locks.  Uses the exact same analyzer lookup as
-            // `FtsMemtable::insert`, so the postings are bit-identical.
-            let analyzer = mem
-                .default_analyzer()
-                .expect("standard analyzer always present");
-            let excluded_fts_fields = crate::memtable::fts_excluded_fields(schema);
-            let p_t = std::time::Instant::now();
-            let analyzed: Vec<Vec<(String, Vec<xerj_fts::analyzer::Token>)>> = crate::ingest_pool()
-                .install(|| {
-                    sources
-                        .par_iter()
-                        .map(|source| {
-                            crate::memtable::analyze_doc_excluding(
-                                source.as_ref(),
-                                schema,
-                                &analyzer,
-                                &excluded_fts_fields,
-                            )
-                        })
-                        .collect()
-                });
-            if prof {
-                p_analyze_us = p_t.elapsed().as_micros();
-            }
             let p_t = std::time::Instant::now();
 
             let n_shards = mem.shard_count().max(1);
@@ -12785,9 +15554,7 @@ impl Index {
                 p_insert_us = p_t.elapsed().as_micros();
             }
         }
-        // Tokens are in the memtable. Drop the estimate so the next batch
-        // is charged the live RSS of those tokens, not the estimate as well.
-        drop(analyze_reservation);
+        drop(analyzed);
         drop(publication_schema);
 
         if prof {
@@ -12822,9 +15589,13 @@ impl Index {
         if let Some((doc, _)) = docs.first() {
             self.publication_test_point(doc, PublicationTestPoint::RawBeforeHnsw);
         }
-        for (doc, source) in docs.iter().zip(&sources) {
-            self.index_vectors(&doc.0, source).await;
-        }
+        self.index_vectors_batch(
+            docs.iter()
+                .zip(&sources)
+                .map(|(doc, source)| (doc.0.as_str(), source.as_ref()))
+                .collect(),
+        )
+        .await;
 
         self.maybe_spawn_flush().await;
 
@@ -12944,7 +15715,7 @@ impl Index {
             }
         }
 
-        let analyze_reservation = Self::reserve_batch_analyze(validated.docs())?;
+        let analyze_reservation = self.reserve_batch_analyze(validated.docs())?;
         let _hnsw_publication = has_vector_mapping.then(|| self.begin_hnsw_publication());
         let index_start = std::time::Instant::now();
         let wal_t = std::time::Instant::now();
@@ -13005,11 +15776,17 @@ impl Index {
             if let Some((id, _)) = raw_docs.first() {
                 self.sync_prepublication_test_point(id)?;
             }
+            // #3324 — WAL write before the bracket; see `index_batch_turbo_raw`.
+            if self.collection_publication.state().2 {
+                return Err(collection_publication_interrupted());
+            }
+            let seq_nos = self.store.wal_write_batch(&wal_docs)?;
             let collection_publication = self
                 .collection_publication
                 .begin()
                 .map_err(|_| collection_publication_interrupted())?;
-            let seq_nos = self.store.wal_append_batch(&wal_docs)?;
+            self.store
+                .publish_batch_versions(wal_docs.iter().map(|(id, _)| id.as_str()), &seq_nos);
             let docs = raw_docs
                 .into_iter()
                 .zip(transformed)
@@ -13035,11 +15812,18 @@ impl Index {
             if let Some((id, _)) = validated.docs().first() {
                 self.sync_prepublication_test_point(id)?;
             }
+            if self.collection_publication.state().2 {
+                return Err(collection_publication_interrupted());
+            }
+            let seq_nos = self.store.wal_write_batch_raw(&validated)?;
             let collection_publication = self
                 .collection_publication
                 .begin()
                 .map_err(|_| collection_publication_interrupted())?;
-            let seq_nos = self.store.wal_append_batch_raw(&validated)?;
+            self.store.publish_batch_versions(
+                validated.docs().iter().map(|(id, _)| id.as_str()),
+                &seq_nos,
+            );
             let (raw_docs, parsed) = validated.into_parts();
             let parsed = parsed.expect("parse_validated_raw_batch retains parsed values");
             let docs = raw_docs
@@ -13053,11 +15837,18 @@ impl Index {
             if let Some((id, _)) = validated.docs().first() {
                 self.sync_prepublication_test_point(id)?;
             }
+            if self.collection_publication.state().2 {
+                return Err(collection_publication_interrupted());
+            }
+            let seq_nos = self.store.wal_write_batch_raw(&validated)?;
             let collection_publication = self
                 .collection_publication
                 .begin()
                 .map_err(|_| collection_publication_interrupted())?;
-            let seq_nos = self.store.wal_append_batch_raw(&validated)?;
+            self.store.publish_batch_versions(
+                validated.docs().iter().map(|(id, _)| id.as_str()),
+                &seq_nos,
+            );
             let (docs, parsed) = validated.into_parts();
             let docs = match parsed {
                 Some(parsed) => docs
@@ -13153,11 +15944,14 @@ impl Index {
             #[cfg(test)]
             self.publication_test_point(&vector_sources[0].0, PublicationTestPoint::RawBeforeHnsw);
             let rt = self.flush_signal.runtime().expect("validated above");
-            rt.block_on(async {
-                for (id, source) in vector_sources {
-                    self.index_vectors(&id, &source).await;
-                }
-            });
+            rt.block_on(
+                self.index_vectors_batch(
+                    vector_sources
+                        .iter()
+                        .map(|(id, source)| (id.as_str(), source.as_ref()))
+                        .collect(),
+                ),
+            );
         }
 
         for shard in touched_shards {
@@ -13224,6 +16018,7 @@ impl Index {
         let index_name = self.name.as_str().to_string();
         let admit_timeout =
             std::time::Duration::from_millis(self.flush_admit_timeout_ms.load(Ordering::Relaxed));
+        let finalize_gate = Arc::clone(&self.finalize_gate);
         rt.spawn(async move {
             let on_drained = move || {
                 if let Ok(mut guard) = permit_cell_cb.lock() {
@@ -13246,6 +16041,7 @@ impl Index {
                 warm_caches,
                 index_name,
                 admit_timeout,
+                finalize_gate,
                 #[cfg(test)]
                 None,
             )
@@ -13481,6 +16277,16 @@ impl Index {
         }
     }
 
+    /// The analyzer a document-scan `match_phrase` uses for text fields
+    /// (#3285): the segment text analyzer when it is not `standard`, else
+    /// `None` (the standard walk).
+    fn scan_phrase_analyzer(&self) -> Option<Arc<AnalyzerPipeline>> {
+        match self.segment_text_analyzer() {
+            "standard" => None,
+            name => self.registry.get_analyzer(name),
+        }
+    }
+
     /// How the segment FTS query projection analyses text clauses (#937) —
     /// the same term space [`Self::segment_text_analyzer`] writes.
     fn segment_analyzer_binding(&self) -> SegmentAnalyzerBinding<'_> {
@@ -13579,31 +16385,45 @@ impl Index {
             self.flush_sema.acquire(),
         )
         .await?;
-        // M5.2 — explicit refresh drains EVERY non-empty shard in
-        // sequence (one shard per `do_flush_shard` call) so the
-        // user-visible `refresh()` returns with zero unflushed
-        // documents.  Sharded flushes run serially here because the
-        // caller is waiting synchronously; the background scheduler
-        // still fires shard flushes in parallel.
+        // M5.2 — explicit refresh drains EVERY non-empty shard (one
+        // segment per `do_flush_shard` call) so the user-visible
+        // `refresh()` returns with zero unflushed documents.
+        //
+        // #2929 — the shards drain CONCURRENTLY, as `flush()` already does
+        // (M5.15); the data-dir finalize gate still bounds how many
+        // build at once, and #2427's working-set reservation still charges
+        // each build before its freeze. Bulk routes every document to its
+        // own shard, so a 5-document catalog bulk lands on 5 shards and its
+        // refresh publishes 5 segments of ~117 files each (a set per field),
+        // every file fsynced and renamed. One shard at a time, that held
+        // autoindex's `finalize-catalog-commit` for ~35 s on Windows, where
+        // each file is a FlushFileBuffers plus a write-through MoveFileExW.
+        // With 10 ms injected per fsync on Linux the same 3-file run's
+        // commit took 1.75 s serially and 0.5 s concurrently.
         let n_shards = self.memtable.shard_count();
+        let mut shard_tasks = Vec::new();
+        let mut out_of_budget = false;
         for shard_idx in 0..n_shards {
             // #1226 — skip empty shards (same reasoning as `flush()`): a
-            // no-op shard finalize still acquires the process-global
+            // no-op shard finalize still acquires the data-dir
             // `flush_finalize_gate`, so an empty shard would make this
-            // serial refresh wait behind unrelated indices' ingest flushes
-            // for nothing. Bound the work to the shards actually holding
+            // refresh wait behind unrelated indices' ingest flushes for
+            // nothing. Bound the work to the shards actually holding
             // documents.
             if self.memtable.shard_load(shard_idx).0 == 0 {
                 continue;
             }
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
-            if left.is_zero() {
-                return Err(flush_budget_timeout_error(&index_name, flush_timeout));
+            if deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .is_zero()
+            {
+                out_of_budget = true;
+                break;
             }
             // Spawn so a timeout detaches the shard task instead of
             // cancelling a publication that has already frozen the
             // memtable (#1015). The success path still waits for it.
-            let task = tokio::spawn(do_flush_shard(
+            let flush = do_flush_shard(
                 shard_idx,
                 Arc::clone(&self.store),
                 Arc::clone(&self.memtable),
@@ -13613,15 +16433,38 @@ impl Index {
                 field_configs.clone(),
                 excluded_fts_fields.clone(),
                 dv_skip.clone(),
-                || {}, // serial refresh path — no permit to drop early
+                || {}, // refresh holds its permit — none to drop early
                 self.publish_warm_caches(),
                 index_name.clone(),
                 admit_timeout,
+                Arc::clone(&self.finalize_gate),
                 #[cfg(test)]
                 None,
-            ));
-            await_flush_task(&index_name, left, task).await?;
+            );
+            #[cfg(not(test))]
+            shard_tasks.push(tokio::spawn(flush));
+            #[cfg(test)]
+            {
+                let probe_index = index_name.clone();
+                shard_tasks.push(tokio::spawn(async move {
+                    let _in_flight = FlushShardProbe::enter(&probe_index).await;
+                    flush.await
+                }));
+            }
         }
+        let mut result: Result<()> = if out_of_budget {
+            Err(flush_budget_timeout_error(&index_name, flush_timeout))
+        } else {
+            Ok(())
+        };
+        for task in shard_tasks {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let joined = await_flush_task(&index_name, left, task).await;
+            if result.is_ok() {
+                result = joined;
+            }
+        }
+        result?;
 
         // Update the doc counter so maybe_auto_flush uses a fresh baseline.
         self.last_flush_doc_count
@@ -13736,6 +16579,7 @@ impl Index {
             let admit_timeout = std::time::Duration::from_millis(
                 self.flush_admit_timeout_ms.load(Ordering::Relaxed),
             );
+            let finalize_gate = Arc::clone(&self.finalize_gate);
             tokio::spawn(async move {
                 // Release permit after drain (Phase 1), not after Phase 2
                 // I/O — lets new flushes dispatch while segment writes
@@ -13763,6 +16607,7 @@ impl Index {
                     warm_caches,
                     index_name,
                     admit_timeout,
+                    finalize_gate,
                     #[cfg(test)]
                     None,
                 )
@@ -13889,7 +16734,34 @@ impl Index {
     /// memtable has been flushed, segments are merged to the target, and
     /// the size-tiered background policy selects no further work until
     /// new writes arrive.
+    ///
+    /// Memory (#2917): a forced batch is no longer exempt from the cap. It
+    /// waits out an engaged breaker before it starts, stops (inputs kept)
+    /// when RSS reaches the process limit, and its output write is refused
+    /// when it would end past the watermark. After a pass that stopped a
+    /// batch the next pass runs once the breaker releases. Only
+    /// [`FORCE_MERGE_MEMORY_RETRIES`] such passes IN A ROW that merged
+    /// nothing are retried: a pass that merged any batch restarts the count.
+    /// A pass that cannot start for `force_merge_memory_wait()` is given up.
+    /// Either way this returns a `circuit_breaking_exception` (429) and the
+    /// index keeps every input segment.
+    ///
+    /// A dropped HTTP client does not cancel the merge: like Elasticsearch,
+    /// whose force-merge task is not cancellable, the work continues. The
+    /// HTTP handler runs this on its own task so a disconnect cannot drop
+    /// it half way (see `es_compat::forcemerge`).
     pub async fn force_merge(&self, max_num_segments: usize) -> Result<usize> {
+        self.force_merge_with_memory_wait(max_num_segments, force_merge_memory_wait())
+            .await
+    }
+
+    /// [`Self::force_merge`] with an explicit bound on how long a pass may
+    /// wait for memory headroom without merging anything (#2917).
+    pub async fn force_merge_with_memory_wait(
+        &self,
+        max_num_segments: usize,
+        memory_wait: std::time::Duration,
+    ) -> Result<usize> {
         use std::sync::atomic::Ordering as AtomicOrdering;
 
         let target = max_num_segments.max(1);
@@ -13916,19 +16788,57 @@ impl Index {
 
         let merge_start = std::time::Instant::now();
         let mut total = 0usize;
+        let mut memory_stops = 0usize;
+        let mut waiting_since: Option<std::time::Instant> = None;
         loop {
             let n = self.merge_pass_locked(Some(target)).await?;
             total += n;
             let seg_count = self.store.snapshot().segments.len();
-            // A small budget deferred every remaining batch. Waiting is
-            // not "already at `target`": the inputs are still there.
-            // The request timeout bounds the wait.
+            if n > 0 {
+                waiting_since = None;
+            }
+            // #2917: a batch stopped at the process limit. Wait for the
+            // breaker's drain and retry; past the retries, report it.
+            //
+            // The retries count CONSECUTIVE passes that merged nothing. A
+            // pass that stopped one batch but merged others made progress:
+            // on a large index every pass can narrow one batch at the limit
+            // while the rest converge, and counting those passes turned a
+            // forcemerge that was getting there into a 429 on its third
+            // pass, inputs kept.
+            if self.merge_last_pass_yields.load(AtomicOrdering::Relaxed) > 0 && seg_count > target {
+                memory_stops = force_merge_memory_stops_after_pass(memory_stops, n);
+                if memory_stops > FORCE_MERGE_MEMORY_RETRIES {
+                    return Err(force_merge_memory_refusal(
+                        self.name.as_str(),
+                        seg_count,
+                        target,
+                        "a merge batch stopped at the process memory limit",
+                        memory_stops,
+                    ));
+                }
+                wait_for_breaker_release(memory_wait).await;
+                continue;
+            }
+            // A small budget, or an engaged breaker (#2917), deferred every
+            // remaining batch. Waiting is not "already at `target`": the
+            // inputs are still there. Bounded by `memory_wait`.
             if n == 0
                 && seg_count > target
                 && self
                     .merge_batches_deferred
                     .load(std::sync::atomic::Ordering::Relaxed)
             {
+                let since = *waiting_since.get_or_insert_with(std::time::Instant::now);
+                if since.elapsed() >= memory_wait {
+                    return Err(force_merge_memory_refusal(
+                        self.name.as_str(),
+                        seg_count,
+                        target,
+                        "no merge batch could start inside the memory budget",
+                        memory_stops,
+                    ));
+                }
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 continue;
             }
@@ -14044,6 +16954,8 @@ impl Index {
         self.merge_evaluations.fetch_add(1, AtomicOrdering::Relaxed);
         self.merge_batches_deferred
             .store(false, AtomicOrdering::Relaxed);
+        self.merge_last_pass_yields
+            .store(0, AtomicOrdering::Relaxed);
 
         // V4 M4.5 — larger merge batches so a bursty-ingest index with
         // thousands of small segments converges in far fewer passes.
@@ -14143,11 +17055,17 @@ impl Index {
                 // filename is stored under a SHA-256 digest. Enumerating a
                 // source segment's fields needs the names back, and the
                 // mapping is where they live.
+                // #3464: and the object leaf paths, which have side-cars too.
                 schema
                     .schema
                     .fields
                     .iter()
                     .map(|field| field.name.clone())
+                    .chain(
+                        crate::memtable::fts_object_leaf_paths(&schema.schema)
+                            .into_iter()
+                            .map(|(path, _)| path),
+                    )
                     .collect::<Vec<String>>(),
             )
         };
@@ -14347,6 +17265,21 @@ impl Index {
         };
         let mut governor_deferred = 0usize;
 
+        #[cfg(test)]
+        let test_yield_pass = forced_merge
+            && self
+                .test_forced_yield_passes
+                .fetch_update(AtomicOrdering::AcqRel, AtomicOrdering::Acquire, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok();
+        #[cfg(test)]
+        let test_yield_every = self
+            .test_forced_yield_every_batch
+            .load(AtomicOrdering::Acquire);
+        #[cfg(test)]
+        let test_yield_first = Arc::new(AtomicBool::new(test_yield_pass));
+
         let spawn_one = |batch: Vec<xerj_storage::segment::SegmentId>,
                          metas: Vec<xerj_storage::segment::SegmentMeta>,
                          reservation: Option<crate::governor::MergeReservation>|
@@ -14359,10 +17292,14 @@ impl Index {
             // with the same rule the flush path uses.
             let text_analyzer_for_task = self.segment_text_analyzer();
             let excluded_fts_fields_for_task = excluded_fts_fields.clone();
+            let object_paths_for_task = fts_object_path_keys(&field_configs);
             let mapped_field_names_for_task = mapped_field_names.clone();
             let reanalysed_docs_for_task = Arc::clone(&self.merge_fts_reanalysed_docs);
             let segments_dir_for_task = segments_dir.clone();
             let dv_skip_for_merge = dv_skip.clone();
+            // #3513: the merge re-normalizes what it rebuilds from `_source`
+            // (terms and doc-values columns), as the flush did.
+            let normalizers_for_merge = self.memtable.keyword_normalizers();
             // #318 — the operator's `compression.level`, resolved once per
             // merge task. Merge is the only writer that honours it: it runs
             // on the nice-+15 SMALL pool, off the ingest critical path, which
@@ -14387,12 +17324,34 @@ impl Index {
             // Checked at each input segment, every 8192 surviving docs, and
             // before the output segment is created — never after, so a
             // yielded batch leaves no partial output behind.
+            #[cfg(test)]
+            let test_yield_first_for_task = Arc::clone(&test_yield_first);
             let must_yield = move || -> bool {
+                #[cfg(test)]
+                if test_yield_pass
+                    && (test_yield_every || test_yield_first_for_task.swap(false, Ordering::AcqRel))
+                {
+                    return true;
+                }
                 let Some(governor) = crate::governor::global() else {
                     return false;
                 };
                 if !governor.merge_must_yield_for(forced_for_task, input_bytes_for_task) {
                     return false;
+                }
+                if forced_for_task {
+                    // #2917: a forcemerge batch stops at the process limit
+                    // instead of growing past it.
+                    let cap = governor.note_forced_merge_yield(input_bytes_for_task);
+                    tracing::warn!(
+                        input_mb = input_bytes_for_task / (1024 * 1024),
+                        rss_mb = governor.observed_rss_bytes() / (1024 * 1024),
+                        limit_mb = governor.process_memory_limit_bytes() / (1024 * 1024),
+                        next_batch_cap_mb = cap / (1024 * 1024),
+                        "forcemerge batch stopped: RSS reached the process memory limit; \
+                         inputs kept, later batches narrowed"
+                    );
+                    return true;
                 }
                 let cap = governor.note_merge_yield(input_bytes_for_task);
                 tracing::warn!(
@@ -14425,10 +17384,21 @@ impl Index {
                 // rule is what waived this batch's yield, the write runs
                 // too, or refusing it would bring the stall back.
                 let exempt = governor.merge_write_exempt(forced_for_task, input_bytes_for_task);
-                if governor.admit_merge_write(reservation, held, extra, forced_for_task, exempt) {
+                if governor.admit_merge_write_for(
+                    reservation,
+                    held,
+                    extra,
+                    forced_for_task,
+                    exempt,
+                    input_bytes_for_task,
+                ) {
                     return true;
                 }
-                let cap = governor.note_merge_yield(input_bytes_for_task);
+                let cap = if forced_for_task {
+                    governor.note_forced_merge_yield(input_bytes_for_task)
+                } else {
+                    governor.note_merge_yield(input_bytes_for_task)
+                };
                 tracing::warn!(
                     input_mb = input_bytes_for_task / (1024 * 1024),
                     write_mb = extra / (1024 * 1024),
@@ -14778,6 +17748,29 @@ impl Index {
                                 return None;
                             }
                         };
+                        // #2917: a forcemerge batch stops before an input
+                        // decode that would take RSS to the process limit.
+                        // The decode is one call, so the checkpoints around
+                        // it cannot catch its peak.
+                        if forced_for_task {
+                            let decoded_bound = stored_slices_bound(stored_bytes_raw, meta.doc_count);
+                            if let Some(governor) = crate::governor::global() {
+                                if governor.forced_merge_decode_must_yield(decoded_bound) {
+                                    let cap = governor.note_forced_merge_yield(input_bytes_for_task);
+                                    tracing::warn!(
+                                        input_mb = input_bytes_for_task / (1024 * 1024),
+                                        decode_mb = decoded_bound / (1024 * 1024),
+                                        rss_mb = governor.observed_rss_bytes() / (1024 * 1024),
+                                        limit_mb = governor.process_memory_limit_bytes() / (1024 * 1024),
+                                        next_batch_cap_mb = cap / (1024 * 1024),
+                                        "forcemerge batch stopped before an input decode that would \
+                                         reach the process memory limit; inputs kept"
+                                    );
+                                    yielded_for_task.fetch_add(1, Ordering::Relaxed);
+                                    return None;
+                                }
+                            }
+                        }
                         let stored_bytes =
                             // #1122/#2433: keep stripped semantic vectors
                                 // stripped (the merged encode would only
@@ -14818,7 +17811,12 @@ impl Index {
                         //
                         // Bonus: serde_json takes `&[u8]` immutably so we don't
                         // need the `.to_vec()` the simd_json path required.
-                        let raw_docs: Vec<Box<RawValue>> =
+                        //
+                        // #2917: borrowed `&RawValue`s, not `Box<RawValue>`.
+                        // A box copied every document, so each input was held
+                        // twice (decoded bytes + one copy per row) for its whole
+                        // survivor scan; the scan only reads the text.
+                        let raw_docs: Vec<&RawValue> =
                             match serde_json::from_slice(&stored_bytes) {
                                 Ok(d) => d,
                                 Err(e) => {
@@ -14930,6 +17928,30 @@ impl Index {
                     // duplicate copies were filtered by the version map).
                     survivors.sort_unstable_by_key(|(seq, _, _, _, _)| *seq);
 
+                    // #2917: size `merged_json_buf` once for every survivor
+                    // (`[`, the rows, the commas, `]`). Growing it by
+                    // doubling reallocated a 480 MB buffer to 960 MB during
+                    // the drain of a 723 MB vector batch, holding both while
+                    // the survivors were still live, and left a quarter of
+                    // the capacity unused for the whole encode.
+                    let merged_len = survivors
+                        .iter()
+                        .map(|(_, _, raw, _, _)| raw.len())
+                        .sum::<usize>()
+                        .saturating_add(survivors.len())
+                        .saturating_add(1);
+                    if let Err(error) = merged_json_buf
+                        .try_reserve_exact(merged_len.saturating_sub(merged_json_buf.len()))
+                    {
+                        tracing::error!(
+                            bytes = merged_len,
+                            "merge aborted: not enough memory to reserve the merged stored buffer; \
+                             input segments were preserved and the node stayed up: {error}"
+                        );
+                        failed_for_task.fetch_add(1, Ordering::Relaxed);
+                        return None;
+                    }
+
                     // Single sorted stream → all four outputs.  `into_iter`
                     // frees each raw String right after its bytes are copied
                     // into `merged_json_buf`, keeping peak memory ~1× stored.
@@ -15007,7 +18029,16 @@ impl Index {
                                 fts_input_bytes = fts_input_bytes
                                     .saturating_add(crate::ingest_memory::estimated_json_heap(source));
                             }
-                            extract_fts_fields_excluding(source, &excluded_fts_fields_for_task)
+                            let mut fields = extract_fts_fields_excluding(
+                                source,
+                                &excluded_fts_fields_for_task,
+                                &object_paths_for_task,
+                            );
+                            crate::memtable::normalize_fts_field_values(
+                                &mut fields,
+                                &normalizers_for_merge,
+                            );
+                            fields
                         };
                         if let Err(error) =
                             crate::merge_reserve::try_push_merge(&mut fts_input, (id_str, fields, ()))
@@ -15086,10 +18117,26 @@ impl Index {
                         let held = json_bytes
                             .saturating_add(fts_bytes)
                             .saturating_add(merge_reader_bytes);
-                        let extra = crate::merge_budget::merge_write_phase_bytes(
-                            json_bytes,
-                            write_fts_bytes,
-                        );
+                        // #2917: a forcemerge write charges its array/object
+                        // rows at the streamed encode's measured cost and is
+                        // checked against the hard line; a background write
+                        // keeps the #2427 rule.
+                        let extra = if forced_for_task {
+                            let row_text = xerj_storage::stored_codec::stored_json_row_text_bytes(
+                                &merged_json_buf,
+                            )
+                            .unwrap_or(0);
+                            crate::merge_budget::forced_merge_write_phase_bytes(
+                                json_bytes,
+                                row_text,
+                                write_fts_bytes,
+                            )
+                        } else {
+                            crate::merge_budget::merge_write_phase_bytes(
+                                json_bytes,
+                                write_fts_bytes,
+                            )
+                        };
                         if !admit_write(reservation_for_encode.as_mut(), held, extra) {
                             yielded_for_task.fetch_add(1, Ordering::Relaxed);
                             return None;
@@ -15105,7 +18152,12 @@ impl Index {
                     // copies of the batch at once, past the last yield point.
                     let dv_timer = std::time::Instant::now();
                     let dv_columns = match merge_doc_value_sources(&merged_json_buf) {
-                        Ok(sources) => Some(build_doc_value_columns(sources, &dv_skip_for_merge)),
+                        Ok(sources) => Some(build_doc_value_columns(
+                            sources.map(|src| {
+                                src.map(|v| normalizers_for_merge.normalized_top_level(&v).unwrap_or(v))
+                            }),
+                            &dv_skip_for_merge,
+                        )),
                         Err(e) => {
                             tracing::warn!(
                                 "merge: merged stored JSON did not re-parse for doc-values, \
@@ -15574,6 +18626,24 @@ impl Index {
                         self.test_merge_repoint_ready
                             .store(false, Ordering::Release);
                     }
+                    // #3351 — disarm the inputs' orphan recovery BEFORE the
+                    // bracket opens. It is a snapshot save plus a directory
+                    // fsync (three fsyncs) and changes nothing a reader sees;
+                    // inside the bracket it held every search on the index
+                    // for 0.6-1.4 s per merge under write load. A merge that
+                    // stops after this point leaves its inputs snapshot-listed
+                    // and readable, the same handled state as a failed apply.
+                    let disarmed_inputs = match self.store.disarm_merge_inputs(&batch_slice) {
+                        Ok(inputs) => inputs,
+                        Err(e) => {
+                            tracing::warn!("merge: apply_merge failed: {e:?}");
+                            failed_batches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            self.shortcut_count_cache
+                                .retain(|(seg, _), _| seg != merged_meta.id.as_str());
+                            launch_next!();
+                            continue;
+                        }
+                    };
                     // Segment construction is private scratch work. Enter the
                     // collection epoch only for the short authoritative
                     // VersionMap + durable snapshot publication performed by
@@ -15621,21 +18691,21 @@ impl Index {
                         .swap(false, Ordering::AcqRel)
                     {
                         self.store.apply_merge_with_repoints_and_post_publish(
-                            &batch_slice,
+                            disarmed_inputs,
                             merged_meta.clone(),
                             version_repoints,
                             || panic!("injected panic after durable merge publication"),
                         )
                     } else {
                         self.store.apply_merge_with_repoints(
-                            &batch_slice,
+                            disarmed_inputs,
                             merged_meta.clone(),
                             version_repoints,
                         )
                     };
                     #[cfg(not(test))]
                     let apply_result = self.store.apply_merge_with_repoints(
-                        &batch_slice,
+                        disarmed_inputs,
                         merged_meta.clone(),
                         version_repoints,
                     );
@@ -15797,6 +18867,8 @@ impl Index {
             launch_next!();
         }
         let yielded = yielded_batches.load(AtomicOrdering::Relaxed);
+        self.merge_last_pass_yields
+            .store(yielded, AtomicOrdering::Relaxed);
         if yielded > 0 {
             self.merge_batches_deferred
                 .store(true, AtomicOrdering::Relaxed);
@@ -16039,6 +19111,19 @@ impl Index {
             }
             self.merge_check_armed.store(false, AtomicOrdering::SeqCst);
         }
+    }
+
+    /// Undo [`Self::abort_background_tasks`]'s merge stop for an index that
+    /// goes back into service: a delete that could not free the name puts
+    /// the handle back (#206, #3274), and it must keep merging. Arms one
+    /// check so work that arrived while scheduling was stopped is seen.
+    pub fn resume_merge_scheduling(self: &Arc<Self>) {
+        // The aborted check task can no longer disarm itself.
+        self.merge_check_armed
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.merge_scheduling_stopped
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.request_merge_check();
     }
 
     /// Stop this index's background merge scheduling permanently and abort
@@ -16332,20 +19417,53 @@ impl Index {
     /// node before inserting the fresh vector — otherwise the graph would
     /// keep serving the pre-update vector forever.
     async fn index_vectors(&self, doc_id: &str, source: &Value) {
+        if let Some(vector) = self.graph_vector_for(doc_id, source).await {
+            self.hnsw_insert_vector(doc_id, vector).await;
+        }
+    }
+
+    /// [`index_vectors`](Self::index_vectors) for a whole batch (#2427):
+    /// every doc's SQ8 codes and graph field are handled in order exactly as
+    /// the per-doc path does, but the graph inserts go through one
+    /// [`hnsw_insert_vectors`](Self::hnsw_insert_vectors) call, whose
+    /// construction searches run in parallel. A doc id repeated inside the
+    /// batch flushes the inserts collected so far first, so the later
+    /// version still tombstones the earlier one.
+    ///
+    /// Takes a collected `Vec`, not an iterator: a borrowing iterator held
+    /// across the `.await`s makes the future not provably `Send`.
+    async fn index_vectors_batch(&self, docs: Vec<(&str, &Value)>) {
+        let mut pending: Vec<(String, Vec<f32>)> = Vec::new();
+        let mut pending_ids: HashSet<&str> = HashSet::new();
+        for (doc_id, source) in docs {
+            let Some(vector) = self.graph_vector_for(doc_id, source).await else {
+                continue;
+            };
+            if !pending_ids.insert(doc_id) {
+                self.hnsw_insert_vectors(std::mem::take(&mut pending)).await;
+                pending_ids.clear();
+                pending_ids.insert(doc_id);
+            }
+            pending.push((doc_id.to_string(), vector));
+        }
+        self.hnsw_insert_vectors(pending).await;
+    }
+
+    /// SQ8-ingest one doc and return the vector it contributes to the HNSW
+    /// graph (pinning the graph field on the first vector-bearing doc), or
+    /// `None` when it contributes none.
+    async fn graph_vector_for(&self, doc_id: &str, source: &Value) -> Option<Vec<f32>> {
         // #392: SQ8 code stores are maintained for EVERY scalar8 field on
         // every write, independent of the single field the HNSW graph pins.
         self.sq8_ingest(doc_id, source).await;
         let obj = match source.as_object() {
             Some(o) => o,
-            None => return,
+            None => return None,
         };
         let pinned: Option<String> = self.hnsw_field.read().unwrap().clone();
         if let Some(field) = pinned {
             // Enforced path: only the pinned field ever enters the graph.
-            if let Some(vector) = extract_numeric_vector(source, &field) {
-                self.hnsw_insert_vector(doc_id, vector).await;
-            }
-            return;
+            return extract_numeric_vector(source, &field);
         }
 
         // No pinned field yet. Cheap sync pre-screen: bail before any async
@@ -16366,15 +19484,12 @@ impl Index {
                     .unwrap_or(false)
         });
         if !has_candidate {
-            return;
+            return None;
         }
 
         // First vector-bearing doc: decide the field, then pin it under the
         // write lock (re-checking, so concurrent deciders agree on one).
-        let decided = match self.choose_hnsw_field(source).await {
-            Some(f) => f,
-            None => return,
-        };
+        let decided = self.choose_hnsw_field(source).await?;
         let field = {
             let mut fg = self.hnsw_field.write().unwrap();
             match fg.as_ref() {
@@ -16385,9 +19500,7 @@ impl Index {
                 }
             }
         };
-        if let Some(vector) = extract_numeric_vector(source, &field) {
-            self.hnsw_insert_vector(doc_id, vector).await;
-        }
+        extract_numeric_vector(source, &field)
     }
 
     /// Pick the field the HNSW graph will index, given the first
@@ -16426,54 +19539,145 @@ impl Index {
     /// insert error) — the doc then has no `hnsw_id_map` entry, so the
     /// coverage guard keeps the kNN query path on brute force.
     async fn hnsw_insert_vector(&self, doc_id: &str, vector: Vec<f32>) -> bool {
-        let dim = vector.len();
-        if dim == 0 {
-            return false;
+        self.hnsw_insert_vectors(vec![(doc_id.to_string(), vector)])
+            .await
+            .first()
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Insert several docs' vectors (distinct doc ids) into the HNSW graph
+    /// under one write-guard hold, with the per-doc semantics of
+    /// [`hnsw_insert_vector`](Self::hnsw_insert_vector). Returns, per item,
+    /// whether it went in.
+    ///
+    /// #2427: the graph inserts go through [`HnswIndex::insert_batch`] on the
+    /// ingest pool, which runs the construction searches (the
+    /// `ef_construction` beams — ~a quarter of node CPU in the 1 GB gate) in
+    /// parallel and keeps only the link writes serial. Before, each doc's
+    /// whole insert ran serially on one runtime thread under the graph
+    /// write guard, so a vector-bearing bulk was bounded by one core no
+    /// matter how idle the rest of the machine was, and concurrent bulks
+    /// into one index queued behind each other. Inserts now hold the outer
+    /// guard shared, so concurrent batches also plan in parallel.
+    async fn hnsw_insert_vectors(&self, items: Vec<(String, Vec<f32>)>) -> Vec<bool> {
+        let mut inserted = vec![false; items.len()];
+        if items.iter().all(|(_, vector)| vector.is_empty()) {
+            return inserted;
         }
         // UPDATE staleness fix: a doc_id that already has a node must have
         // that node tombstoned before the fresh vector goes in (fresh
         // node_id; the old node is never unmarked).
-        let old_node: Option<u64> = self.hnsw_id_map.read().await.get(doc_id).copied();
-        if old_node.is_none() {
-            // Item 8: a new vector-bearing doc-id. Counted on ATTEMPT (here),
-            // not on success below: if the insert then fails (dim mismatch /
-            // graph error), `id_map.len()` stays behind `vector_doc_count`,
-            // which holds the coverage gate on brute force — the safe
-            // direction (a doc that isn't in the graph must not be answered
-            // from it). An update (old_node.is_some()) is already counted.
-            self.vector_doc_count.fetch_add(1, Ordering::Relaxed);
-        }
-        let node_id = self.hnsw_next_id.fetch_add(1, Ordering::Relaxed);
-        {
-            let mut hnsw_guard = self.hnsw.write().await;
-            if hnsw_guard.is_none() {
-                let params = HnswParams::new(dim, DistanceMetric::Cosine);
-                *hnsw_guard = Some(HnswIndex::new(params));
+        let old_nodes: Vec<Option<u64>> = {
+            let id_map = self.hnsw_id_map.read().await;
+            items
+                .iter()
+                .map(|(doc_id, _)| id_map.get(doc_id.as_str()).copied())
+                .collect()
+        };
+        let mut node_ids = Vec::with_capacity(items.len());
+        for ((_, vector), old_node) in items.iter().zip(&old_nodes) {
+            if vector.is_empty() {
+                node_ids.push(None);
+                continue;
             }
-            if let Some(ref hnsw) = *hnsw_guard {
-                if hnsw.params().dim != dim {
-                    // Mismatched dimension — skip (no id_map entry → the
-                    // coverage guard keeps queries on brute force).
-                    return false;
+            if old_node.is_none() {
+                // Item 8: a new vector-bearing doc-id. Counted on ATTEMPT
+                // (here), not on success below: if the insert then fails (dim
+                // mismatch / graph error), `id_map.len()` stays behind
+                // `vector_doc_count`, which holds the coverage gate on brute
+                // force — the safe direction (a doc that isn't in the graph
+                // must not be answered from it). An update (old_node.is_some())
+                // is already counted.
+                self.vector_doc_count.fetch_add(1, Ordering::Relaxed);
+            }
+            node_ids.push(Some(self.hnsw_next_id.fetch_add(1, Ordering::Relaxed)));
+        }
+        let mut items = items;
+        {
+            // Inserts share the outer guard (#2427): `HnswIndex` serializes
+            // its own link writes under its inner lock, so concurrent batches
+            // only overlap in the read-only construction searches. The
+            // exclusive guard is taken once, to create the graph. Save and
+            // the ANN query paths stay fail-closed against a concurrent
+            // insert through the publication guard every vector write holds
+            // (`hnsw_publications_in_flight` / `hnsw_publication_generation`),
+            // not through this lock.
+            let hnsw_guard = {
+                let read = self.hnsw.read().await;
+                if read.is_some() {
+                    read
+                } else {
+                    drop(read);
+                    let mut write = self.hnsw.write().await;
+                    if write.is_none() {
+                        let dim = items
+                            .iter()
+                            .map(|(_, vector)| vector.len())
+                            .find(|&dim| dim > 0)
+                            .unwrap_or(0);
+                        let params = HnswParams::new(dim, DistanceMetric::Cosine);
+                        *write = Some(HnswIndex::new(params));
+                    }
+                    write.downgrade()
                 }
-                if let Some(old) = old_node {
+            };
+            let Some(ref hnsw) = *hnsw_guard else {
+                return inserted;
+            };
+            let dim = hnsw.params().dim;
+            let mut batch = Vec::with_capacity(items.len());
+            for (i, (_, vector)) in items.iter_mut().enumerate() {
+                // Mismatched dimension — skip (no id_map entry → the coverage
+                // guard keeps queries on brute force).
+                let Some(node_id) = node_ids[i] else { continue };
+                if vector.len() != dim {
+                    continue;
+                }
+                if let Some(old) = old_nodes[i] {
                     hnsw.mark_deleted(old);
                 }
-                if let Err(e) = hnsw.insert(node_id, vector) {
-                    warn!(doc_id, error = %e, "HNSW insert failed");
-                    return false;
+                batch.push((node_id, std::mem::take(vector)));
+                inserted[i] = true;
+            }
+            if !batch.is_empty() {
+                let result = crate::ingest_pool().install(|| hnsw.insert_batch(batch));
+                self.hnsw_heap_bytes
+                    .store(hnsw.heap_bytes(), Ordering::Relaxed);
+                if let Err(e) = result {
+                    // Unreachable after the dim filter above; fail safe by
+                    // leaving every item of the batch out of the id maps.
+                    warn!(error = %e, "HNSW batch insert failed");
+                    return vec![false; items.len()];
                 }
             }
         }
         // Update id maps.
         let mut id_map = self.hnsw_id_map.write().await;
         let mut id_rev = self.hnsw_id_rev.write().await;
-        if let Some(old) = old_node {
-            id_rev.remove(&old);
+        for (i, (doc_id, _)) in items.iter().enumerate() {
+            if !inserted[i] {
+                continue;
+            }
+            let node_id = node_ids[i].expect("inserted items have a node id");
+            if let Some(old) = old_nodes[i] {
+                id_rev.remove(&old);
+            }
+            // A re-index keeps the map's existing key and points the reverse
+            // entry at that same allocation; only a new doc allocates one.
+            let key: HnswDocId = match id_map.get_key_value(doc_id.as_str()) {
+                Some((existing, _)) => Arc::clone(existing),
+                None => Arc::from(doc_id.as_str()),
+            };
+            if id_map.insert(Arc::clone(&key), node_id).is_none() {
+                self.hnsw_id_key_bytes
+                    .fetch_add(hnsw_id_key_cost(doc_id), Ordering::Relaxed);
+            }
+            id_rev.insert(node_id, key);
         }
-        id_map.insert(doc_id.to_string(), node_id);
-        id_rev.insert(node_id, doc_id.to_string());
-        true
+        self.hnsw_id_table_bytes
+            .store(hnsw_id_table_bytes(&id_map, &id_rev), Ordering::Relaxed);
+        inserted
     }
 
     // ── SQ8 ingest-time code stores (#392) ──────────────────────────────
@@ -16796,25 +20000,71 @@ impl Index {
     /// Perform KNN search over the HNSW index.
     ///
     /// Returns the top-`k` (doc_id, distance) pairs.
+    ///
+    /// The graph orders candidates by half-precision distances (#2427), so
+    /// the candidates that could be in the exact top-`k` are rescored
+    /// against the stored source vectors before truncating. If any of them
+    /// has no readable source yet, the answer keeps the graph order.
     pub async fn knn_search(&self, query_vector: &[f32], k: usize) -> Vec<(String, f32)> {
-        let hnsw_guard = self.hnsw.read().await;
-        let hnsw = match hnsw_guard.as_ref() {
-            Some(h) => h,
-            None => return vec![],
-        };
-        let ef = (k * 2).max(64);
-        let results = match hnsw.search(query_vector, k, ef) {
-            Ok(r) => r,
-            Err(e) => {
-                warn!(error = %e, "HNSW search failed");
-                return vec![];
+        // Hold the graph guard only for the beam search (see the lock
+        // discipline note in the ANN query path).
+        let (results, metric) = {
+            let hnsw_guard = self.hnsw.read().await;
+            let hnsw = match hnsw_guard.as_ref() {
+                Some(h) => h,
+                None => return vec![],
+            };
+            let ef = (k * 2).max(64);
+            match hnsw.search_rescore_candidates(query_vector, k, ef) {
+                Ok(r) => (r, hnsw.params().metric),
+                Err(e) => {
+                    warn!(error = %e, "HNSW search failed");
+                    return vec![];
+                }
             }
         };
-        let id_rev = self.hnsw_id_rev.read().await;
-        results
-            .into_iter()
-            .filter_map(|(node_id, dist)| id_rev.get(&node_id).map(|doc_id| (doc_id.clone(), dist)))
-            .collect()
+        let mut mapped: Vec<(String, f32)> = {
+            let id_rev = self.hnsw_id_rev.read().await;
+            results
+                .into_iter()
+                .filter_map(|(node_id, dist)| {
+                    id_rev
+                        .get(&node_id)
+                        .map(|doc_id| (doc_id.to_string(), dist))
+                })
+                .collect()
+        };
+        if mapped.len() <= k {
+            return mapped;
+        }
+        let Some(field) = self.hnsw_field.read().unwrap().clone() else {
+            mapped.truncate(k);
+            return mapped;
+        };
+        let mut rescored = Vec::with_capacity(mapped.len());
+        for (doc_id, _) in &mapped {
+            let exact = match self.get_document_uncounted(doc_id).await {
+                Ok(Some(source)) => extract_numeric_vector(&source, &field)
+                    .filter(|vector| vector.len() == query_vector.len())
+                    .map(|vector| exact_hnsw_distance(metric, query_vector, &vector)),
+                _ => None,
+            };
+            match exact {
+                Some(exact) => rescored.push((doc_id.clone(), exact)),
+                // A candidate whose source is not readable (not yet
+                // visible to GET) cannot be rescored. Mixing graph and
+                // exact distances would compare different frames, so keep
+                // the graph order for the whole answer.
+                None => {
+                    mapped.truncate(k);
+                    return mapped;
+                }
+            }
+        }
+        // Stable: exact ties keep graph order.
+        rescored.sort_by(|a, b| a.1.total_cmp(&b.1));
+        rescored.truncate(k);
+        rescored
     }
 
     /// Spawn the background stale-HNSW heal (RC4 W2 item 17) if the loaded
@@ -17043,12 +20293,12 @@ impl Index {
 
             // Prune graphed docs that are no longer live — WAL-tail deletes
             // the flush-time id_map still carries.
-            let prune_candidates: Vec<(String, u64)> = {
+            let prune_candidates: Vec<(HnswDocId, u64)> = {
                 let id_map = self.hnsw_id_map.read().await;
                 id_map
                     .iter()
-                    .filter(|(doc_id, _)| !seen.contains(*doc_id))
-                    .map(|(doc_id, node)| (doc_id.clone(), *node))
+                    .filter(|(doc_id, _)| !seen.contains(doc_id.as_ref()))
+                    .map(|(doc_id, node)| (Arc::clone(doc_id), *node))
                     .collect()
             };
             let mut pruned = 0u64;
@@ -17068,10 +20318,13 @@ impl Index {
                     // a concurrent re-index replaces the mapping and must
                     // keep its fresh node.
                     let mut id_map = self.hnsw_id_map.write().await;
-                    if id_map.get(&doc_id) != Some(&node_id) {
+                    if id_map.get(doc_id.as_ref()) != Some(&node_id) {
                         continue;
                     }
-                    id_map.remove(&doc_id);
+                    if id_map.remove(doc_id.as_ref()).is_some() {
+                        self.hnsw_id_key_bytes
+                            .fetch_sub(hnsw_id_key_cost(&doc_id), Ordering::Relaxed);
+                    }
                 }
                 self.hnsw_id_rev.write().await.remove(&node_id);
                 if let Some(h) = self.hnsw.read().await.as_ref() {
@@ -17117,6 +20370,53 @@ impl Index {
             );
         }
         Ok(false)
+    }
+
+    /// Rebuild the HNSW graph without its dead nodes once they are at least
+    /// as many as the live ones (#2796).
+    ///
+    /// Every overwrite or delete of a graphed doc tombstones its node, and
+    /// nothing else ever removed one: re-indexing the same 1,000 ids 20
+    /// times left a 87.7 MB `graph.bin` for 1,000 live vectors, and the
+    /// dead nodes' vectors and edges stayed in RSS as well. Rebuilding when
+    /// dead >= live keeps the graph within about twice its live size and
+    /// costs at most one extra insert per overwrite, amortised. The rebuild
+    /// runs on the deprioritised background pool while searches and inserts
+    /// keep using the old graph (`HnswIndex::compact`).
+    async fn maybe_compact_hnsw(&self) {
+        let hnsw = Arc::clone(&self.hnsw);
+        let heap_bytes = Arc::clone(&self.hnsw_heap_bytes);
+        let outcome = tokio::task::spawn_blocking(move || {
+            let guard = hnsw.blocking_read();
+            let graph = guard.as_ref()?;
+            let (live, dead) = graph.live_and_dead_counts();
+            if !hnsw_compaction_due(live, dead) {
+                return None;
+            }
+            let result = crate::background_pool().install(|| graph.compact());
+            heap_bytes.store(graph.heap_bytes(), Ordering::Relaxed);
+            Some(result)
+        })
+        .await;
+        match outcome {
+            Ok(Some(Ok(Some(stats)))) => info!(
+                index = self.name.as_str(),
+                nodes_before = stats.nodes_before,
+                nodes_after = stats.nodes_after,
+                "HNSW graph compacted"
+            ),
+            Ok(Some(Ok(None))) => debug!(
+                index = self.name.as_str(),
+                "HNSW compaction skipped: concurrent compaction or writes outpaced it"
+            ),
+            Ok(Some(Err(error))) => {
+                warn!(index = self.name.as_str(), %error, "HNSW compaction failed")
+            }
+            Err(error) => {
+                warn!(index = self.name.as_str(), %error, "HNSW compaction task failed")
+            }
+            Ok(None) => {}
+        }
     }
 
     /// True when `doc_id` has a graph node whose stored vector bit-matches
@@ -17204,6 +20504,9 @@ impl Index {
     ///   * `vector_doc_count >= HNSW_MIN_DOCS` — small vector sets (every
     ///     ES-YAML vector test is ≤ a few hundred docs) keep today's
     ///     byte-identical exact path;
+    ///   * the stored vectors exceed the exact-scan budget (#3006,
+    ///     [`knn_prefers_exact_scan`]): below it the exact scan is the faster
+    ///     executor and its recall is exact;
     ///   * coverage: `hnsw_id_map.len() == vector_doc_count` (item 8), i.e.
     ///     every doc that CARRIES the pinned vector field has a graph entry.
     ///     Docs lacking the field are not vector docs and belong in neither
@@ -17280,6 +20583,16 @@ impl Index {
         if vector_doc_count < HNSW_MIN_DOCS {
             return None;
         }
+        // #3006: a small vector set is cheaper to scan exactly than to search
+        // through the graph and then hydrate every candidate for the rescore,
+        // and the exact scan's answer has exact recall.
+        if knn_prefers_exact_scan(
+            vector_doc_count,
+            query_vec.len(),
+            self.knn_exact_scan_max_bytes.load(Ordering::Relaxed),
+        ) {
+            return None;
+        }
         if self.hnsw_id_map.read().await.len() as u64 != vector_doc_count {
             return None;
         }
@@ -17292,11 +20605,11 @@ impl Index {
             .max(HNSW_EF_FLOOR);
 
         // LOCK DISCIPLINE: hold the graph read guard only for the sync
-        // sub-ms beam search and copy the results out — index_vectors takes
-        // `hnsw.write().await` per ingested doc, so holding this guard
-        // across the doc-fetch awaits below would head-of-line-block vector
-        // ingest (and, via writer preference, subsequent readers): exactly
-        // the mixed-read-under-write failure class.
+        // sub-ms beam search and copy the results out — graph creation and
+        // snapshot load take `hnsw.write().await`, so holding this guard
+        // across the doc-fetch awaits below would head-of-line-block them
+        // (and, via writer preference, every later reader and vector
+        // insert): exactly the mixed-read-under-write failure class.
         let raw: Vec<(u64, f32)> = {
             let hnsw_guard = self.hnsw.read().await;
             let hnsw = hnsw_guard.as_ref()?;
@@ -17304,7 +20617,7 @@ impl Index {
             if params.metric != DistanceMetric::Cosine || params.dim != query_vec.len() {
                 return None;
             }
-            match hnsw.search(query_vec, k, ef) {
+            match hnsw.search_rescore_candidates(query_vec, k, ef) {
                 Ok(r) => r,
                 Err(_) => return None,
             }
@@ -17321,11 +20634,11 @@ impl Index {
         // race can briefly leave two live nodes for one doc.
         let doc_ids: Vec<String> = {
             let id_rev = self.hnsw_id_rev.read().await;
-            let mut seen: HashSet<&str> = HashSet::with_capacity(raw.len());
+            let mut seen: HashSet<&HnswDocId> = HashSet::with_capacity(raw.len());
             raw.iter()
                 .filter_map(|(node_id, _)| id_rev.get(node_id))
-                .filter(|doc_id| seen.insert(doc_id.as_str()))
-                .cloned()
+                .filter(|doc_id| seen.insert(*doc_id))
+                .map(|doc_id| doc_id.to_string())
                 .collect()
         };
 
@@ -17835,6 +21148,8 @@ impl Index {
         let store = Arc::clone(&self.store);
         let load_segment_id = segment_id.to_string();
         let vector_field = field.to_string();
+        let admission = self.read_admission();
+        let hydration = Arc::clone(&admission.hydration);
         let built = Self::on_background_pool(move || {
             let _permit = permit;
             let reader = store.open_segment_arc(&load_segment_id).ok()?;
@@ -17860,6 +21175,20 @@ impl Index {
             {
                 return None;
             }
+            // #2427: reserve the column before copying the projection into
+            // it. A refusal (the parent breaker) answers `Unavailable`: the
+            // caller's stored-document load then meets the same breaker and
+            // reports the 429.
+            let dims = projection
+                .vectors
+                .iter()
+                .flatten()
+                .map(Vec::len)
+                .next()
+                .unwrap_or(0);
+            let read_permit = admission
+                .admit(vector_column_estimate(rows, dims), "vector_column")
+                .ok()?;
             let mut builder = ColumnBuilder::new(&vector_field, ColumnMode::BestPassage);
             for row in 0..rows {
                 builder.push_projected(
@@ -17872,24 +21201,26 @@ impl Index {
                         .and_then(|chunks| chunks[row].as_deref()),
                 );
             }
-            Some(Some(builder.finish()))
+            Some(Some((builder.finish(), read_permit)))
         })
         .await;
-        let column = match built {
-            Some(Some(column)) => column,
+        let (column, read_permit) = match built {
+            Some(Some(built)) => built,
             Some(None) => return ProjectedColumn::NoStoredSection,
             None => return ProjectedColumn::Unavailable,
         };
         let bytes = column
             .retained_bytes()
             .saturating_add(column_key.len() as u64);
-        ProjectedColumn::Built(self.publish_current(
+        ProjectedColumn::Built(self.publish_current_permitted(
             &self.vector_column_cache,
             segment_id,
             column_key,
             SegmentCacheCategory::VectorColumn,
             bytes,
             column,
+            &hydration,
+            read_permit,
         ))
     }
 
@@ -17966,9 +21297,18 @@ impl Index {
     /// answered it from its winning rows (#2422/#2423). Later queries with
     /// other winners then read the warm cache instead of each paying a
     /// projected decode, and the query that found the segment cold no longer
-    /// waits for the whole-section decompress. One warm per segment at a
-    /// time; `stored_slices_for` keeps its single-flight, budget and
-    /// retirement rules.
+    /// waits for the whole-section decompress. `stored_slices_for` keeps its
+    /// single-flight, budget and retirement rules.
+    ///
+    /// #2427: at most ONE warm per index runs at a time, and a warm whose
+    /// decoded section cannot fit the hydration budget is not started. Each
+    /// warm is a full stored-section decompress plus brace walk; a cold query
+    /// over a many-segment index used to spawn one per segment at once (54 on
+    /// the 1 GB gate's pg-docs), which drove the node from ~1 GB to ~4.7 GB
+    /// anon RSS *after* the query returned, against a 3 GiB cap, and most of
+    /// the decoded sections were then refused by the budget at publish and
+    /// thrown away. A skipped warm costs nothing: the query that triggered it
+    /// already has its rows, and a later cold visit schedules it again.
     fn schedule_cold_stored_warm(&self, segment_id: &str, doc_count: u64) {
         let Some(index) = self.self_ref.get().and_then(std::sync::Weak::upgrade) else {
             return;
@@ -17986,12 +21326,46 @@ impl Index {
         {
             return;
         }
+        if self
+            .cold_stored_warm_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            self.cold_stored_warms.remove(segment_id);
+            self.cold_stored_warms_skipped
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         let segment_id = segment_id.to_string();
         runtime.spawn_blocking(move || {
-            if !index.stored_slices_cache.contains_key(segment_id.as_str()) {
+            #[cfg(test)]
+            {
+                let live = index.cold_stored_warm_live.fetch_add(1, Ordering::AcqRel) + 1;
+                index
+                    .cold_stored_warm_peak
+                    .fetch_max(live, Ordering::AcqRel);
+            }
+            // #2427/#1122: a warm exists to leave the slices cached. When the
+            // hydration budget has no room for them the cache would refuse
+            // the result, so the warm would only decompress a whole stored
+            // section to drop it — on every cold query, the transient spike
+            // that kept a search-only node above the breaker watermark.
+            let fits = index
+                .stored_slices_bound_for(&segment_id, doc_count)
+                .is_some_and(|bound| index.segment_hydration_budget.has_headroom(bound));
+            if !fits {
+                index
+                    .cold_stored_warms_skipped
+                    .fetch_add(1, Ordering::Relaxed);
+            } else if !index.stored_slices_cache.contains_key(segment_id.as_str()) {
                 let _ = index.stored_slices_for(&segment_id, doc_count);
             }
             index.cold_stored_warms.remove(segment_id.as_str());
+            #[cfg(test)]
+            index.cold_stored_warm_live.fetch_sub(1, Ordering::AcqRel);
+            index
+                .cold_stored_warm_running
+                .store(false, Ordering::Release);
         });
     }
 
@@ -18224,6 +21598,203 @@ impl Index {
         out
     }
 
+    /// #3018: fill the `_source` of the hybrid page hits a deferred leg left
+    /// `Null`, reading only those documents.
+    ///
+    /// Each one is read as the version the leg scored. The leg recorded the
+    /// hit's `seq_no` from the version-map entry it checked the scored copy
+    /// against, and a `seq_no` names exactly one write of the document. So
+    /// the entry is read again here: when it is live and still carries that
+    /// `seq_no`, the segment it names holds that very write (segments are
+    /// immutable; a flush or merge repoints a document without changing its
+    /// `seq_no`), and its row there is the document the leg scored. The row
+    /// is read from the segment's cached offset index when it is resident —
+    /// one JSON parse per page hit, the FTS walk's warm read — and
+    /// row-selectively otherwise (the cold FTS page read, #2422/#2423).
+    ///
+    /// `None` hands the request back to the undeferred pass: a hit without a
+    /// `seq_no`, a document deleted or rewritten since it was scored, one
+    /// that now lives in the memtable, or a segment that can no longer be
+    /// read (a merge retired it). Hits that already carry a source (memtable
+    /// documents, stored-scan hits) are kept as they are.
+    fn hydrate_deferred_hybrid_page(&self, mut page: Vec<Hit>) -> Option<Vec<Hit>> {
+        // segment -> (doc count, [(page slot, row)])
+        let mut by_segment: HashMap<Arc<str>, Vec<(usize, u32)>> = HashMap::new();
+        let mut wanted: Vec<usize> = Vec::new();
+        for (slot, hit) in page.iter().enumerate() {
+            if hit.source.is_null() {
+                wanted.push(slot);
+            }
+        }
+        if wanted.is_empty() {
+            return Some(page);
+        }
+        let snap = self.store.snapshot();
+        let mut doc_counts: HashMap<Arc<str>, u64> = HashMap::new();
+        for slot in wanted {
+            let hit = &page[slot];
+            let seq_no = hit.seq_no?;
+            let entry = self.store.version_map.get(&hit.id)?;
+            if entry.deleted || entry.seq_no.saturating_sub(1) != seq_no {
+                return None;
+            }
+            let segment = Arc::clone(&entry.segment_id);
+            drop(entry);
+            if &*segment == xerj_storage::version_map::IN_MEMORY_SEGMENT_ID {
+                return None;
+            }
+            let doc_count = match doc_counts.get(&segment) {
+                Some(&count) => count,
+                None => {
+                    // Same resolution as GET: the snapshot, else the segment
+                    // header (a merged segment between repoint and publish).
+                    let count = match snap.segments.iter().find(|m| m.id.as_str() == &*segment) {
+                        Some(meta) => meta.doc_count,
+                        None => {
+                            self.store
+                                .open_segment_arc(&segment)
+                                .ok()?
+                                .header()
+                                .doc_count
+                        }
+                    };
+                    doc_counts.insert(Arc::clone(&segment), count);
+                    count
+                }
+            };
+            let position = *self.id_pos_map_for(&segment, doc_count)?.get(&hit.id)?;
+            by_segment
+                .entry(segment)
+                .or_default()
+                .push((slot, position));
+        }
+        drop(snap);
+        for (segment, rows) in by_segment {
+            let doc_count = doc_counts.get(&segment).copied().unwrap_or(0);
+            let warm = self
+                .stored_slices_cache
+                .get(&*segment)
+                .map(|entry| Arc::clone(entry.value()));
+            let positions: Vec<u32> = rows.iter().map(|&(_, position)| position).collect();
+            let cold = match warm {
+                Some(_) => None,
+                None => self.hydrate_fts_rows_cold(&segment, &positions, None),
+            };
+            // A section the row decoder cannot address (the LZ4 layout of a
+            // small segment, a legacy wrapper) is read through its offset
+            // index, as the undeferred legs would have read it.
+            let warm = match (&warm, &cold) {
+                (None, None) => Some(self.stored_slices_for(&segment, doc_count)?),
+                _ => warm,
+            };
+            match warm {
+                Some(slices) => {
+                    for (slot, position) in rows {
+                        let &(start, end) = slices.offsets.get(position as usize)?;
+                        let slice = slices.bytes.get(start as usize..end as usize)?;
+                        // serde_json, not simd_json: see ffd49ac.
+                        let mut doc = serde_json::from_slice::<Value>(slice).ok()?;
+                        if doc.get("_id").and_then(Value::as_str) != Some(page[slot].id.as_str()) {
+                            return None;
+                        }
+                        page[slot].source = doc
+                            .get_mut("_source")
+                            .map(Value::take)
+                            .unwrap_or(Value::Null);
+                    }
+                }
+                None => {
+                    let mut docs = cold?;
+                    for (slot, position) in rows {
+                        let mut doc = docs.remove(&position)?;
+                        if doc.get("_id").and_then(Value::as_str) != Some(page[slot].id.as_str()) {
+                            return None;
+                        }
+                        page[slot].source = doc
+                            .get_mut("_source")
+                            .map(Value::take)
+                            .unwrap_or(Value::Null);
+                    }
+                    self.schedule_cold_stored_warm(&segment, doc_count);
+                }
+            }
+        }
+        Some(page)
+    }
+
+    /// Stored documents (`{"_id", "_source", …}`) at `positions` of one
+    /// segment, keyed by position, for the columnar executors' page
+    /// hydration (`scored_columnar`, `function_score_columnar`).
+    ///
+    /// Those executors pick their winners from doc-values columns and used to
+    /// call [`Self::stored_slices_for`] once PER WINNER. When the hydration
+    /// budget has no room for the segment, that build is transient — decoded,
+    /// used for one row, dropped — so a `size: 256` page decoded the whole
+    /// stored section of its segment 256 times. On a 504k-doc autoindex index
+    /// (929 MB, 138k-doc segments) an uncached `match_all` `size: 256` took
+    /// 38 s at load ~36 and 820 s at load 45-112, and the zero-hit
+    /// `unknown_value` hint runs exactly that request (#3470).
+    ///
+    /// Read order, the same as [`Self::hydrate_deferred_hybrid_page`]: the
+    /// warm offset index when resident (one JSON parse per row), else only
+    /// the wanted rows of a columnar section (the cold FTS page read,
+    /// #2422/#2423), else one offset-index build for the whole group. `None`
+    /// when a row cannot be read; the callers then bail to the brute path, as
+    /// a failed per-row read did before.
+    fn segment_docs_at(
+        &self,
+        seg_id: &str,
+        doc_count: u64,
+        positions: &[u32],
+    ) -> Option<HashMap<u32, Value>> {
+        let from_slices = |slices: &StoredSlices| -> Option<HashMap<u32, Value>> {
+            let mut docs = HashMap::with_capacity(positions.len());
+            for &pos in positions {
+                let &(start, end) = slices.offsets.get(pos as usize)?;
+                let slice = slices.bytes.get(start as usize..end as usize)?;
+                // serde_json, not simd_json: see ffd49ac.
+                docs.insert(pos, serde_json::from_slice::<Value>(slice).ok()?);
+            }
+            Some(docs)
+        };
+        let warm = self
+            .stored_slices_cache
+            .get(seg_id)
+            .map(|entry| Arc::clone(entry.value()));
+        if let Some(slices) = warm {
+            return from_slices(slices.value());
+        }
+        if let Some(rows) = self.hydrate_fts_rows_cold(seg_id, positions, None) {
+            self.schedule_cold_stored_warm(seg_id, doc_count);
+            return Some(rows);
+        }
+        let slices = self.stored_slices_for(seg_id, doc_count)?;
+        from_slices(slices.value())
+    }
+
+    /// [`Self::segment_docs_at`] for every segment a columnar page touches:
+    /// `rows` are `(segment index, row)` pairs into `segments`. Each segment
+    /// is read once, however many winners it holds.
+    fn columnar_page_docs(
+        &self,
+        segments: &[xerj_storage::segment::SegmentMeta],
+        rows: impl IntoIterator<Item = (u32, u32)>,
+    ) -> Option<HashMap<(u32, u32), Value>> {
+        let mut by_segment: HashMap<u32, Vec<u32>> = HashMap::new();
+        for (si, row) in rows {
+            by_segment.entry(si).or_default().push(row);
+        }
+        let mut out = HashMap::new();
+        for (si, positions) in by_segment {
+            let meta = segments.get(si as usize)?;
+            let docs = self.segment_docs_at(meta.id.as_str(), meta.doc_count, &positions)?;
+            for (row, doc) in docs {
+                out.insert((si, row), doc);
+            }
+        }
+        Some(out)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn run_knn_brute_force_with_deadline(
         &self,
@@ -18237,45 +21808,76 @@ impl Index {
         boost: Option<f32>,
         min_similarity: Option<f32>,
     ) -> Result<SearchResult> {
-        // #1091: an unfiltered scan first ranks from vector columns alone and
-        // hydrates only the winners. It hands the request back (`None`) when a
-        // winner's segment can no longer be read — a merge retired it between
-        // scoring and hydration — and the scan below then answers from the
-        // stored documents, exactly as it always did.
-        if filter.is_none() {
-            if let Some(result) = self
+        // #2473: the scan brackets its capture (#1220) and answers a straddling
+        // publication with the typed recapture signal `search()`'s admission
+        // loop handles (#1013). This entry point has no such loop, and the
+        // signal is deliberately opaque to callers — `CollectionCaptureCrossedPublication`
+        // and `is_collection_capture_retry` are both private — so the only
+        // documented failure of `run_knn_brute_force` under a concurrent flush
+        // or merge was an unactionable `Fts(collection capture crossed a
+        // publication)`. That is the intermittent failure in #2473, where the
+        // exact-scan test fails 7 runs in 10 inside its group and passes alone:
+        // a background flush straddles the capture, nothing in the test can
+        // recognise the signal, and the run dies. Wait the bracket out here,
+        // bounded by the request deadline, exactly as `search()` does.
+        loop {
+            // #1091: an unfiltered scan first ranks from vector columns alone
+            // and hydrates only the winners. It hands the request back (`None`)
+            // when a winner's segment can no longer be read — a merge retired
+            // it between scoring and hydration — and the scan below then
+            // answers from the stored documents, exactly as it always did.
+            if filter.is_none() {
+                match self
+                    .run_knn_exact_scan(
+                        request,
+                        deadline,
+                        field,
+                        query_vec,
+                        k,
+                        None,
+                        similarity,
+                        boost,
+                        min_similarity,
+                        true,
+                    )
+                    .await
+                {
+                    Ok(Some(result)) => return Ok(result),
+                    Ok(None) => {}
+                    Err(e) if is_collection_capture_retry(&e) => {
+                        if !wait_out_crossed_capture(deadline).await {
+                            return Err(e);
+                        }
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            let result = match self
                 .run_knn_exact_scan(
                     request,
                     deadline,
                     field,
                     query_vec,
                     k,
-                    None,
+                    filter.clone(),
                     similarity,
                     boost,
                     min_similarity,
-                    true,
+                    false,
                 )
-                .await?
+                .await
             {
-                return Ok(result);
-            }
+                Err(e) if is_collection_capture_retry(&e) => {
+                    if !wait_out_crossed_capture(deadline).await {
+                        return Err(e);
+                    }
+                    continue;
+                }
+                other => other?,
+            };
+            return Ok(result.expect("a scan over stored documents always answers"));
         }
-        let result = self
-            .run_knn_exact_scan(
-                request,
-                deadline,
-                field,
-                query_vec,
-                k,
-                filter,
-                similarity,
-                boost,
-                min_similarity,
-                false,
-            )
-            .await?;
-        Ok(result.expect("a scan over stored documents always answers"))
     }
 
     /// The exact kNN scan. With `columns_only` (honoured only unfiltered and
@@ -18528,12 +22130,15 @@ impl Index {
             }
             let docs_arc = match tokio::time::timeout_at(
                 tokio::time::Instant::from_std(deadline),
-                self.stored_values_for_async(&meta.id),
+                self.stored_values_for_async_checked(&meta.id),
             )
             .await
             {
-                Ok(Some(a)) => a,
-                Ok(None) => continue,
+                Ok(Ok(Some(a))) => a,
+                Ok(Ok(None)) => continue,
+                // #2427: the parent breaker refused the cold decode — a 429,
+                // not a segment silently missing from the answer.
+                Ok(Err(refused)) => return Err(refused),
                 Err(_) => {
                     timed_out = true;
                     break;
@@ -18546,6 +22151,17 @@ impl Index {
             let mut builder = cached_column
                 .is_none()
                 .then(|| ColumnBuilder::new(field, column_mode));
+            // #2427: a column the cache cannot keep is a per-query transient
+            // as large as the segment's vectors. Reserve it before building
+            // (a 429 if it would carry the process past its hard limit).
+            let admission = self.read_admission();
+            let mut column_permit = match builder.as_ref() {
+                Some(_) => admission.admit_on_runtime(
+                    vector_column_estimate(docs_arc.len(), query_vec.len()),
+                    "vector_column",
+                )?,
+                None => None,
+            };
             let view = segment_views.len();
             let mut segment_complete = true;
             // Cache-backed iteration: stored_values_for() handles the
@@ -18581,24 +22197,37 @@ impl Index {
                 (Some(column), _) => column,
                 // A column abandoned at the deadline covers a prefix of the
                 // segment. It serves this request's partial answer and is
-                // dropped — only a complete column is ever published.
+                // dropped — only a complete column is ever published. It is
+                // transient even when the cache had room, so it always holds
+                // a read reservation (#2427).
                 (None, Some(builder)) if !segment_complete => {
-                    CacheResident::uncached(builder.finish())
+                    let column = builder.finish();
+                    let bytes = column.retained_bytes();
+                    let permit = match column_permit.take() {
+                        Some(mut permit) => {
+                            permit.true_up(bytes);
+                            permit
+                        }
+                        None => admission.read_budget.reserve_built(bytes),
+                    };
+                    CacheResident::uncached_with_permit(column, Some(permit))
                 }
                 (None, Some(builder)) => {
                     let column = builder.finish();
                     let bytes = column
                         .retained_bytes()
                         .saturating_add(column_key.len() as u64);
-                    // Over budget this comes back uncached: the next query
-                    // derives it again, which is what every query did before.
-                    self.publish_current(
+                    // Over budget this comes back uncached, holding its read
+                    // reservation: the next query derives it again.
+                    self.publish_current_permitted(
                         &self.vector_column_cache,
                         &meta.id,
                         column_key,
                         SegmentCacheCategory::VectorColumn,
                         bytes,
                         column,
+                        &admission.hydration,
+                        column_permit.take(),
                     )
                 }
                 (None, None) => unreachable!("a builder exists whenever the column is not cached"),
@@ -18850,12 +22479,44 @@ impl Index {
         // shared stored values, so a query pays for `k` sources, not for the
         // corpus.
         rank_knn_pool(&mut scored, k, |entry| entry.1);
+        // #3006: put the capped pool in page order BEFORE hydrating, from ids
+        // alone (#3017's `score, seq_no, _id` key needs no source), so only
+        // the documents the response returns are hydrated. A `k: 300` request
+        // for a 10-hit page used to decode and clone 300 sources — every one
+        // carrying its stored vector — and keep 10. Aggregations read every
+        // neighbour's source, so with `aggs` the whole pool is still hydrated.
+        let mut ordered: Vec<(String, f32, Value, Option<u32>)> = scored
+            .iter()
+            .map(|&(candidate, score, ordinal)| {
+                let id = candidates[candidate].id(&mem_docs, &segment_views);
+                (id, score, Value::from(candidate as u64), ordinal)
+            })
+            .collect();
+        order_knn_pool_page_order(self, &mut ordered);
+        let page = if request.aggs.is_some() {
+            0..ordered.len()
+        } else if request.size == 0 {
+            0..0
+        } else {
+            let start = request.from.min(ordered.len());
+            start..request.from.saturating_add(request.size).min(ordered.len())
+        };
+        let candidate_of = |entry: &(String, f32, Value, Option<u32>)| {
+            entry.2.as_u64().expect("candidate index") as usize
+        };
+        // #3018: a hybrid leg leaves a column-scanned winner unhydrated: the
+        // hybrid executor reads the fused page alone. Aggregations read every
+        // neighbour, and a semantic highlight or `_passage` reads the page.
+        let defer_columnar = request.defer_source
+            && request.aggs.is_none()
+            && request.highlight.is_none()
+            && request.fields.is_empty();
         // #1091: winners in a column-scanned segment are hydrated together,
         // one row-selective decode per segment, before the page is assembled.
         let mut by_view: HashMap<usize, Vec<usize>> = HashMap::new();
-        for (candidate, _, _) in &scored {
-            if let KnnCandidateAt::Segment { view, position } = candidates[*candidate] {
-                if segment_views[view].docs.is_none() {
+        for entry in &ordered[page.clone()] {
+            if let KnnCandidateAt::Segment { view, position } = candidates[candidate_of(entry)] {
+                if segment_views[view].docs.is_none() && !defer_columnar {
                     by_view.entry(view).or_default().push(position);
                 }
             }
@@ -18902,14 +22563,52 @@ impl Index {
         for (view, positions) in by_view {
             let hydrate_started = std::time::Instant::now();
             let rows_wanted = positions.len();
-            let rows = match self
-                .hydrate_segment_rows(
-                    &segment_views[view].segment_id,
-                    positions.clone(),
-                    omit_companions.clone(),
-                )
-                .await
-            {
+            // #3006: a warm segment hydrates from its cached offset index —
+            // one JSON parse per returned row. The row decoder below walks
+            // every requested column end to end to reach its rows, so its
+            // cost is the segment's, not the page's: measured 20 ms on a
+            // 721-doc and 80 ms on a 3,080-doc segment of 768-dim vectors,
+            // for 10 rows as for 300, against a 2 ms scan. A cold segment
+            // still takes the row decode and then schedules the same
+            // background warm the BM25 cold path does (#2422/#2423), so the
+            // next query is warm.
+            let warm_rows = self
+                .stored_slices_cache
+                .get(segment_views[view].segment_id.as_str())
+                .map(|entry| Arc::clone(entry.value()))
+                .and_then(|slices| {
+                    positions
+                        .iter()
+                        .map(|&position| {
+                            let &(start, end) = slices.offsets.get(position)?;
+                            let slice = slices.bytes.get(start as usize..end as usize)?;
+                            // serde_json, not simd_json: see ffd49ac.
+                            let doc = serde_json::from_slice::<Value>(slice).ok()?;
+                            Some(knn_stored_hit_owned(doc))
+                        })
+                        .collect::<Option<Vec<_>>>()
+                });
+            let cold_rows = match warm_rows {
+                Some(rows) => Some(rows),
+                None => {
+                    let rows = self
+                        .hydrate_segment_rows(
+                            &segment_views[view].segment_id,
+                            positions.clone(),
+                            omit_companions.clone(),
+                        )
+                        .await;
+                    if let Some(meta) = snap
+                        .segments
+                        .iter()
+                        .find(|meta| meta.id == segment_views[view].segment_id)
+                    {
+                        self.schedule_cold_stored_warm(&meta.id, meta.doc_count);
+                    }
+                    rows
+                }
+            };
+            let rows = match cold_rows {
                 Some(rows) => rows,
                 // A section the row decoder cannot address — LZ4 below
                 // `V2_MIN_DOCS` documents, a ZBS3 wrapper, a dependency shape
@@ -18918,8 +22617,8 @@ impl Index {
                 // gone altogether sends the request back to a full rescan.
                 None => {
                     let Some(docs) = self
-                        .stored_values_for_async(&segment_views[view].segment_id)
-                        .await
+                        .stored_values_for_async_checked(&segment_views[view].segment_id)
+                        .await?
                     else {
                         return Ok(None);
                     };
@@ -18949,18 +22648,38 @@ impl Index {
                 tracing::info!(index=%self.name, segment=%segment_views[view].segment_id, rows=rows_wanted, elapsed_ms=hydrate_started.elapsed().as_millis() as u64, "semantic_phase=hydrate_rows");
             }
         }
-        let mut ranked: Vec<(String, f32, Value, Option<u32>)> = Vec::with_capacity(scored.len());
-        for (candidate, score, ordinal) in scored {
+        // #3017: the cap above kept tied candidates in scan order (memtable,
+        // then segments), which moves when a memtable flushes; `ordered` is
+        // the one score-ranked order every executor shares. Entries outside
+        // the page keep a `Null` source: `knn_result_from_ranked` counts them
+        // into `total` and never reads them.
+        let mut ranked = ordered;
+        for (at, entry) in ranked.iter_mut().enumerate() {
+            if !page.contains(&at) {
+                entry.2 = Value::Null;
+            }
+        }
+        for entry in &mut ranked[page] {
+            let candidate = candidate_of(entry);
             let (id, source) = match candidates[candidate].hydrate(&mem_docs, &segment_views) {
                 KnnHydrated::Ready(id, source) => (id, source),
                 KnnHydrated::Columnar { view, position } => {
                     match column_hits.remove(&(view, position)) {
                         Some(hit) => hit,
+                        None if defer_columnar => {
+                            match segment_views[view].column.identity(position) {
+                                Some((id, _)) => (id.to_string(), Value::Null),
+                                None => return Ok(None),
+                            }
+                        }
                         None => return Ok(None),
                     }
                 }
             };
-            ranked.push((id, score, source, ordinal));
+            if id != entry.0 {
+                return Ok(None);
+            }
+            entry.2 = source;
         }
 
         // (result shaping is shared with the HNSW path so hits format / total
@@ -19993,6 +23712,68 @@ impl Index {
             .await
     }
 
+    /// #3018: run every hybrid leg at once, one OS thread per leg, and return
+    /// the outcomes in leg order. Leg 0 runs on the calling thread.
+    ///
+    /// The calling thread is handed to the blocking pool first
+    /// (`block_in_place`; a no-op hand-off when a search is already running
+    /// inside one, which is how a hybrid request arrives), so no async worker
+    /// is parked while the legs run. Each leg drives its own future with
+    /// `Handle::block_on`, so its awaits (segment loads on the blocking pool,
+    /// an embedder round trip) work as they do on the request's task.
+    ///
+    /// A thread does not inherit the request's task-locals, so the ones a
+    /// search consults are carried over by hand: the index-visibility rule
+    /// (`index_guard`), the script deadline, and a script-fault sink whose
+    /// first fault is re-raised into the request's own capture scope. The
+    /// semantic-highlight plan is not carried: hybrid legs never highlight.
+    ///
+    /// A panicking leg is resumed on the caller, exactly as a panic inside a
+    /// joined future would have unwound it.
+    fn run_hybrid_legs_on_threads(
+        &self,
+        handle: &tokio::runtime::Handle,
+        sub_requests: &[SearchRequest],
+        deadline: std::time::Instant,
+    ) -> Vec<Result<SearchResult>> {
+        let visibility = crate::index_guard::current();
+        let script_deadline = crate::painless::current_script_deadline();
+        let run_leg = |leg: &SearchRequest| {
+            let visibility = visibility.clone();
+            handle.block_on(crate::painless::with_script_fault_capture(async move {
+                let search = crate::index_guard::scoped_opt(
+                    visibility,
+                    Box::pin(self.search_inner(leg, deadline)),
+                );
+                match script_deadline {
+                    Some(at) => crate::painless::with_script_deadline(at, search).await,
+                    None => search.await,
+                }
+            }))
+        };
+        // #1122: helpers start through `map_on_threads`, not std's scoped
+        // spawn, whose child panics (and with `panic = "abort"` kills the
+        // node) when its signal stack cannot be mapped. A leg whose thread
+        // is refused, or every leg once the memory gate has closed, runs
+        // here on the request thread.
+        let outcomes: Vec<(Result<SearchResult>, Option<String>)> =
+            tokio::task::block_in_place(|| {
+                xerj_common::thread_spawn::map_on_threads("xerj-hybrid-leg", sub_requests, run_leg)
+                    .into_iter()
+                    .map(|outcome| outcome.unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+                    .collect()
+            });
+        outcomes
+            .into_iter()
+            .map(|(outcome, fault)| {
+                if let Some(fault) = fault {
+                    crate::painless::record_script_fault(&fault);
+                }
+                outcome
+            })
+            .collect()
+    }
+
     async fn run_hybrid_with_deadline(
         &self,
         request: &SearchRequest,
@@ -20013,6 +23794,50 @@ impl Index {
             )));
         }
 
+        // #3018: fuse on ids, then hydrate only the page. The legs leave
+        // `_source` unread where they can (`SearchRequest::defer_source`),
+        // and `hydrate_deferred_hybrid_page` reads the page's documents
+        // afterwards — `size` documents instead of `legs × max(50, size)`.
+        // A page document that changed between scoring and hydration hands
+        // the request back (`None`), and it is answered by the undeferred
+        // pass below, which hydrates inside the legs as before.
+        if hybrid_defer_source_enabled() {
+            if let Some(result) = self
+                .run_hybrid_pass(request, deadline, started, &sub_queries, &fusion, true)
+                .await?
+            {
+                return Ok(result);
+            }
+            self.hybrid_deferred_hand_backs
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        self.run_hybrid_pass(request, deadline, started, &sub_queries, &fusion, false)
+            .await?
+            .ok_or_else(|| {
+                EngineError::Common(xerj_common::XerjError::internal(
+                    "hybrid pass without deferred sources handed the request back",
+                ))
+            })
+    }
+
+    /// One execution of a hybrid request: run the legs, fuse, paginate.
+    ///
+    /// With `defer` the legs run with `SearchRequest::defer_source`: each
+    /// hit carries its id, score and `seq_no`, and a `Null` `_source` where
+    /// the leg would have had to read it from a segment. The page alone is
+    /// then hydrated and filtered here. `Ok(None)` when a page document can
+    /// no longer be read as the version the leg scored; without `defer`
+    /// the pass always answers.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_hybrid_pass(
+        &self,
+        request: &SearchRequest,
+        deadline: std::time::Instant,
+        started: std::time::Instant,
+        sub_queries: &[xerj_query::ast::WeightedQuery],
+        fusion: &xerj_query::ast::FusionStrategy,
+        defer: bool,
+    ) -> Result<Option<SearchResult>> {
         // Each sub-list needs to be deeper than the final top-N so
         // fusion has enough material for stable rank-merge. ES uses
         // 50 by default; we mirror that, growing if the caller asked
@@ -20032,9 +23857,12 @@ impl Index {
         // Under the default lexical embedder the embedding is synchronous and
         // there is nothing to overlap; this costs nothing there.
         //
-        // Spawning each leg as its own task would buy real parallelism, but
-        // needs an `Arc<Self>` this `&self` chain does not have, next to the
-        // `block_in_place` hand-off that produced #751. Not for ~10 ms.
+        // #3018: that was the whole story only on a current-thread runtime.
+        // On the multi-thread runtime the legs now run in PARALLEL, one OS
+        // thread each (`run_hybrid_legs_on_threads`), because a lexical scan
+        // and a vector scan are both CPU-bound and do not await: a measured
+        // two-leg request cost the sum of its legs. The consumption order and
+        // the error/timeout rules below are the same for both executions.
         let mut sub_results: Vec<(Vec<Hit>, f32)> = Vec::with_capacity(sub_queries.len());
         let mut sub_savings: Vec<PayloadSavings> = Vec::new();
         let mut any_timed_out = false;
@@ -20065,14 +23893,37 @@ impl Index {
                 fields: Vec::new(),
                 profile: false,
                 leaf_ts_field: None,
-                savings: request.savings,
+                // A deferred leg leaves `_source` unfiltered; the page is
+                // filtered, and its savings measured, after hydration.
+                savings: if defer {
+                    xerj_query::ast::SavingsMode::Off
+                } else {
+                    request.savings
+                },
                 ids_only: false,
+                defer_source: defer,
             })
             .collect();
         let mut leg_outcomes: Vec<Option<Result<SearchResult>>> =
             sub_requests.iter().map(|_| None).collect();
+        let parallel_runtime = tokio::runtime::Handle::try_current()
+            .ok()
+            .filter(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+            .filter(|_| hybrid_parallel_legs_enabled());
         if std::time::Instant::now() >= deadline {
             any_timed_out = true;
+        } else if let (Some(handle), true) = (parallel_runtime, sub_requests.len() > 1) {
+            // #3018: on the multi-thread runtime every leg gets its own OS
+            // thread. The join below only overlapped a leg's awaits; a BM25
+            // scan and an exact or ANN vector scan are CPU work that never
+            // awaits, so a two-leg request cost the SUM of its legs.
+            for (leg, outcome) in self
+                .run_hybrid_legs_on_threads(&handle, &sub_requests, deadline)
+                .into_iter()
+                .enumerate()
+            {
+                leg_outcomes[leg] = Some(outcome);
+            }
         } else {
             let mut poll_order: Vec<usize> = (0..sub_requests.len()).collect();
             // Stable: legs that embed keep their relative order, then the rest.
@@ -20093,7 +23944,7 @@ impl Index {
         // rules: the first failing leg in that order is the error returned,
         // and a leg that timed out ends the list — the legs after it are
         // dropped, as they were when they had simply never been started.
-        for (wq, outcome) in sub_queries.into_iter().zip(leg_outcomes) {
+        for (wq, outcome) in sub_queries.iter().zip(leg_outcomes) {
             let Some(outcome) = outcome else {
                 break;
             };
@@ -20137,8 +23988,8 @@ impl Index {
         // fused document, which is at most `legs × per_query_topk` lookups.
         let seq_no_of = |id: &str| self.lookup_seq_no(id).unwrap_or(u64::MAX);
         let fused = match fusion {
-            xerj_query::ast::FusionStrategy::Rrf { k } => fuse_rrf(&sub_results, k, &seq_no_of),
-            xerj_query::ast::FusionStrategy::Linear => fuse_linear(&sub_results, &seq_no_of),
+            xerj_query::ast::FusionStrategy::Rrf { k } => fuse_rrf(sub_results, *k, &seq_no_of),
+            xerj_query::ast::FusionStrategy::Linear => fuse_linear(sub_results, &seq_no_of),
             // Defense in depth: the parser already rejects `fusion: learned`
             // with a 400 (see xerj-query parser.rs::parse_hybrid), so this
             // arm is unreachable via the ES API. Fail loud rather than
@@ -20158,9 +24009,23 @@ impl Index {
             .skip(request.from)
             .take(request.size)
             .collect();
+        let (page, savings) = if defer {
+            let Some(page) = self.hydrate_deferred_hybrid_page(page) else {
+                return Ok(None);
+            };
+            let generated_companion_fields = self.embedding_companion_fields().await;
+            apply_source_filter_measured(
+                page,
+                &request.source,
+                &generated_companion_fields,
+                Some(request),
+            )
+        } else {
+            (page, merge_sub_savings(sub_savings))
+        };
 
         let took_ms = started.elapsed().as_millis() as u64;
-        Ok(SearchResult {
+        Ok(Some(SearchResult {
             hits: page,
             total: TotalHits {
                 value: total_value,
@@ -20176,8 +24041,8 @@ impl Index {
             profile: None,
             max_score: None,
             script_failure: None,
-            savings: merge_sub_savings(sub_savings),
-        })
+            savings,
+        }))
     }
 
     /// #825: execute one `Knn` clause standalone and return a replacement
@@ -20241,6 +24106,7 @@ impl Index {
                 leaf_ts_field: None,
                 savings: request.savings,
                 ids_only: false,
+                defer_source: false,
             };
             let plain = filter.is_none()
                 && boost.is_none()
@@ -20441,12 +24307,15 @@ impl Index {
             // run_knn_brute_force.
             let docs_arc = match tokio::time::timeout_at(
                 tokio::time::Instant::from_std(deadline),
-                self.stored_values_for_async(&meta.id),
+                self.stored_values_for_async_checked(&meta.id),
             )
             .await
             {
-                Ok(Some(a)) => a,
-                Ok(None) => continue,
+                Ok(Ok(Some(a))) => a,
+                Ok(Ok(None)) => continue,
+                // #2427: the parent breaker refused the cold decode — a 429,
+                // not a segment silently missing from the answer.
+                Ok(Err(refused)) => return Err(refused),
                 Err(_) => {
                     timed_out = true;
                     break;
@@ -20671,6 +24540,10 @@ impl Index {
     /// `self.hnsw` is None (no vector field has been indexed yet).
     /// Called on flush completion and graceful shutdown.
     pub async fn save_hnsw_to_disk(&self) -> Result<()> {
+        // Drop dead nodes first so the file written below is the compacted
+        // graph (#2796). Ids and vectors are unchanged, so this cannot move
+        // the freshness stamp taken next.
+        self.maybe_compact_hnsw().await;
         let publication_generation_before =
             self.hnsw_publication_generation.load(Ordering::Acquire);
         // This stamp brackets graph, identity-map, and passage-guard
@@ -20739,15 +24612,15 @@ impl Index {
             || seq_after != seq_before
             || publication_in_flight != 0
             || publication_generation_before != publication_generation_after;
-        let snapshot = serde_json::json!({
-            "next_id": self.hnsw_next_id.load(Ordering::Relaxed),
-            "map": *id_map,
-            "field": hnsw_field,
-            "seq_no": seq_before,
-            "stale": snapshot_stale,
-            "passage_guard_version": 1,
-            "passage_chunk_fields": passage_chunk_fields,
-        });
+        let snapshot = HnswIdsSnapshot {
+            next_id: self.hnsw_next_id.load(Ordering::Relaxed),
+            map: HnswIdMapJson(&id_map),
+            field: hnsw_field,
+            seq_no: seq_before,
+            stale: snapshot_stale,
+            passage_guard_version: 1,
+            passage_chunk_fields,
+        };
         // Durable atomic publish (RC4 W2 item 19 — same treatment as
         // graph.bin in HnswIndex::save_to): fsync file + rename + fsync
         // parent dir, so power loss can't leave a torn/evaporating
@@ -20756,10 +24629,14 @@ impl Index {
         // stamp then mismatches the replayed WAL position → the loader
         // marks the pair stale and the rebuild path re-derives it (never
         // serves a mixed pair).
-        if let Err(e) = xerj_common::fsio::write_file_durable(
-            &self.hnsw_ids_path(),
-            &serde_json::to_vec(&snapshot).unwrap_or_default(),
-        ) {
+        //
+        // Serialized straight into the temp file (#2427): building a
+        // `serde_json::Value` map of every id first cost ~6x the file size.
+        if let Err(e) =
+            xerj_common::fsio::write_file_durable_streaming(&self.hnsw_ids_path(), |file| {
+                write_hnsw_ids_snapshot(file, &snapshot)
+            })
+        {
             warn!(error = %e, "HNSW save: ids.json write failed");
             return Ok(());
         }
@@ -20790,6 +24667,10 @@ impl Index {
         let mut id_rev = self.hnsw_id_rev.write().await;
         *id_map = loaded.id_map;
         *id_rev = loaded.id_rev;
+        self.hnsw_id_table_bytes
+            .store(hnsw_id_table_bytes(&id_map, &id_rev), Ordering::Relaxed);
+        self.hnsw_id_key_bytes
+            .store(hnsw_id_key_bytes(&id_map), Ordering::Relaxed);
         // Item 8: re-seed the coverage-gate denominator from the reloaded
         // graph (every graphed doc is a vector doc). Staleness is handled
         // separately by `hnsw_stale`.
@@ -20819,7 +24700,9 @@ impl Index {
         self.hnsw_stale
             .store(stale, std::sync::atomic::Ordering::Release);
         let nodes = loaded.graph.len();
+        let graph_bytes = loaded.graph.heap_bytes();
         *self.hnsw.write().await = Some(loaded.graph);
+        self.hnsw_heap_bytes.store(graph_bytes, Ordering::Relaxed);
         info!(
             nodes,
             stale, "HNSW reloaded from disk — skipping WAL replay rebuild"
@@ -21156,13 +25039,21 @@ impl Index {
                 ReadAdmission::WriterActive => continue,
             }
         };
-        if let Ok(Some(source)) = &mut res {
+        self.finish_get(&mut res);
+        self.metric_get_total_ms
+            .fetch_add(get_started.elapsed().as_millis() as u64, Ordering::Relaxed);
+        res
+    }
+
+    /// GET's response shaping and exists/missing counters for one answer.
+    fn finish_get(&self, res: &mut Result<Option<Value>>) {
+        if let Ok(Some(source)) = res {
             strip_internal_passage_metadata(source);
             // The stored source keeps embeddings packed (#1940). GET returns
             // the number array callers already see.
             xerj_common::packed_f32::expand_packed_f32_values(source);
         }
-        match &res {
+        match res {
             Ok(Some(_)) => {
                 self.metric_get_exists_count.fetch_add(1, Ordering::Relaxed);
             }
@@ -21172,9 +25063,205 @@ impl Index {
             }
             Err(_) => {}
         }
+    }
+
+    /// [`Self::get_document`] for many ids at once (`_mget`), answers aligned
+    /// with `ids`; each id counts as one GET. The ids whose stored copies sit
+    /// in one segment with no resident stored section are read with ONE
+    /// row-selective decode of that segment (#3498), not one per id.
+    pub async fn get_documents(&self, ids: &[&str]) -> Vec<Result<Option<Value>>> {
+        use crate::collection_publication::ReadAdmission;
+
+        let get_started = std::time::Instant::now();
+        self.metric_get_count
+            .fetch_add(ids.len() as u64, Ordering::Relaxed);
+        let interrupted = || {
+            ids.iter()
+                .map(|_| Err(collection_publication_interrupted()))
+                .collect::<Vec<_>>()
+        };
+        let mut res = loop {
+            let token = loop {
+                let notified = self.collection_publication.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                match self.collection_publication.try_admit_reader() {
+                    ReadAdmission::Admitted(token) => break token,
+                    ReadAdmission::Poisoned => return interrupted(),
+                    ReadAdmission::WriterActive => notified.await,
+                }
+            };
+            let result = self.get_documents_uncounted(ids).await;
+            match self.collection_publication.validate_reader(token) {
+                ReadAdmission::Admitted(_) => break result,
+                ReadAdmission::Poisoned => return interrupted(),
+                ReadAdmission::WriterActive => continue,
+            }
+        };
+        for answer in res.iter_mut() {
+            self.finish_get(answer);
+        }
         self.metric_get_total_ms
             .fetch_add(get_started.elapsed().as_millis() as u64, Ordering::Relaxed);
         res
+    }
+
+    /// The segment holding `id`'s live stored copy and its doc count, from the
+    /// version map. RC4 W2 #15: during a merge the version map can already
+    /// point at the merged segment while the snapshot does not list it yet;
+    /// its doc count then comes from the durable segment file's header.
+    fn get_owning_segment(
+        &self,
+        snap: &xerj_storage::IndexSnapshot,
+        id: &str,
+    ) -> Option<(std::sync::Arc<str>, u64)> {
+        let ver = self.store.version_map.get(id)?;
+        let seg_id: std::sync::Arc<str> = std::sync::Arc::clone(&ver.segment_id);
+        drop(ver);
+        let doc_count = match snap.segments.iter().find(|m| m.id.as_str() == &*seg_id) {
+            Some(meta) => meta.doc_count,
+            None if &*seg_id != xerj_storage::version_map::IN_MEMORY_SEGMENT_ID => self
+                .store
+                .open_segment_arc(&seg_id)
+                .ok()
+                .map(|r| r.header().doc_count)?,
+            None => return None,
+        };
+        Some((seg_id, doc_count))
+    }
+
+    /// Whether a segment's stored documents are resident (offset slices or
+    /// the decoded section), so a GET slices them without any decode.
+    fn stored_section_resident(&self, seg_id: &str) -> bool {
+        self.stored_slices_cache.contains_key(seg_id)
+            || self.decoded_stored_cache.contains_key(seg_id)
+    }
+
+    /// #3498: whether a GET on this segment reads its rows (`cold_stored_rows`)
+    /// rather than the slices: the section is not resident and no background
+    /// stored warm is running on this index. While one runs (it was scheduled
+    /// by an earlier cold GET or query), GETs take the slices path as before:
+    /// `stored_slices_for` is single-flight per segment and caches, so a burst
+    /// of GETs on cold segments pays one decode per segment instead of one
+    /// row decode per GET (at most one warm runs per index, so the other cold
+    /// segments of a burst would otherwise stay cold until it finished).
+    fn get_reads_cold_rows(&self, seg_id: &str) -> bool {
+        #[cfg(test)]
+        if GET_ROW_DECODE_OFF.load(Ordering::Relaxed) {
+            return false;
+        }
+        !self.stored_section_resident(seg_id)
+            && !self.cold_stored_warm_running.load(Ordering::Acquire)
+    }
+
+    /// #3498: `(_id, _source)` of the stored rows at `positions` of one
+    /// segment, decoded row-selectively on the calling thread and aligned with
+    /// `positions`. Only those rows become JSON values and nothing is cached:
+    /// `stored_slices_for` decompressed every column, brace-walked every row
+    /// and (budget permitting) kept the whole section for a single GET. `None`
+    /// (legacy LZ4 layout, a column shape the row decoder declines, an
+    /// open/decode error, a missing row) sends the caller to that full path.
+    fn cold_stored_rows(
+        &self,
+        seg_id: &str,
+        doc_count: u64,
+        positions: &[usize],
+    ) -> Option<Vec<(String, Value)>> {
+        use xerj_storage::stored_codec::{
+            decode_stored_v2_rows_projected_parallel, StoredV2RowHydrationResult,
+        };
+        let reader = self.store.open_segment_arc(seg_id).ok()?;
+        let bytes = reader.section(SectionType::Stored).ok()??;
+        let StoredV2RowHydrationResult::Hydrated { rows, .. } =
+            decode_stored_v2_rows_projected_parallel(bytes, positions, None).ok()?
+        else {
+            return None;
+        };
+        let by_ordinal: HashMap<usize, (String, Value)> = rows
+            .into_iter()
+            .filter_map(|row| {
+                let id = row.id.as_str()?.to_string();
+                Some((row.ordinal, (id, Value::Object(row.source))))
+            })
+            .collect();
+        // `get` + clone, not `remove`: one `_mget` may name an id twice.
+        let rows: Option<Vec<(String, Value)>> = positions
+            .iter()
+            .map(|position| by_ordinal.get(position).cloned())
+            .collect();
+        // Later GETs on this segment then slice the warm section, as a
+        // search does after answering a cold segment from its winning rows
+        // (#2422): at most one warm per index, and none when the section
+        // would not fit the hydration budget (then every GET stays a row
+        // decode instead of a transient whole-section decode).
+        if rows.is_some() {
+            #[cfg(test)]
+            GET_ROW_DECODES.with(|n| n.set(n.get() + 1));
+            let fits = self
+                .stored_slices_bound_for(seg_id, doc_count)
+                .is_some_and(|bound| self.segment_hydration_budget.has_headroom(bound));
+            if fits {
+                self.schedule_cold_stored_warm(seg_id, doc_count);
+            }
+        }
+        rows
+    }
+
+    /// Batch form of [`Self::get_document_uncounted`] (see `get_documents`).
+    /// Every id the batched row decode does not answer goes through the
+    /// single-id path, so the lookup semantics are the same.
+    async fn get_documents_uncounted(&self, ids: &[&str]) -> Vec<Result<Option<Value>>> {
+        let mut out: Vec<Option<Result<Option<Value>>>> = ids.iter().map(|_| None).collect();
+        let mut cold: HashMap<std::sync::Arc<str>, (u64, Vec<(usize, usize)>)> = HashMap::new();
+        {
+            let snap = self.store.snapshot();
+            for (slot, id) in ids.iter().enumerate() {
+                match self.store.version_map.get(id) {
+                    Some(entry) if !entry.deleted => {}
+                    _ => {
+                        out[slot] = Some(Ok(None));
+                        continue;
+                    }
+                }
+                if self.memtable.contains(id) {
+                    continue;
+                }
+                let Some((seg_id, doc_count)) = self.get_owning_segment(&snap, id) else {
+                    continue;
+                };
+                if !self.get_reads_cold_rows(&seg_id) {
+                    continue;
+                }
+                let Some(pos_map) = self.id_pos_map_for(&seg_id, doc_count) else {
+                    continue;
+                };
+                if let Some(&pos) = pos_map.get(*id) {
+                    cold.entry(seg_id)
+                        .or_insert_with(|| (doc_count, Vec::new()))
+                        .1
+                        .push((slot, pos as usize));
+                }
+            }
+        }
+        for (seg_id, (doc_count, wanted)) in cold {
+            let positions: Vec<usize> = wanted.iter().map(|&(_, pos)| pos).collect();
+            let Some(rows) = self.cold_stored_rows(&seg_id, doc_count, &positions) else {
+                continue;
+            };
+            for (&(slot, _), (row_id, source)) in wanted.iter().zip(rows) {
+                if row_id == ids[slot] {
+                    out[slot] = Some(Ok(Some(source)));
+                }
+            }
+        }
+        let mut answers: Vec<Result<Option<Value>>> = Vec::with_capacity(ids.len());
+        for (slot, answer) in out.into_iter().enumerate() {
+            answers.push(match answer {
+                Some(answer) => answer,
+                None => self.get_document_uncounted(ids[slot]).await,
+            });
+        }
+        answers
     }
 
     /// Metrics-free internal fetch: `get_document` minus the get.total /
@@ -21244,6 +25331,24 @@ impl Index {
                     None => None,
                 };
             if let Some(doc_count) = seg_doc_count {
+                // #3498: a segment whose stored section is not resident
+                // answers from its one row (`cold_stored_rows`) instead of
+                // decoding, brace-walking and caching every row for one GET.
+                if self.get_reads_cold_rows(&seg_id) {
+                    if let Some(pos_map) = self.id_pos_map_for(&seg_id, doc_count) {
+                        if let Some(&pos) = pos_map.get(id) {
+                            if let Some(mut rows) =
+                                self.cold_stored_rows(&seg_id, doc_count, &[pos as usize])
+                            {
+                                if let Some((row_id, source)) = rows.pop() {
+                                    if row_id == id {
+                                        return Ok(Some(source));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 if let (Some(pos_map), Some(slices)) = (
                     self.id_pos_map_for(&seg_id, doc_count),
                     self.stored_slices_for(&seg_id, doc_count),
@@ -21526,7 +25631,10 @@ impl Index {
             drop(hnsw_guard);
             // Remove from id maps so a re-index of the same doc_id
             // gets a fresh node_id (the old one stays tombstoned).
-            self.hnsw_id_map.write().await.remove(id);
+            if self.hnsw_id_map.write().await.remove(id).is_some() {
+                self.hnsw_id_key_bytes
+                    .fetch_sub(hnsw_id_key_cost(id), Ordering::Relaxed);
+            }
             self.hnsw_id_rev.write().await.remove(&node_id);
             // Item 8: this doc leaves the coverage-gate denominator.
             self.vector_doc_count
@@ -21803,20 +25911,26 @@ impl Index {
     /// readable). Docs written after the walk started may or may not be seen;
     /// that is the same window any single search has.
     pub async fn fold_match_sources<F: FnMut(&Value)>(&self, query: &QueryNode, f: &mut F) {
+        // #3514: the same `dynamic: false` lowering `search` applies.
+        let masked = self.mask_dynamic_false_query(query).await;
+        let query = masked.as_ref().unwrap_or(query);
         // Resolve the query exactly as `search_inner` does (two guard takes,
         // same as that function's `dmq_schema` then `schema.read()` pair).
         let dmq_schema = self.schema().await;
         let resolved_query = {
             let schema = self.schema.read().await;
-            let resolved = rewrite_keyword_full_text_to_term(
+            let resolved = resolve_keyword_query(
                 &rewrite_query_aliases(query, &schema.schema),
                 &schema.schema,
             );
             let typeless = crate::memtable::lexically_typeless_fields(&schema.schema);
-            let lowered = if typeless.is_empty() {
+            let lowered = if typeless.is_empty()
+                && (schema.schema.fields.is_empty()
+                    || !query_has_unmapped_leaf_subfield(&resolved, &schema.schema))
+            {
                 resolved
             } else {
-                lower_lexically_typeless_clauses(&resolved, &typeless)
+                lower_unsatisfiable_clauses(&resolved, &typeless, &schema.schema)
             };
             unwrap_single_clause_bool(lowered)
         };
@@ -21944,7 +26058,7 @@ impl Index {
                             .or_default();
                         std::sync::Arc::clone(entry.value())
                     };
-                    let _flight_guard = flight.lock().ok();
+                    let _flight_guard = lock_stored_flight(&flight);
                     // Re-check under the flight lock — another thread may
                     // have decoded and published while we waited.
                     let rechecked: Option<Vec<u8>> = self
@@ -22300,16 +26414,34 @@ impl Index {
     pub async fn search(&self, request: &SearchRequest) -> Result<SearchResult> {
         use crate::collection_publication::ReadAdmission;
 
+        // #3514: under `dynamic: false`, clauses and agg targets on fields the
+        // mapping leaves unmapped answer as if the field were absent.
+        let masked = self.mask_dynamic_false_unmapped(request).await;
+        let request: &SearchRequest = &masked;
+
         let started = std::time::Instant::now();
         let deadline =
             started + std::time::Duration::from_millis(request.timeout_ms.unwrap_or(30_000));
+        let mut admission_wait: Option<std::time::Instant> = None;
         loop {
             let token = loop {
                 let notified = self.collection_publication.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
                 match self.collection_publication.try_admit_reader() {
-                    ReadAdmission::Admitted(token) => break token,
+                    ReadAdmission::Admitted(token) => {
+                        if let Some(since) = admission_wait.take() {
+                            let waited = since.elapsed();
+                            if xerj_storage::stall_trace::is_slow(waited) {
+                                tracing::warn!(
+                                    index = %self.name,
+                                    waited_ms = waited.as_millis() as u64,
+                                    "search waited for a collection publication bracket"
+                                );
+                            }
+                        }
+                        break token;
+                    }
                     ReadAdmission::Poisoned => {
                         return Err(collection_publication_interrupted());
                     }
@@ -22329,6 +26461,7 @@ impl Index {
                         // on the wake.
                         self.collection_publication.arm_reader();
                         let _waiting = ReaderWaitGuard(&self.collection_publication);
+                        admission_wait.get_or_insert_with(std::time::Instant::now);
                         if tokio::time::timeout_at(
                             tokio::time::Instant::from_std(deadline),
                             notified,
@@ -22336,6 +26469,11 @@ impl Index {
                         .await
                         .is_err()
                         {
+                            tracing::warn!(
+                                index = %self.name,
+                                waited_ms = started.elapsed().as_millis() as u64,
+                                "search deadline spent waiting for a collection publication bracket"
+                            );
                             return Ok(self.deadline_exhausted_result(started));
                         }
                     }
@@ -22429,8 +26567,12 @@ impl Index {
         // `dataset_version` counter which bumps on every doc write.
         //
         // Skipped when:
-        // - `request.profile == true` (profiling output should always
-        //   reflect a fresh execution).
+        // - `request.profile == true`: a profile must time a fresh
+        //   execution, so it is never stored in or served from this cache
+        //   (ES never caches profile requests either). #3315 briefly made
+        //   profile requests cache-eligible; that is reverted. #3020's
+        //   marker stays: every profile response says `request_cache:
+        //   "bypass"`.
         // - `request.scroll.is_some()` / scroll cursor (stateful).
         // - `request.search_after.is_some()` (cursor-based pagination
         //   could collide with cached state).
@@ -22483,6 +26625,13 @@ impl Index {
                     SavingsMode::Exact => 2,
                 },
             );
+            // #3362: the bucket cap is not in the body either, and it decides
+            // whether an aggregation answers or fails with too_many_buckets.
+            // `PUT _cluster/settings` changes it at runtime, so an answer
+            // computed under one cap must not be replayed under another.
+            if request.aggs.is_some() {
+                Hasher::write_usize(&mut h, crate::aggs::max_buckets());
+            }
             let body_hash: Option<u64> = serde_json::to_writer(HasherWriter(&mut h), request)
                 .ok()
                 .map(|_| h.finish());
@@ -22504,6 +26653,7 @@ impl Index {
                 self.query_cache_hits.fetch_add(1, Ordering::Relaxed);
                 let mut cloned = (**entry.value()).clone();
                 cloned.took_ms = 0;
+                stamp_request_cache(&mut cloned, request, RequestCacheOutcome::Hit);
                 self.metric_query_count.fetch_add(1, Ordering::Relaxed);
                 return Ok(cloned);
             }
@@ -22562,6 +26712,7 @@ impl Index {
                         if let Some(r) = rx.borrow_and_update().clone() {
                             let mut cloned = (*r).clone();
                             cloned.took_ms = 0;
+                            stamp_request_cache(&mut cloned, request, RequestCacheOutcome::Hit);
                             self.metric_query_count.fetch_add(1, Ordering::Relaxed);
                             self.metric_singleflight_coalesced
                                 .fetch_add(1, Ordering::Relaxed);
@@ -22587,6 +26738,7 @@ impl Index {
                             if let Some(entry) = self.query_cache.get(&key) {
                                 let mut cloned = (**entry.value()).clone();
                                 cloned.took_ms = 0;
+                                stamp_request_cache(&mut cloned, request, RequestCacheOutcome::Hit);
                                 self.metric_query_count.fetch_add(1, Ordering::Relaxed);
                                 self.metric_singleflight_coalesced
                                     .fetch_add(1, Ordering::Relaxed);
@@ -22754,7 +26906,18 @@ impl Index {
                 .await
         };
         match search_result {
-            Ok(result) => {
+            Ok(mut result) => {
+                if let Ok(r) = result.as_mut() {
+                    stamp_request_cache(
+                        r,
+                        request,
+                        if cache_key.is_some() {
+                            RequestCacheOutcome::Miss
+                        } else {
+                            RequestCacheOutcome::Bypass
+                        },
+                    );
+                }
                 let took_ms = search_start.elapsed().as_millis() as u64;
                 // Record metrics.
                 self.metric_query_count.fetch_add(1, Ordering::Relaxed);
@@ -22962,6 +27125,10 @@ impl Index {
         // partial by construction and MUST be replaced by `shortcut_count`
         // post-loop (mirrors `scan_hit_cap` for the unsorted bounded scan).
         let mut sort_candidates_narrowed = false;
+        // Set when a `residual_gate` segment pass stopped after its own best
+        // `materialisation_limit` hits; its `total_count` is then partial and
+        // the post-loop overwrite replaces it with the shortcut total.
+        let mut residual_truncated = false;
         // Slow-query phase attribution (logged for >1 s queries).
         let phase_t0 = std::time::Instant::now();
         let mut phase_marks: Vec<(&'static str, u64)> = Vec::new();
@@ -23041,10 +27208,13 @@ impl Index {
             // the lowering the missing postings hand the clause to the
             // stored-doc scan. See `lower_lexically_typeless_clauses`.
             let typeless = crate::memtable::lexically_typeless_fields(&schema.schema);
-            let lowered = if typeless.is_empty() {
+            let lowered = if typeless.is_empty()
+                && (schema.schema.fields.is_empty()
+                    || !query_has_unmapped_leaf_subfield(&resolved, &schema.schema))
+            {
                 resolved
             } else {
-                lower_lexically_typeless_clauses(&resolved, &typeless)
+                lower_unsatisfiable_clauses(&resolved, &typeless, &schema.schema)
             };
             // #399 — and it belongs HERE for exactly the reason above: every
             // path decision below is made on the SHAPE of this tree, so a
@@ -23500,8 +27670,9 @@ impl Index {
         // alone can't prove "keyword" (it also holds numerics/dates/bools),
         // and Text fields must NEVER enter the columnar scorer (they get
         // Keyword dv columns but ES analyzes them).
-        let (text_fields, exact_fields, kw_fields, num_fields, bool_fields): (
+        let (text_fields, exact_fields, kw_fields, num_fields, bool_fields, object_kw_fields): (
             Vec<String>,
+            std::collections::HashSet<String>,
             std::collections::HashSet<String>,
             std::collections::HashSet<String>,
             std::collections::HashSet<String>,
@@ -23569,8 +27740,27 @@ impl Index {
                     _ => {}
                 }
             }
-            (tf, ef, kw, num, bf)
+            // #3464: object leaves have side-cars of their own. A non-text
+            // leaf's side-car is keyword-analysed, so the projection must look
+            // it up by whole value (`exact_fields`), and a keyword leaf's
+            // `term` may project onto it (`object_kw`, the projection's
+            // keyword set only: the columnar scorers keep top-level `kw`).
+            // Text leaves stay out of `tf`, which is also the field-less
+            // expansion; patterns reach them through #3413's expansion.
+            let mut object_kw: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for (path, field_type) in crate::memtable::fts_object_leaf_paths(&schema_guard.schema) {
+                if matches!(field_type, FieldType::Text) {
+                    continue;
+                }
+                if matches!(field_type, FieldType::Keyword) {
+                    object_kw.insert(path.clone());
+                }
+                ef.insert(path);
+            }
+            (tf, ef, kw, num, bf, object_kw)
         };
+        let fts_kw_all: std::collections::HashSet<String> =
+            kw_fields.union(&object_kw_fields).cloned().collect();
         // #1359: `query_node_to_fts_projected` projects a `QueryNode::Term` on a
         // `FieldType::Keyword` field into `FtsQuery::Term` so a `bool` or
         // `dis_max` combining a text clause and a keyword `term` clause does
@@ -23596,7 +27786,7 @@ impl Index {
                         break if matches!(other, QueryNode::Term { .. }) {
                             &empty_kw_fields
                         } else {
-                            &kw_fields
+                            &fts_kw_all
                         };
                     }
                 }
@@ -23670,6 +27860,20 @@ impl Index {
             None
         };
         let fs_min_passed = std::sync::atomic::AtomicU64::new(0);
+        // #3512: a `field_value_factor` with no `missing` fails the request on
+        // the first scored doc without a value for its field, as ES does. ES
+        // only scores when the page is ranked by score (or `min_score` needs
+        // one), so a field sort or a count-only request does not fail. The
+        // scorer records the field; the request fails after the scan.
+        let fvf_needs_value: bool = matches!(
+            peeled_fs,
+            Some((QueryNode::FunctionScore { functions, .. }, _))
+                if functions.iter().any(|f| {
+                    f.field_value_factor.as_ref().is_some_and(|v| v.missing.is_none())
+                })
+        ) && ((size > 0 && !field_sort_active)
+            || request.min_score.is_some());
+        let fvf_missing_field = std::sync::OnceLock::<String>::new();
         // Population max over every score the brute scorer computes.  Under
         // a field sort only ~page hits survive the heap, but ES's
         // `track_scores: true` max_score is the max over ALL matches — the
@@ -23736,6 +27940,11 @@ impl Index {
                     max_boost,
                 } = fs_node
                 {
+                    if fvf_needs_value && fvf_missing_field.get().is_none() {
+                        if let Some(field) = fvf_field_without_value(functions, src, &dmq_schema) {
+                            let _ = fvf_missing_field.set(field.to_string());
+                        }
+                    }
                     let base = leaf_base_const
                         .unwrap_or_else(|| score_query_against_doc(inner, src, &dmq_schema))
                         * outer_boost;
@@ -23762,6 +27971,15 @@ impl Index {
             score
         };
         let score_doc: &(dyn Fn(&Value, &str) -> f32 + Send + Sync) = &score_doc;
+        // #3465: whether `score_doc` gives every match the same score. Only
+        // then may a full stored-scan collector keep a segment's first
+        // matches; otherwise it keeps the segment's best by score.
+        // Keyword term/match leaves count as untied here (always safe: it
+        // only costs the displacement scoring); the doc-values check that can
+        // prove them tied runs below, and only for `scan_early_stop` (#3497).
+        let scan_scores_tied: bool = ids_only
+            || (peeled_fs.is_none()
+                && (leaf_base_const.is_some() || scan_score_is_constant(query, &|_| false)));
 
         // Helper: admit a hit into the bounded `all_hits` collector.
         //
@@ -23797,6 +28015,15 @@ impl Index {
         // input and the surviving tied documents were decided by shard-walk
         // order: `size:5` and `size:1000` disagreed on a 600-document
         // all-tied memtable.
+        // #3508: the score the id-only memtable arms (`AllDocIds`,
+        // `DocValuesHits`) give each hit. A filter-only `bool` scores 0.0, as
+        // ES does and as the segment executors and `score_query_against_doc`
+        // do; every other shape keeps the brute path's constant 1.0.
+        // #3524: any constant-scoring shape scores its ES constant here, the
+        // value `score_query_against_doc` gives the same doc once it is in a
+        // segment: `bool{filter, boost: 2}` 0.0, `bool{must:[constant_score
+        // {boost: B}]}` B (both were 1.0, so the order changed at `_flush`).
+        let mem_id_hit_score: f32 = es_constant_score(query).unwrap_or(1.0);
         macro_rules! admit_hit {
             ($hit:expr) => {{
                 total_count += 1;
@@ -23871,7 +28098,7 @@ impl Index {
                                 topk.offer(
                                     Hit {
                                         id,
-                                        score: 1.0,
+                                        score: mem_id_hit_score,
                                         source,
                                         seq_no,
                                         version,
@@ -23892,7 +28119,7 @@ impl Index {
                             seen_ids.insert(id.clone());
                             all_hits.push(Hit {
                                 id,
-                                score: 1.0,
+                                score: mem_id_hit_score,
                                 source: Value::Null,
                                 // Deferred with `source`: `fill_memtable_sources`
                                 // resolves both from the SAME read once this
@@ -24059,6 +28286,9 @@ impl Index {
         } else {
             None
         };
+        // #3492: the date fields whose `constant_score` range leaves project
+        // to per-segment doc-values match sets (`DateDocs`).
+        let date_doc_fields = date_doc_field_names(&dmq_schema);
         // Exact memtable match total captured by the fused DV walk below and
         // threaded into `try_shortcut_count`, whose bool-conjunction arm
         // then skips its DUPLICATE memtable walk (mixed-RUW Fix 1: the
@@ -24136,11 +28366,13 @@ impl Index {
                     self.build_collection_stats(
                         &snap,
                         query,
+                        &dmq_schema,
                         &text_fields,
                         &exact_fields,
                         fts_kw_fields,
                         mem_doc_count,
                         pinned_probe,
+                        &date_doc_fields,
                     )
                     .map(Arc::new)
                 })
@@ -24149,8 +28381,26 @@ impl Index {
 
         let unindexed_dv_text_match = has_unindexed_doc_values_text_match(query, &dmq_schema);
 
+        // #3349: set when the memtable arm below scored its hits with exact
+        // BM25 through `mem_score_plan`; read by `exact_bm25_page`.
+        let mut mem_exact_bm25 = false;
         let mem_snapshot = {
             let mem = &*self.memtable;
+            // #3329: the analyzer the multi_match / phrase / filtered-bool
+            // memtable arms count query tokens with. Taken once, and only for
+            // the shapes those arms can serve (a shard read lock per call).
+            let mem_analyzer = if mem_doc_count > 0
+                && matches!(
+                    query,
+                    QueryNode::MultiMatch { .. }
+                        | QueryNode::MatchPhrase { .. }
+                        | QueryNode::Bool { .. }
+                        | QueryNode::QueryString { .. }
+                ) {
+                mem.default_analyzer()
+            } else {
+                None
+            };
             if mem_doc_count == 0 {
                 MemSnapshot::Empty
             } else if matches!(query, QueryNode::MatchAll) && size == 0 && request.aggs.is_none() {
@@ -24277,6 +28527,242 @@ impl Index {
                     MemSnapshot::Empty
                 } else {
                     let uncollected = mem_total.saturating_sub(hits.len() as u64);
+                    MemSnapshot::FtsHits(
+                        hits.into_iter().map(|h| (h.doc_id, h.score)).collect(),
+                        uncollected,
+                    )
+                }
+            } else if let Some((mm_subs, mm_tie)) =
+                multi_match_mem_fts_subs(query, &dmq_schema, &text_fields, mem_analyzer.as_deref())
+            {
+                // #3329: a field-centric `multi_match` used to fall through
+                // to the stored-doc scan, whose scorer gives 1.0 per matched
+                // field — every buffered hit tied and the ranking changed at
+                // flush (BEIR scifact nDCG@10 0.19 unflushed vs 0.62
+                // flushed). Score each field through the SAME memtable BM25
+                // path a standalone `match` takes and combine per doc like the
+                // segment projection: MAX for `best_fields`, SUM for
+                // `most_fields` / `cross_fields`. Same ghost-window widening
+                // as the `dis_max` arm above.
+                let mem_limit = if self.store.version_map.ghost_events() > 0 {
+                    usize::MAX
+                } else {
+                    fetch_limit
+                };
+                let mem_stats = collection_stats();
+                let (hits, mem_total) = mem.search_dis_max_boosted_with_total_using(
+                    &mm_subs,
+                    mm_tie,
+                    mem_limit,
+                    mem_stats.as_deref(),
+                );
+                if hits.is_empty() {
+                    MemSnapshot::Empty
+                } else {
+                    let uncollected = mem_total.saturating_sub(hits.len() as u64);
+                    MemSnapshot::FtsHits(
+                        hits.into_iter().map(|h| (h.doc_id, h.score)).collect(),
+                        uncollected,
+                    )
+                }
+            } else if let Some(ph_subs) = self
+                .scan_phrase_analyzer()
+                .is_none()
+                .then(|| {
+                    phrase_mem_fts_subs(query, &dmq_schema, &text_fields, mem_analyzer.as_deref())
+                })
+                .flatten()
+            {
+                // #3329: `match_phrase` and `multi_match` `type: phrase` fell
+                // to the stored-doc scan too (1.0 per hit). Score each field
+                // like a `match` of the phrase text — what the segment's
+                // `execute_phrase` sums for a matching doc — gated by the
+                // stored-doc phrase predicate the scan already used, combined
+                // by MAX (dis_max, tie 0.0) like the segment projection.
+                // Each sub runs UNCAPPED inside
+                // `search_dis_max_gated_with_total_using` (a capped page could
+                // lose a gated hit); only the combined list is capped.
+                // Standard text analyzer only: under a non-standard one
+                // (`code`, #3285) the scan's phrase predicate needs the
+                // `ScanPhraseAnalyzer` scope and the segment phrase walks
+                // stacked positions, so that index keeps the doc-scan route.
+                let mem_limit = if self.store.version_map.ghost_events() > 0 {
+                    usize::MAX
+                } else {
+                    fetch_limit
+                };
+                let subs: Vec<(&str, &str, f32)> = ph_subs.iter().map(|(sub, _)| *sub).collect();
+                let admit = |i: usize, doc_id: &str| {
+                    mem.get_doc_source_arc(doc_id).is_some_and(|src| {
+                        doc_matches_query_typed(&ph_subs[i].1, &src, &dmq_schema)
+                    })
+                };
+                let mem_stats = collection_stats();
+                let (hits, mem_total) = mem.search_dis_max_gated_with_total_using(
+                    &subs,
+                    0.0,
+                    mem_limit,
+                    mem_stats.as_deref(),
+                    &admit,
+                );
+                if hits.is_empty() {
+                    MemSnapshot::Empty
+                } else {
+                    let uncollected = mem_total.saturating_sub(hits.len() as u64);
+                    MemSnapshot::FtsHits(
+                        hits.into_iter().map(|h| (h.doc_id, h.score)).collect(),
+                        uncollected,
+                    )
+                }
+            } else if let Some((bf_plan, bf_must, bf_gate)) =
+                bool_filter_mem_fts_must(query, &dmq_schema, &text_fields, mem_analyzer.as_deref())
+            {
+                // #2403: `bool{must:[match], filter|must_not:[..]}` used to
+                // fall through to the stored-doc scan, which scored every
+                // buffered match with the IDF-less `1 + ln(1 + tf)` while the
+                // bare `match` took the BM25 arm below, so the ranking changed
+                // at flush. `filter` and `must_not` are non-scoring
+                // (`BooleanClause.isScoring()`, BooleanClause.java:84-87), so
+                // score the `must` clause through the SAME memtable BM25 path
+                // the bare `match` takes, then keep only the hits the gate
+                // admits. UNCAPPED: the gate runs after scoring, so a capped
+                // list could drop a hit the gate would keep, and the consume
+                // arm's ghost-window liveness filter needs every hit anyway.
+                //
+                // #3329: a `multi_match` `must` scores through the same
+                // per-field combine as the standalone `multi_match` arm above.
+                let mem_stats = collection_stats();
+                let (hits, _) = match bf_plan {
+                    MemFtsMust::Match(bf_field, bf_text) => {
+                        let mut field_boosts: std::collections::HashMap<String, f32> =
+                            std::collections::HashMap::new();
+                        collect_field_boosts(bf_must, &mut field_boosts);
+                        mem.search_text_boosted_with_total_using(
+                            bf_text,
+                            &[bf_field],
+                            usize::MAX,
+                            &field_boosts,
+                            mem_stats.as_deref(),
+                        )
+                    }
+                    MemFtsMust::MultiMatch(subs, tie) => mem
+                        .search_dis_max_boosted_with_total_using(
+                            &subs,
+                            tie,
+                            usize::MAX,
+                            mem_stats.as_deref(),
+                        ),
+                };
+                // Same conservative `_id` detection as the doc-scan arm: only
+                // a gate that can read `_id` pays for injecting it.
+                let gate_may_read_id: bool = serde_json::to_string(&bf_gate)
+                    .map(|s| s.contains("_id") || s.contains("Ids") || s.contains("ids"))
+                    .unwrap_or(true);
+                let kept: Vec<(String, f32)> = hits
+                    .into_iter()
+                    .filter(|h| {
+                        let Some(source) = mem.get_doc_source_arc(&h.doc_id) else {
+                            return false;
+                        };
+                        if !gate_may_read_id || source.get("_id").is_some() {
+                            return doc_matches_query_typed(&bf_gate, &source, &dmq_schema);
+                        }
+                        let mut with_id = (*source).clone();
+                        if let Some(obj) = with_id.as_object_mut() {
+                            obj.insert("_id".to_string(), Value::String(h.doc_id.clone()));
+                        }
+                        doc_matches_query_typed(&bf_gate, &with_id, &dmq_schema)
+                    })
+                    .map(|h| (h.doc_id, h.score))
+                    .collect();
+                if kept.is_empty() {
+                    MemSnapshot::Empty
+                } else {
+                    MemSnapshot::FtsHits(kept, 0)
+                }
+            } else if let Some(plan) = mem_analyzer
+                .as_deref()
+                .and_then(|analyzer| {
+                    mem_score_plan(
+                        query,
+                        &MemPlanCtx {
+                            schema: &dmq_schema,
+                            text_fields: &text_fields,
+                            exact_fields: &exact_fields,
+                            analyzer,
+                            phrase_ok: self.scan_phrase_analyzer().is_none(),
+                        },
+                    )
+                })
+                .filter(|_| {
+                    pinned_probe.is_none()
+                        && query_node_to_fts_projected(
+                            query,
+                            &text_fields,
+                            &exact_fields,
+                            fts_kw_fields,
+                            self.segment_analyzer_binding(),
+                            None,
+                            DateDocs::Decline,
+                        )
+                        .is_some()
+                })
+            {
+                // #3349: a `bool` of scoring leaves (the `xerj search` body:
+                // `should` of `multi_match` + phrases + `constant_score`
+                // coverage clauses; `query_string` / `simple_query_string`
+                // with `fields`, which parse to `bool`s of `dis_max` /
+                // `multi_match`) fell to the stored-doc scan, whose scorer has
+                // no IDF, so the ranking changed at flush. Score every leaf
+                // through the memtable BM25 path and combine per doc the way
+                // the segment's `FtsQuery` executor combines the projection
+                // (`mem_score_plan`). Taken only when the segment side
+                // projects the same tree, so both arms score the same way.
+                // UNCAPPED inside (a gate or `minimum_should_match` runs after
+                // scoring); the combined list is capped like the arms above.
+                let mem_limit = if self.store.version_map.ghost_events() > 0 {
+                    usize::MAX
+                } else {
+                    fetch_limit
+                };
+                let gate_may_read_id = |gate: &QueryNode| -> bool {
+                    serde_json::to_string(gate)
+                        .map(|s| s.contains("_id") || s.contains("Ids") || s.contains("ids"))
+                        .unwrap_or(true)
+                };
+                let admit = |gate: &QueryNode, doc_id: &str| -> bool {
+                    let Some(source) = mem.get_doc_source_arc(doc_id) else {
+                        return false;
+                    };
+                    if source.get("_id").is_some() || !gate_may_read_id(gate) {
+                        return doc_matches_query_typed(gate, &source, &dmq_schema);
+                    }
+                    let mut with_id = (*source).clone();
+                    if let Some(obj) = with_id.as_object_mut() {
+                        obj.insert("_id".to_string(), Value::String(doc_id.to_string()));
+                    }
+                    doc_matches_query_typed(gate, &with_id, &dmq_schema)
+                };
+                let mem_stats = collection_stats();
+                let mut hits: Vec<crate::memtable::MemtableHit> =
+                    exec_mem_score_plan(&plan, mem, mem_stats.as_deref(), &admit)
+                        .into_iter()
+                        .map(|(doc_id, (score, seq_no))| crate::memtable::MemtableHit {
+                            doc_id,
+                            score,
+                            seq_no,
+                        })
+                        .collect();
+                // These hits carry exact BM25, so the page-local IDF
+                // rescore must leave them alone (see `exact_bm25_page`).
+                mem_exact_bm25 = true;
+                if hits.is_empty() {
+                    MemSnapshot::Empty
+                } else {
+                    crate::memtable::sort_hits_by_page_key(&mut hits);
+                    let total = hits.len() as u64;
+                    hits.truncate(mem_limit);
+                    let uncollected = total.saturating_sub(hits.len() as u64);
                     MemSnapshot::FtsHits(
                         hits.into_iter().map(|h| (h.doc_id, h.score)).collect(),
                         uncollected,
@@ -24619,6 +29105,9 @@ impl Index {
             }
             MemSnapshot::DocsForScan(docs) => {
                 // Lock already released — scan docs without holding the memtable lock.
+                // #3285: no `.await` in this arm, so the scoped analyzer
+                // stays on this thread for the whole walk.
+                let _phrase_analyzer = ScanPhraseAnalyzer::enter(self.scan_phrase_analyzer());
                 //
                 // `_id` injection (a full per-doc Object clone) is only
                 // observable when the query tree can actually read `_id`
@@ -24637,7 +29126,16 @@ impl Index {
                 // direction, the same argument the segment walk's `page_worst`
                 // relies on.
                 let mut scan_worst: Option<(f32, u64, String)> = None;
-                for (seq_no, doc_id, source) in docs {
+                for (scanned, (seq_no, doc_id, source)) in docs.into_iter().enumerate() {
+                    // Cooperative deadline (#2431): this per-document walk
+                    // of the whole memtable is the `mem_admit` phase that
+                    // ran 115 s on rc.97 with no check at all. Stop like the
+                    // segment walk does: partial hits, `timed_out: true`.
+                    // Checked on the first document and every 256 after.
+                    if scanned % 256 == 0 && std::time::Instant::now() >= search_deadline {
+                        deadline_exceeded = true;
+                        break;
+                    }
                     let matched = if let QueryNode::Ids { values } = query {
                         values.iter().any(|v| v == doc_id.as_str())
                     } else if !query_may_read_id || source.get("_id").is_some() {
@@ -24877,11 +29375,18 @@ impl Index {
         // matching via the per-segment ghost bitmaps). Only a non-empty
         // memtable — rows with no doc-values columns — keeps the brute path.
         let scored_fast_ready: bool = scored_plan.is_some() && self.memtable.doc_count() == 0;
-        let shortcut_count: Option<u64> = if scored_fast_ready {
+        let mut shortcut_count: Option<u64> = if scored_fast_ready {
             None
         } else {
-            self.try_shortcut_count(query, &snap, is_match_all, mem_matches_known, &dmq_schema)
-                .await
+            self.try_shortcut_count(
+                query,
+                &snap,
+                is_match_all,
+                mem_matches_known,
+                &dmq_schema,
+                count_only,
+            )
+            .await
         };
 
         // Whether this query resolves to an FTS (inverted-index) search.  The
@@ -24907,6 +29412,7 @@ impl Index {
             fts_kw_fields,
             self.segment_analyzer_binding(),
             pinned_probe,
+            DateDocs::Probe(&date_doc_fields),
         )
         .is_some();
 
@@ -24941,12 +29447,42 @@ impl Index {
         let agg_filter: Option<Value> = if is_match_all {
             None
         } else {
-            query_node_to_agg_filter(query)
+            query_node_to_agg_filter(query, &dmq_schema)
         };
+        // #3510: a filter-only `bool` (`must`/`filter`, nested, under
+        // `constant_score`) projects to an FTS conjunction as a whole, so
+        // `query_needs_fts` kept it off this path even when every leaf takes
+        // it on its own (`term cat` and `range n` each do; `bool.filter
+        // [term cat, range n]` ran the brute `_source` corpus). The columnar
+        // filter is the AND of its leaves, so the bool matches the brute path
+        // exactly when each leaf does: the leaf converts
+        // (`agg_filter.is_some()` covers the whole tree) and would not need
+        // FTS alone. A leaf that does (a `term` on analysed text, `match`)
+        // keeps the bool on the brute path. Each leaf is projected exactly as
+        // it would be at the top level, where a keyword `term` sees no FTS
+        // keyword fields (#1359, `fts_kw_fields` above).
+        let fts_conjunction_columnar = query_needs_fts
+            && agg_filter.is_some()
+            && filter_conjunction_leaves_all(query, &|leaf| {
+                query_node_to_fts_projected(
+                    leaf,
+                    &text_fields,
+                    &exact_fields,
+                    if matches!(leaf, QueryNode::Term { .. }) {
+                        &empty_kw_fields
+                    } else {
+                        fts_kw_fields
+                    },
+                    self.segment_analyzer_binding(),
+                    pinned_probe,
+                    DateDocs::Probe(&date_doc_fields),
+                )
+                .is_none()
+            });
         if size == 0
             && request.aggs.is_some()
             && request.min_score.is_none()
-            && !query_needs_fts
+            && (!query_needs_fts || fts_conjunction_columnar)
             && (is_match_all || agg_filter.is_some())
         {
             if let Some(aggs_def) = &request.aggs {
@@ -25014,6 +29550,23 @@ impl Index {
         // Cold score-ordered FTS hits whose `_source` is read only once the
         // segment loop has settled the page: `_id` -> (segment, row).
         let mut deferred_sources: HashMap<String, (String, u32, u64)> = HashMap::new();
+        // #3018: a hybrid leg (`defer_source`) whose page reads nothing from
+        // `_source`. Its score-ordered FTS walk reads each candidate's `_id`
+        // alone from a warm segment too (as the cold walk already does), and
+        // when the page is exact BM25 the deferred sources are left for the
+        // hybrid executor to read for its fused page only.
+        let defer_walk: bool = request.defer_source
+            && request.sort.is_empty()
+            && request.search_after.is_none()
+            && request.aggs.is_none()
+            && request.collapse.is_none()
+            && request.rescore.is_empty()
+            && request.min_score.is_none()
+            && !request.explain
+            && request.highlight.is_none()
+            && request.fields.is_empty()
+            && request.script_fields.is_none()
+            && !query_may_read_source_after_scoring(query);
         let materialisation_limit: usize = if mem_doc_count == 0
             && !deletes_present
             && size > 0
@@ -25046,11 +29599,19 @@ impl Index {
         let mut fs_fast_applied = false;
         if let Some(fvf) = fs_fast_fvf {
             if !deletes_present {
+                let unmapped_means_absent = matches!(
+                    self.dynamic_mode(&*self.schema.read().await),
+                    xerj_common::schema::DynamicMapping::Dynamic
+                        | xerj_common::schema::DynamicMapping::Strict
+                );
                 if let Some((hits, total)) = self.function_score_columnar(
                     fvf,
                     &snap.segments,
                     &segments_dir,
                     materialisation_limit,
+                    &dmq_schema,
+                    unmapped_means_absent,
+                    &fvf_missing_field,
                 ) {
                     seen_ids.clear();
                     seen_ids.extend(hits.iter().map(|h| h.id.clone()));
@@ -25059,6 +29620,11 @@ impl Index {
                     fs_fast_applied = true;
                 }
             }
+        }
+        if let Some(field) = fvf_missing_field.get() {
+            return Err(EngineError::Common(xerj_common::XerjError::invalid_query(
+                fvf_missing_value_reason(field),
+            )));
         }
 
         // ── Columnar scored-family fast path ──────────────────────────────
@@ -25090,7 +29656,9 @@ impl Index {
         // score unification lands (#354 / #188). Mixed pages therefore keep
         // today's behaviour; a fully-flushed index gets exact BM25.
         let mut fts_scored_applied = false;
-        let mut heuristic_scored_applied = mem_doc_count > 0;
+        // #3349: memtable hits from the `mem_score_plan` arm are exact BM25
+        // against the same statistics as the segments, so they do not arm it.
+        let mut heuristic_scored_applied = mem_doc_count > 0 && !mem_exact_bm25;
         if let Some(plan) = &scored_plan {
             if scored_fast_ready {
                 if let Some((hits, total, from_applied)) = self.scored_columnar(
@@ -25114,6 +29682,35 @@ impl Index {
                     total_count = total;
                     scored_fast_applied = true;
                     scored_from_applied = from_applied;
+                }
+            }
+        }
+        // #3412: `scored_columnar` bails on a segment with no column for its
+        // field — always the case for a keyword field that went multi-valued —
+        // and the shortcut count was skipped above because it was expected to
+        // run. A count-only request then decoded every segment just to tally a
+        // number the FTS dictionary already holds. Only the term shape that
+        // oracle covers is re-probed, and only for count-only requests (see
+        // the `fts_keyword_oracle` parameter for why a page may not use it).
+        if count_only && scored_fast_ready && !scored_fast_applied && shortcut_count.is_none() {
+            let peeled = match query {
+                QueryNode::Constant { query, .. } | QueryNode::Boosted { query, .. } => {
+                    query.as_ref()
+                }
+                other => other,
+            };
+            if let QueryNode::Term { field, value, .. } = peeled {
+                if keyword_fts_term_oracle(&dmq_schema, field, value).is_some() {
+                    shortcut_count = self
+                        .try_shortcut_count(
+                            query,
+                            &snap,
+                            is_match_all,
+                            mem_matches_known,
+                            &dmq_schema,
+                            true,
+                        )
+                        .await;
                 }
             }
         }
@@ -25167,6 +29764,7 @@ impl Index {
                 fts_kw_fields,
                 self.segment_analyzer_binding(),
                 pinned_probe,
+                DateDocs::Probe(&date_doc_fields),
             );
             let needs_fts = fts_query_probe.is_some();
             // #361: a bool with a non-projectable non-scoring (`filter`/`must_not`)
@@ -25183,6 +29781,7 @@ impl Index {
                     fts_kw_fields,
                     self.segment_analyzer_binding(),
                     pinned_probe,
+                    DateDocs::Probe(&date_doc_fields),
                 );
             // A `query_string` whose projection DECLINED still has to be
             // answered by the stored-doc scan — an over-cap `tokens × fields`
@@ -25241,6 +29840,101 @@ impl Index {
             // itself is made delete-aware. (`deletes_present` hoisted above.)
             let count_authoritative: bool = !query_needs_fts
                 && (is_match_all_effective || (shortcut_count.is_some() && !deletes_present));
+            // #3497: F1's early stops (a segment's scan stops at its first
+            // `materialisation_limit` matches; a segment whose docs all
+            // arrived after the worst kept hit is skipped) assume every match
+            // scores the same, so the first matches in arrival order ARE the
+            // best. A shortcut count does not imply that: `bool{should:[term,
+            // range]}` resolves its count from doc values, yet a doc matching
+            // both clauses outscores one matching a single clause, and the
+            // bounded page kept the earlier, lower-scoring docs (size:1 named
+            // d00001 where the full page starts d00003). When scores can differ
+            // the scan walks every match and keeps each segment's best by
+            // score (#3465); the cross-segment merge then keeps the global
+            // best. `count_authoritative` still lets the shortcut stand in for
+            // `hits.total`. A field-sorted page offers every match to its
+            // heap either way, so this changes nothing there.
+            let scan_early_stop: bool = count_authoritative
+                && (scan_scores_tied
+                    || (peeled_fs.is_none()
+                        && scan_score_is_constant(query, &|leaf| {
+                            self.leaf_scan_score_tied(leaf, &kw_fields, &num_fields, &bool_fields)
+                        })));
+            // #3509: when scores can differ (no tied early stop), a bound on
+            // every match's score (`scan_score_upper_bound`, WAND / MaxScore)
+            // still lets the scan stop: a segment ends once its share of the
+            // collector is full at the ceiling, a later segment is skipped once
+            // the page is, and a match whose own bound cannot beat the kept
+            // hits is not parsed. Same preconditions as F1 (the shortcut holds
+            // `hits.total`), plus: `score_doc` is `score_query_against_doc`
+            // (no function_score, no leaf constant), relevance order, and
+            // nothing reads matches beyond the page (aggs, min_score,
+            // collapse, rescore).
+            let score_bound_leaf = |leaf: &QueryNode| {
+                self.leaf_score_bound(leaf, &kw_fields, &num_fields, &bool_fields)
+            };
+            let score_bound_ceiling: Option<f32> = if count_authoritative
+                && !scan_early_stop
+                && !count_only
+                && !ids_only
+                && sort_topk.is_none()
+                && peeled_fs.is_none()
+                && leaf_base_const.is_none()
+                && request.min_score.is_none()
+                && request.aggs.is_none()
+                && request.collapse.is_none()
+                && request.rescore.is_empty()
+            {
+                scan_score_upper_bound(query, &score_bound_leaf)
+            } else {
+                None
+            };
+            // A top-level `bool`'s clause bounds, in scorer order, with each
+            // `should` leaf kept for its per-segment position set
+            // (`ScanScoreBound::clauses`). `must` clauses always match.
+            let score_bound_clauses: Vec<(f32, Option<&QueryNode>)> = {
+                let mut top = query;
+                while let QueryNode::Named { query: inner, .. } = top {
+                    top = inner;
+                }
+                match top {
+                    QueryNode::Bool { must, should, .. }
+                        if score_bound_ceiling.is_some()
+                            && !has_analyzed_text_term_leaf(query, &dmq_schema) =>
+                    {
+                        must.iter()
+                            .map(|c| (c, None))
+                            .chain(should.iter().map(|c| (c, Some(c))))
+                            .map(|(c, leaf)| {
+                                scan_score_upper_bound(c, &score_bound_leaf).map(|b| (b, leaf))
+                            })
+                            .collect::<Option<Vec<_>>>()
+                            .unwrap_or_default()
+                    }
+                    _ => Vec::new(),
+                }
+            };
+            // Read-under-write bool collapse: `bool{must:[keyword term],
+            // filter:[range]}` takes the `residual_gate` FTS pass whenever the
+            // memtable holds a document (`scored_columnar` needs it empty).
+            // That pass decodes and re-tests EVERY match of every segment just
+            // to tally `hits.total` — ~4.5 µs per match, 6.6 s at 1.4M
+            // matches, while the same index with an empty memtable answers in
+            // ~20 ms. When the doc-values shortcut already holds the exact
+            // total (same delete-blind gate as F1 above), a segment can stop
+            // after it has admitted its own best `materialisation_limit` hits:
+            // `seg_hits` is sorted (score DESC, position ASC) and positions are
+            // `seq_no` order, so later hits of the same segment cannot displace
+            // them. The post-loop overwrite then takes the shortcut total.
+            let residual_bounded_ok: bool = residual_gate
+                && !count_only
+                && !deletes_present
+                && sort_topk.is_none()
+                && shortcut_count.is_some()
+                && request.aggs.is_none()
+                && request.min_score.is_none()
+                && request.collapse.is_none()
+                && request.rescore.is_empty();
 
             // Whether a Regexp query's field is keyword-typed — gates the
             // FST term-dictionary route of the regexp pre-filter (computed
@@ -25312,7 +30006,7 @@ impl Index {
                 // Segments that CAN compete are scanned, and the cross-segment
                 // merge at the bottom of the loop re-selects the best `cap` by
                 // the same comparator the final page sort uses.
-                if count_authoritative && all_hits.len() >= materialisation_limit {
+                if scan_early_stop && all_hits.len() >= materialisation_limit {
                     if scan_page_worst.is_none() {
                         scan_page_worst = self.worst_page_key(&all_hits);
                     }
@@ -25324,10 +30018,26 @@ impl Index {
                         Some(_) => {}
                     }
                 }
+                // #3509: no match here scores above the ceiling, so once the
+                // page's worst kept hit is above it, or at it and earlier than
+                // every doc of this segment, nothing here can displace it.
+                if let Some(ceiling) = score_bound_ceiling {
+                    if all_hits.len() >= materialisation_limit {
+                        if scan_page_worst.is_none() {
+                            scan_page_worst = self.worst_page_key(&all_hits);
+                        }
+                        if scan_page_worst.as_ref().is_some_and(|w| {
+                            w.0 > ceiling || (w.0 >= ceiling && meta.min_seq_no > w.1)
+                        }) {
+                            note_score_bound_prune();
+                            continue;
+                        }
+                    }
+                }
                 // Cooperative deadline: stop fanning into further segments
                 // once the request timeout has elapsed — partial results
                 // with `timed_out: true`, exactly like ES.
-                if std::time::Instant::now() >= search_deadline {
+                if fanout_deadline_armed() && std::time::Instant::now() >= search_deadline {
                     deadline_exceeded = true;
                     break;
                 }
@@ -25390,7 +30100,7 @@ impl Index {
                     // `timed_out: false`).
                     let searcher =
                         FtsSearcher::new(Arc::clone(&reader), Arc::clone(&self.registry))
-                            .with_deadline(Some(search_deadline))
+                            .with_deadline(fanout_deadline_armed().then_some(search_deadline))
                             // #188: index-wide BM25 statistics — one union of
                             // avgdl/N/df over every segment plus the memtable,
                             // so `_score` stops depending on which segment a
@@ -25404,16 +30114,31 @@ impl Index {
                     // segment alone falls through to the stored-doc scan below.
                     let pinned_positions = pinned_probe
                         .and_then(|_| self.id_pos_map_for(seg_id.as_str(), meta.doc_count));
-                    let fts_query = query_node_to_fts_projected(
+                    // #3492: this segment's match sets for the date leaves.
+                    // `None` (a leaf whose set cannot be built) sends this
+                    // segment to the stored-doc scan: the probe already
+                    // counted the leaf as projectable, so declining it inside
+                    // a `filter` would drop the clause instead.
+                    let date_docs_map = self.date_docs_for_segment(
+                        &segments_dir,
+                        seg_id.as_str(),
+                        meta.doc_count,
                         query,
-                        &text_fields,
-                        &exact_fields,
-                        fts_kw_fields,
-                        self.segment_analyzer_binding(),
-                        pinned_positions
-                            .as_ref()
-                            .map(|map| PinnedIds::Positions(map)),
+                        &date_doc_fields,
                     );
+                    let fts_query = date_docs_map.as_ref().and_then(|date_docs_map| {
+                        query_node_to_fts_projected(
+                            query,
+                            &text_fields,
+                            &exact_fields,
+                            fts_kw_fields,
+                            self.segment_analyzer_binding(),
+                            pinned_positions
+                                .as_ref()
+                                .map(|map| PinnedIds::Positions(map)),
+                            DateDocs::Segment(&date_doc_fields, date_docs_map),
+                        )
+                    });
 
                     // Count-only fast path for single-term FTS queries:
                     // call `term_doc_freq` directly on the segment reader
@@ -25460,9 +30185,18 @@ impl Index {
                         // naming fields this segment never indexed (they can
                         // only match nothing here) and keep the postings path;
                         // if nothing survives, fall through as before.
-                        let fq =
-                            prune_missing_should_fields(&fq, &|f| reader.field_stats(f).is_some())
-                                .unwrap_or(fq);
+                        // #3464: a missing DOTTED field is not "no values
+                        // here". An object leaf in a segment built before it
+                        // had side-cars (or a multi-field, which never has
+                        // one) still has values in the stored documents, so
+                        // its clause must stay and send this segment to the
+                        // scan. Pruning it dropped those matches: `bool
+                        // should [match meta.title, match title]` found
+                        // nothing on meta.title after `_flush`.
+                        let fq = prune_missing_should_fields(&fq, &|f| {
+                            f.contains('.') || reader.field_stats(f).is_some()
+                        })
+                        .unwrap_or(fq);
                         let fts_has_field = {
                             let mut qf: Vec<String> = Vec::new();
                             collect_fts_query_fields(&fq, &mut qf);
@@ -25601,7 +30335,16 @@ impl Index {
                                                 .and_then(|d| d.get(pos as usize).cloned())
                                         }
                                     };
-                                    for sh in &seg_hits {
+                                    let mut seg_admitted: usize = 0;
+                                    for (scanned, sh) in seg_hits.iter().enumerate() {
+                                        // #2431: per-hit source reads + full
+                                        // query re-test over O(matches) hits.
+                                        if segment_deadline_hit(scanned, Some(search_deadline)) {
+                                            deadline_exceeded = true;
+                                            break;
+                                        }
+                                        #[cfg(test)]
+                                        RESIDUAL_HITS_DECODED.with(|c| c.set(c.get() + 1));
                                         let doc = match fetch(sh.doc_id) {
                                             Some(d) => d,
                                             None => continue,
@@ -25682,6 +30425,7 @@ impl Index {
                                                 topk.offer(hit, seq, self);
                                             } else {
                                                 all_hits.push(hit);
+                                                seg_admitted += 1;
                                                 #[cfg(test)]
                                                 RESIDUAL_HITS_PEAK
                                                     .with(|c| c.set(c.get().max(all_hits.len())));
@@ -25704,6 +30448,22 @@ impl Index {
                                                         materialisation_limit,
                                                     );
                                                     all_hits = kept;
+                                                }
+                                                // This segment has admitted its own best
+                                                // `materialisation_limit` hits; with the
+                                                // shortcut total standing in for the tally
+                                                // (`residual_bounded_ok`), the rest of its
+                                                // matches can only be counted, so stop. A
+                                                // shortcut already below the exact running
+                                                // tally is not trusted (it under-counts
+                                                // some field shapes, see the F1 overwrite).
+                                                if residual_bounded_ok
+                                                    && seg_admitted >= materialisation_limit
+                                                    && shortcut_count
+                                                        .is_some_and(|sc| total_count <= sc)
+                                                {
+                                                    residual_truncated = true;
+                                                    break;
                                                 }
                                             }
                                         }
@@ -25827,6 +30587,8 @@ impl Index {
                                                 sort_topk.as_mut().expect("gated on is_some"),
                                                 &mut seen_ids,
                                                 &mut discard,
+                                                Some(search_deadline),
+                                                &mut deadline_exceeded,
                                                 score_doc,
                                             );
                                             fts_sorted_handled = true;
@@ -26135,6 +30897,7 @@ impl Index {
                                         let past_window: std::cell::OnceCell<
                                             Option<Resident<StoredSlices>>,
                                         > = std::cell::OnceCell::new();
+                                        let identity_walk = defer_walk && sort_topk.is_none();
                                         let fetch_doc = |pos: u32| -> Option<Value> {
                                             if let Some(ids) = cold_ids.as_ref() {
                                                 // Identity only: `_source` is
@@ -26175,6 +30938,21 @@ impl Index {
                                                 let slice = slices
                                                     .bytes
                                                     .get(start as usize..end as usize)?;
+                                                // #3018: identity only, as
+                                                // the cold walk above; an
+                                                // escaped `_id` takes the
+                                                // full parse.
+                                                if identity_walk {
+                                                    if let Some(id) = extract_stored_id_str(slice) {
+                                                        let mut doc =
+                                                            serde_json::Map::with_capacity(1);
+                                                        doc.insert(
+                                                            "_id".to_string(),
+                                                            Value::String(id.to_string()),
+                                                        );
+                                                        return Some(Value::Object(doc));
+                                                    }
+                                                }
                                                 serde_json::from_slice::<Value>(slice).ok()
                                             } else {
                                                 whole_fallback
@@ -26199,7 +30977,14 @@ impl Index {
                                         ) {
                                             self.trim_page_to_cap(hits, materialisation_limit)
                                         };
-                                        for sh in &seg_hits {
+                                        for (scanned, sh) in seg_hits.iter().enumerate() {
+                                            // #2431: source decode per hit; under
+                                            // a sort this walks every match.
+                                            if segment_deadline_hit(scanned, Some(search_deadline))
+                                            {
+                                                deadline_exceeded = true;
+                                                break;
+                                            }
                                             // `seg_hits` descends by score, so once
                                             // a hit's score is STRICTLY below the
                                             // worst kept score, neither it nor any
@@ -26307,7 +31092,11 @@ impl Index {
                                             let source =
                                                 doc.get("_source").cloned().unwrap_or(Value::Null);
                                             seen_ids.insert(id.clone());
-                                            if cold_ids.is_some() {
+                                            if cold_ids.is_some()
+                                                || (defer_walk
+                                                    && slices_opt.is_some()
+                                                    && doc.get("_source").is_none())
+                                            {
                                                 deferred_sources.insert(
                                                     id.clone(),
                                                     (seg_id.to_string(), sh.doc_id, meta.doc_count),
@@ -26533,12 +31322,26 @@ impl Index {
                             // the pre-flush hit set — see
                             // `field_is_analyzed_text`).
                             None if field_is_analyzed_text(&dmq_schema, field) => None,
-                            None => self.build_term_prefilter_cached(
-                                &segments_dir,
-                                &seg_id,
-                                field,
-                                std::slice::from_ref(value),
-                            ),
+                            None => self
+                                .build_term_prefilter_cached(
+                                    &segments_dir,
+                                    &seg_id,
+                                    field,
+                                    std::slice::from_ref(value),
+                                )
+                                .or_else(|| {
+                                    // #3412: a multi-valued keyword field has
+                                    // no column in this segment; its FTS
+                                    // dictionary answers instead of a full
+                                    // stored decode + parse.
+                                    let term = keyword_fts_term_oracle(&dmq_schema, field, value)?;
+                                    self.build_keyword_term_fts_prefilter(
+                                        &segments_dir,
+                                        &seg_id,
+                                        field,
+                                        term,
+                                    )
+                                }),
                         }
                     } else if let QueryNode::Terms { field, values, .. } = query {
                         // Same field-sort narrowing as the Term arm (the
@@ -26569,6 +31372,35 @@ impl Index {
                                 field,
                                 values,
                             ),
+                        }
+                    } else if let QueryNode::Constant { query: inner, .. } = query {
+                        // #3412: `constant_score { filter: { term } }` matches
+                        // exactly what its inner `term` matches, so the same
+                        // exact position set applies (the score is the
+                        // constant, whatever the inner term would score).
+                        // Before, only a BARE `term` got a prefilter and this
+                        // common ES spelling parsed every stored doc.
+                        match inner.as_ref() {
+                            QueryNode::Term { field, value, .. }
+                                if !field_is_analyzed_text(&dmq_schema, field) =>
+                            {
+                                self.build_term_prefilter_cached(
+                                    &segments_dir,
+                                    &seg_id,
+                                    field,
+                                    std::slice::from_ref(value),
+                                )
+                                .or_else(|| {
+                                    let term = keyword_fts_term_oracle(&dmq_schema, field, value)?;
+                                    self.build_keyword_term_fts_prefilter(
+                                        &segments_dir,
+                                        &seg_id,
+                                        field,
+                                        term,
+                                    )
+                                })
+                            }
+                            _ => None,
                         }
                     } else if let QueryNode::Ids { values } = query {
                         // Resolve primary keys to stored positions via the
@@ -26651,7 +31483,7 @@ impl Index {
                         // `hits.total` (the 512-vs-847306 bench
                         // regression) and starve the top-N heap of
                         // candidates.
-                        let cap = if count_authoritative && sort_topk.is_none() {
+                        let cap = if scan_early_stop && sort_topk.is_none() {
                             Some(materialisation_limit)
                         } else {
                             None
@@ -26702,6 +31534,29 @@ impl Index {
                     // lookups + O(candidates) simd_json parses, no per-query
                     // decompress and no O(segment-bytes) brace re-scan.
                     let sorted_candidates_path = sort_topk.is_some() && sort_cand.is_some();
+                    // #3509: this segment's score bounds (see
+                    // `ScanScoreBound`). The page floor is the worst kept
+                    // score once earlier segments / the memtable filled it.
+                    let score_bound: Option<ScanScoreBound> =
+                        score_bound_ceiling.map(|ceiling| ScanScoreBound {
+                            ceiling,
+                            page_floor: if hits_before_segment >= materialisation_limit {
+                                all_hits.iter().map(|h| h.score).reduce(f32::min)
+                            } else {
+                                None
+                            },
+                            clauses: score_bound_clauses
+                                .iter()
+                                .map(|(bound, leaf)| {
+                                    (
+                                        *bound,
+                                        leaf.and_then(|l| {
+                                            self.bool_leaf_prefilter(&segments_dir, &seg_id, l)
+                                        }),
+                                    )
+                                })
+                                .collect(),
+                        });
                     if sorted_candidates_path && !is_match_all {
                         // The scan/hydrate below visits only the narrowed
                         // candidates, so its total tally is partial — flag
@@ -26750,6 +31605,8 @@ impl Index {
                                     sort_topk.as_mut().expect("gated on is_some"),
                                     &mut seen_ids,
                                     &mut total_count,
+                                    Some(search_deadline),
+                                    &mut deadline_exceeded,
                                     score_doc,
                                 );
                                 dbg_scan_ms += t_scan.elapsed().as_millis() as u64;
@@ -26779,7 +31636,7 @@ impl Index {
                             ids_only,
                             count_only,
                             scan_limit,
-                            count_authoritative,
+                            scan_early_stop,
                             &mut total_count,
                             &mut all_hits,
                             &mut seen_ids,
@@ -26791,6 +31648,8 @@ impl Index {
                             &mut dbg_walked,
                             &mut dbg_admitted,
                             score_doc,
+                            scan_scores_tied,
+                            score_bound.as_ref(),
                             &dmq_schema,
                         );
                         dbg_scan_ms += t_scan.elapsed().as_millis() as u64;
@@ -26833,11 +31692,15 @@ impl Index {
                                     ids_only,
                                     count_only,
                                     scan_limit,
-                                    count_authoritative,
+                                    scan_early_stop,
                                     &mut total_count,
                                     &mut all_hits,
                                     &mut seen_ids,
+                                    Some(search_deadline),
+                                    &mut deadline_exceeded,
                                     score_doc,
+                                    scan_scores_tied,
+                                    score_bound.as_ref(),
                                     &dmq_schema,
                                 );
                             }
@@ -26849,7 +31712,7 @@ impl Index {
                                     ids_only,
                                     count_only,
                                     scan_limit,
-                                    count_authoritative,
+                                    scan_early_stop,
                                     &mut total_count,
                                     &mut all_hits,
                                     &mut seen_ids,
@@ -26861,6 +31724,8 @@ impl Index {
                                     &mut dbg_walked,
                                     &mut dbg_admitted,
                                     score_doc,
+                                    scan_scores_tied,
+                                    score_bound.as_ref(),
                                     &dmq_schema,
                                 );
                             }
@@ -26892,7 +31757,7 @@ impl Index {
                                 .or_default();
                             Arc::clone(entry.value())
                         };
-                        let _flight_guard = flight.lock().ok();
+                        let _flight_guard = lock_stored_flight(&flight);
                         // Re-check both caches now that we hold this
                         // segment's flight lock — another thread may have
                         // decoded and published while we waited.
@@ -26972,7 +31837,19 @@ impl Index {
                                 // the decompressed section can be cached for
                                 // the next query (subject to the budget).
                                 let mut offsets: Vec<(u32, u32)> = Vec::new();
-                                let want_cache = sorted_candidates_path
+                                // #3412: an UNSORTED pre-filtered scan that is
+                                // not count-authoritative walks the whole
+                                // section anyway (no F1b early stop), so the
+                                // offsets cost nothing extra here. Caching them
+                                // sends the next pre-filtered query on this
+                                // segment to `hydrate_prefiltered_unsorted`
+                                // (random access to its matches) instead of
+                                // brace-walking the decoded section again:
+                                // 496 segments x ~1.4 MB walked per query was
+                                // most of a warm 417 ms `term` hit.
+                                let prefiltered_full_walk =
+                                    pre_filter.is_some() && sort_topk.is_none() && !scan_early_stop;
+                                let want_cache = (sorted_candidates_path || prefiltered_full_walk)
                                     && !projected
                                     && stored_bytes.len() <= u32::MAX as usize
                                     && !self.stored_slices_cache.contains_key(seg_id.as_str());
@@ -26983,7 +31860,7 @@ impl Index {
                                     ids_only,
                                     count_only,
                                     scan_limit,
-                                    count_authoritative,
+                                    scan_early_stop,
                                     &mut total_count,
                                     &mut all_hits,
                                     &mut seen_ids,
@@ -26995,6 +31872,8 @@ impl Index {
                                     &mut dbg_walked,
                                     &mut dbg_admitted,
                                     score_doc,
+                                    scan_scores_tied,
+                                    score_bound.as_ref(),
                                     &dmq_schema,
                                 );
                                 dbg_scan_ms += t_scan.elapsed().as_millis() as u64;
@@ -27099,13 +31978,25 @@ impl Index {
                 }
             }
         }
-        if !deferred_sources.is_empty() {
+        // #3018: a deferred hybrid leg leaves them unread when nothing below
+        // reads a hit's source: an exact-BM25 page (every hit scored by the
+        // segment FTS path — the heuristic rescores stay off) with no
+        // function_score and no pinned ids.
+        let keep_sources_deferred = defer_walk
+            && fts_scored_applied
+            && !heuristic_scored_applied
+            && !scored_fast_applied
+            && !fs_fast_applied
+            && peeled_fs.is_none()
+            && !matches!(query, QueryNode::Pinned { .. });
+        if !deferred_sources.is_empty() && !keep_sources_deferred {
             all_hits = self.hydrate_deferred_cold_sources(
                 all_hits,
                 &deferred_sources,
                 fts_row_keep.as_deref(),
                 &mut row_projected,
             );
+            deferred_sources.clear();
         }
         drop(snap);
 
@@ -27133,7 +32024,9 @@ impl Index {
         };
 
         // --- Fill memtable sources (for hits that don't yet have a source) ---
-        let mut final_hits = self.fill_memtable_sources(final_hits).await;
+        let mut final_hits = self
+            .fill_memtable_sources(final_hits, &deferred_sources)
+            .await;
 
         // --- Apply pinned query: boost pinned IDs to the top ---
         // Assign pinned IDs a score higher than any organic result so they sort first.
@@ -27161,6 +32054,15 @@ impl Index {
                     hit.score = f32::from_bits(0x7F00_0001_u32 + (p - rank as u32));
                 }
             }
+        }
+
+        // A `field_value_factor` with no `missing` met a scored doc without a
+        // value during the segment scans (the memtable and columnar paths
+        // were checked before them).
+        if let Some(field) = fvf_missing_field.get() {
+            return Err(EngineError::Common(xerj_common::XerjError::invalid_query(
+                fvf_missing_value_reason(field),
+            )));
         }
 
         // --- Apply / validate function scores ---
@@ -27317,7 +32219,8 @@ impl Index {
         // `final_hits.len()`, so without this `_score` depends on `size` and
         // `bool{must:[A],must:[B]}` ranks differently from the same clauses
         // scoped with `post_filter`.)
-        let exact_bm25_page = fts_scored_applied && !heuristic_scored_applied;
+        // #3349: a memtable-only page scored by `mem_score_plan` is exact too.
+        let exact_bm25_page = (fts_scored_applied || mem_exact_bm25) && !heuristic_scored_applied;
         if !scored_fast_applied
             && !exact_bm25_page
             && !final_hits.is_empty()
@@ -27539,6 +32442,16 @@ impl Index {
         // same overwrite.
         if is_match_all_effective {
             total_count = self.live_doc_count();
+        } else if residual_truncated {
+            // A `residual_gate` segment pass stopped once it held its own
+            // best page (see `residual_bounded_ok`), so the tally is partial;
+            // the doc-values shortcut (segments + memtable, no deletes) is
+            // the exact total. Same sanity floor as the F1 branch below.
+            if let Some(sc) = shortcut_count {
+                if sc >= total_count.max(final_hits.len() as u64) {
+                    total_count = sc;
+                }
+            }
         } else if !count_only
             && !query_needs_fts
             && !scored_fast_applied
@@ -27723,6 +32636,10 @@ impl Index {
                         .iter()
                         .map(|m| m.doc_count)
                         .sum();
+                    // #3444: physical rows on purpose. The corpus keeps live
+                    // rows only, but measured on 200k live docs (~1 KB text
+                    // body each) the brute path held 842-851 MB of RSS (~4.3 KB a live doc), so
+                    // pricing superseded rows too is still not an overcharge.
                     let est = (self.memtable.doc_count() as u64)
                         .saturating_add(seg_docs)
                         .saturating_mul(EST_BYTES_PER_OWNED_DOC);
@@ -27791,7 +32708,7 @@ impl Index {
                 // caller decodes and publishes, every other concurrent
                 // caller (single-flight) and every later query (cache hit)
                 // just clone the `Arc`.
-                let arr = match self.stored_values_for_async(&seg.id).await {
+                let arr = match self.stored_values_for_async_checked(&seg.id).await? {
                     Some(a) => a,
                     // Segment unreadable (transient I/O, or merged away
                     // under this pass's snapshot). A skipped segment
@@ -28117,16 +33034,22 @@ impl Index {
         };
 
         // --- Apply _source filtering ---
-        let generated_companion_fields = {
-            let schema = self.schema.read().await;
-            generated_embedding_companion_fields(&schema.schema)
+        // #3018: a hybrid leg returns its sources raw; the hybrid executor
+        // filters (and measures) the fused page.
+        let (page, savings) = if request.defer_source {
+            (page, None)
+        } else {
+            let generated_companion_fields = {
+                let schema = self.schema.read().await;
+                generated_embedding_companion_fields(&schema.schema)
+            };
+            apply_source_filter_measured(
+                page,
+                &request.source,
+                &generated_companion_fields,
+                Some(request),
+            )
         };
-        let (page, savings) = apply_source_filter_measured(
-            page,
-            &request.source,
-            &generated_companion_fields,
-            Some(request),
-        );
 
         // --- Build profile data if requested ---
         let profile = if request.profile {
@@ -28218,6 +33141,25 @@ impl Index {
 
     /// Flush the memtable to a new segment on disk, then build the FTS index.
     pub async fn flush(self: &Arc<Self>) -> Result<()> {
+        self.flush_with(FlushFanout::Parallel).await
+    }
+
+    /// [`Self::flush`] with one shard building at a time (#2427).
+    ///
+    /// A shard flush parses the drained documents, builds columns, postings
+    /// and the stored blocks, and none of that working set is charged to the
+    /// memtable budget. The parallel flush builds every non-empty shard at
+    /// once (bounded only by the finalize gate), so a breaker drain on a
+    /// 1,536 MB-capped node took RSS from 1,460 MB to 2,323 MB in about a
+    /// second while four shards built together. A memory-release caller
+    /// wants the peak bounded more than it wants the drain short: each
+    /// shard's segment publishes and its working set is freed before the
+    /// next shard starts.
+    pub async fn flush_one_shard_at_a_time(self: &Arc<Self>) -> Result<()> {
+        self.flush_with(FlushFanout::Serial).await
+    }
+
+    async fn flush_with(self: &Arc<Self>, fanout: FlushFanout) -> Result<()> {
         // #873: this flush is about to take whatever the memtable holds, so
         // every idle-probe observation about it is stale from here on. Clear
         // the pair at the ONE coordinator every flush path runs through
@@ -28281,6 +33223,7 @@ impl Index {
         // coordinator is not aborted (#1015).
         let coordinator = tokio::spawn(async move {
             let mut shard_futures = Vec::with_capacity(n_shards);
+            let mut result: Result<()> = Ok(());
             for shard_idx in 0..n_shards {
                 // #1226 — do not fan a finalize out for an EMPTY shard.
                 //
@@ -28305,6 +33248,7 @@ impl Index {
                 let store = Arc::clone(&store);
                 let memtable = Arc::clone(&memtable);
                 let collection_publication = Arc::clone(&index.collection_publication);
+                let finalize_gate = Arc::clone(&index.finalize_gate);
                 let registry = Arc::clone(&registry);
                 let data_dir = data_dir.clone();
                 let field_configs = field_configs.clone();
@@ -28314,7 +33258,9 @@ impl Index {
                 let shard_index_name = coordinator_name.clone();
                 #[cfg(test)]
                 let test_hook = flush_test_hook.clone();
-                shard_futures.push(tokio::spawn(async move {
+                let shard_task = tokio::spawn(async move {
+                    #[cfg(test)]
+                    let _in_flight = FlushShardProbe::enter(&shard_index_name).await;
                     let permit = match wait_for_flush_permit(
                         &shard_index_name,
                         "the flush semaphore",
@@ -28347,6 +33293,7 @@ impl Index {
                         warm_caches,
                         shard_index_name,
                         admit_timeout,
+                        finalize_gate,
                         #[cfg(test)]
                         test_hook,
                     )
@@ -28356,19 +33303,14 @@ impl Index {
                         let _ = guard.take();
                     }
                     result
-                }));
-            }
-            let mut result: Result<()> = Ok(());
-            for fut in shard_futures {
-                match fut.await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => result = Err(e),
-                    Err(error) => {
-                        result = Err(EngineError::Common(xerj_common::XerjError::internal(
-                            format!("flush shard task failed: {error}"),
-                        )));
-                    }
+                });
+                match fanout {
+                    FlushFanout::Parallel => shard_futures.push(shard_task),
+                    FlushFanout::Serial => fold_shard_flush(&mut result, shard_task.await),
                 }
+            }
+            for fut in shard_futures {
+                fold_shard_flush(&mut result, fut.await);
             }
             // Publication completion must invalidate results even when the
             // request that initiated the flush was cancelled. The coordinator
@@ -28476,6 +33418,20 @@ impl Index {
         self.memtable.size_bytes()
     }
 
+    /// Estimated heap held by this index's in-memory HNSW graph and the
+    /// doc-id <-> node-id maps beside it (#2427). Lock-free: reads values
+    /// cached on the last insert, delete or reload.
+    pub fn vector_graph_bytes(&self) -> usize {
+        self.hnsw_heap_bytes.load(Ordering::Relaxed)
+            + self.hnsw_id_table_bytes.load(Ordering::Relaxed)
+            + self.hnsw_id_key_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Estimated heap held by this index's document version map (#2427).
+    pub fn version_map_bytes(&self) -> usize {
+        self.store.version_map.heap_bytes()
+    }
+
     /// Retained JSON-heap estimate of every live memtable source. Test-only
     /// so a regression can bound #1940 without sampling process RSS.
     #[cfg(test)]
@@ -28521,6 +33477,7 @@ impl Index {
         self.vector_column_cache.clear();
         self.shortcut_count_cache.clear();
         self.ghost_positions_cache.clear();
+        self.dv_live_view_cache.clear();
         self.regexp_expand_cache.clear();
         self.fast_date_cache.clear();
         self.fast_date_sorted_cache.clear();
@@ -28543,6 +33500,7 @@ impl Index {
             + self.vector_column_cache.len()
             + self.shortcut_count_cache.len()
             + self.ghost_positions_cache.len()
+            + self.dv_live_view_cache.len()
             + self.regexp_expand_cache.len()
             + self.fast_date_cache.len()
             + self.fast_date_sorted_cache.len()
@@ -28629,6 +33587,13 @@ impl Index {
             });
         }
         out
+    }
+
+    /// Deterministic stand-in for a stalled schema update (#2405).
+    #[cfg(any(test, feature = "lock-test-hook"))]
+    #[doc(hidden)]
+    pub async fn test_hold_schema_write(&self) -> TestSchemaWriteHold {
+        TestSchemaWriteHold(Arc::clone(&self.schema).write_owned().await)
     }
 
     pub async fn stats(&self) -> IndexStats {
@@ -28772,6 +33737,24 @@ impl Index {
         field: Option<&str>,
         text: &str,
     ) -> std::result::Result<(String, Vec<xerj_fts::analyzer::Token>), String> {
+        // #3513: a normalized keyword field analyses to its one normalized
+        // term, the value it indexes.
+        if let (None, Some(f)) = (analyzer, field) {
+            let schema = self.schema.read().await;
+            if let Some(n) =
+                xerj_common::normalizer::KeywordNormalizers::from_schema(&schema.schema).get(f)
+            {
+                return Ok((
+                    n.name.clone(),
+                    vec![xerj_fts::analyzer::Token::new(
+                        n.normalize(text),
+                        0,
+                        0,
+                        u32::try_from(text.len()).unwrap_or(u32::MAX),
+                    )],
+                ));
+            }
+        }
         let name: String = match (analyzer, field) {
             (Some(a), _) => a.to_string(),
             (None, Some(f)) => {
@@ -28853,17 +33836,30 @@ impl Index {
     }
 
     /// Reserve headroom for the token spike of `docs` before they are parsed
-    /// (#1122). See [`crate::governor::analyze_reserve_bytes`]. No governor
-    /// reserves nothing, so an `Index` built directly in a unit test is unchanged.
+    /// (#1122). See [`crate::governor::analyze_reserve_bytes_for_doc`]. No
+    /// governor reserves nothing, so an `Index` built directly in a unit test
+    /// is unchanged.
     fn reserve_batch_analyze(
+        &self,
         docs: &[xerj_storage::RawJsonDoc],
     ) -> Result<crate::governor::AnalyzeReservation> {
-        let Some(governor) = crate::governor::global() else {
+        #[cfg(test)]
+        let governor = self
+            .analyze_governor_override
+            .read()
+            .clone()
+            .or_else(crate::governor::global);
+        #[cfg(not(test))]
+        let governor = crate::governor::global();
+        let Some(governor) = governor else {
             return Ok(crate::governor::AnalyzeReservation::none());
         };
-        let raw = docs.iter().map(|(_, bytes)| bytes.len() as u64).sum();
+        let reserve = docs
+            .iter()
+            .map(|(_, bytes)| crate::governor::analyze_reserve_bytes_for_doc(bytes))
+            .fold(0u64, u64::saturating_add);
         governor
-            .reserve_analyze(crate::governor::analyze_reserve_bytes(raw))
+            .reserve_analyze(reserve)
             .map_err(EngineError::Common)
     }
 
@@ -29347,8 +34343,15 @@ impl Index {
     // ── Delete index ──────────────────────────────────────────────────────────
 
     /// Remove all data files for this index.
+    ///
+    /// The directory is renamed into `<data_dir>/_trash` first, so the name
+    /// is free even when a file in it cannot be removed yet (an NFS
+    /// silly-renamed mmap, a straggling flush); see [`crate::index_trash`]
+    /// (#3274). `Err` means the name could not be freed at all.
     pub async fn delete_all_data(&self) -> Result<()> {
-        std::fs::remove_dir_all(&self.data_dir).map_err(EngineError::Io)?;
+        let root = self.data_dir.parent().unwrap_or(&self.data_dir);
+        crate::index_trash::retire_dir(root, &self.data_dir, self.name.as_str())
+            .map_err(EngineError::Io)?;
         Ok(())
     }
 
@@ -29364,6 +34367,92 @@ impl Index {
     /// Current `date_detection` state (default true, like ES).
     pub fn date_detection_enabled(&self) -> bool {
         self.date_detection.load(Ordering::Relaxed)
+    }
+
+    /// Under a `dynamic: false` mode (`DynamicMapping::Runtime`), a query
+    /// whose clauses on unmapped fields are lowered to `match_none`; `None`
+    /// when the mode is another one or nothing changed.
+    async fn mask_dynamic_false_query(&self, query: &QueryNode) -> Option<QueryNode> {
+        let guard = self.schema.read().await;
+        if self.dynamic_mode(&guard) != xerj_common::schema::DynamicMapping::Runtime {
+            return None;
+        }
+        let coverage = self.es_coverage_snapshot();
+        let hidden = |f: &str| hidden_by_dynamic_false(&guard.schema, &coverage, f);
+        let lowered = lower_unmapped_clauses(query, &hidden);
+        (lowered != *query).then_some(lowered)
+    }
+
+    /// [`Index::mask_dynamic_false_query`] for a whole request: the query,
+    /// plus every agg `field` naming an unmapped field, which is pointed at
+    /// a name no document carries so both agg paths see an absent field.
+    async fn mask_dynamic_false_unmapped<'a>(
+        &self,
+        request: &'a SearchRequest,
+    ) -> std::borrow::Cow<'a, SearchRequest> {
+        use std::borrow::Cow;
+        let guard = self.schema.read().await;
+        if self.dynamic_mode(&guard) != xerj_common::schema::DynamicMapping::Runtime {
+            return Cow::Borrowed(request);
+        }
+        let coverage = self.es_coverage_snapshot();
+        let hidden = |f: &str| hidden_by_dynamic_false(&guard.schema, &coverage, f);
+        let lowered = lower_unmapped_clauses(&request.query, &hidden);
+        let mut aggs = request.aggs.clone();
+        let aggs_changed = aggs
+            .as_mut()
+            .is_some_and(|a| mask_unmapped_agg_fields(a, &hidden));
+        if lowered == request.query && !aggs_changed {
+            return Cow::Borrowed(request);
+        }
+        let mut owned = request.clone();
+        owned.query = lowered;
+        if aggs_changed {
+            owned.aggs = aggs;
+        }
+        Cow::Owned(owned)
+    }
+
+    fn es_coverage_snapshot(&self) -> Arc<xerj_common::mapping_dynamic::MappingCoverage> {
+        self.es_coverage
+            .read()
+            .map(|c| Arc::clone(&c))
+            .unwrap_or_default()
+    }
+
+    /// Set the dynamic mode the ES mapping's root `dynamic` asks for (#3514),
+    /// or `None` to fall back to the schema's own mode. Called by the engine
+    /// on create/open/put-mapping, next to [`Index::set_date_detection`].
+    pub fn set_es_dynamic(
+        &self,
+        mode: Option<xerj_common::schema::DynamicMapping>,
+        coverage: xerj_common::mapping_dynamic::MappingCoverage,
+    ) {
+        use xerj_common::schema::DynamicMapping;
+        if let Ok(mut slot) = self.es_coverage.write() {
+            *slot = Arc::new(coverage);
+        }
+        let code = match mode {
+            None => 0,
+            Some(DynamicMapping::Dynamic) => 1,
+            Some(DynamicMapping::Strict) => 2,
+            Some(DynamicMapping::Runtime) => 3,
+        };
+        self.es_dynamic.store(code, Ordering::Relaxed);
+    }
+
+    /// The dynamic mode in force: the ES mapping's root `dynamic` when one
+    /// was set, else `schema.dynamic`. Every "may an unmapped field be
+    /// mapped / is unmapped proof of absence" decision reads this, never
+    /// `schema.dynamic` directly.
+    pub fn dynamic_mode(&self, schema: &ManagedSchema) -> xerj_common::schema::DynamicMapping {
+        use xerj_common::schema::DynamicMapping;
+        match self.es_dynamic.load(Ordering::Relaxed) {
+            1 => DynamicMapping::Dynamic,
+            2 => DynamicMapping::Strict,
+            3 => DynamicMapping::Runtime,
+            _ => schema.dynamic,
+        }
     }
 
     /// Replace the set of date fields excluded from default-format ingest
@@ -29452,7 +34541,10 @@ impl Index {
         // snapshot.
         let (new_top_level, needs_merge): (Vec<(String, Value)>, Vec<(String, Value)>) = {
             let schema = self.schema.read().await;
-            if !matches!(schema.dynamic, xerj_common::schema::DynamicMapping::Dynamic) {
+            if !matches!(
+                self.dynamic_mode(&schema),
+                xerj_common::schema::DynamicMapping::Dynamic
+            ) {
                 return;
             }
             let mut new_top_level = Vec::new();
@@ -29511,8 +34603,19 @@ impl Index {
         }
 
         let date_detection = self.date_detection_enabled();
+        // #3513: a dynamic template that maps a new string to a normalized
+        // keyword. Resolved before the write lock (it reads the mapping file).
+        let templated = {
+            let candidates: Vec<(&str, &Value)> =
+                new_top_level.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            self.dynamic_template_fields(&candidates, date_detection)
+                .await
+        };
         let mut schema = self.schema.write().await;
-        if !matches!(schema.dynamic, xerj_common::schema::DynamicMapping::Dynamic) {
+        if !matches!(
+            self.dynamic_mode(&schema),
+            xerj_common::schema::DynamicMapping::Dynamic
+        ) {
             return;
         }
         // Re-derive against the live schema under the write lock rather than
@@ -29539,7 +34642,10 @@ impl Index {
                 }
                 continue;
             }
-            let fc = dynamic_field_config(&key, &val, date_detection);
+            let fc = templated
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| dynamic_field_config(&key, &val, date_detection));
             // #312: `fc` can carry an entire nested subtree, so count its real
             // recursive size (`total_field_count`, the same measure the guard's
             // `Schema::field_count()` uses) — counting it as one field let a
@@ -29595,7 +34701,10 @@ impl Index {
         // the full rationale (same fix, single-document form).
         let needs_write = {
             let schema = self.schema.read().await;
-            if !matches!(schema.dynamic, xerj_common::schema::DynamicMapping::Dynamic) {
+            if !matches!(
+                self.dynamic_mode(&schema),
+                xerj_common::schema::DynamicMapping::Dynamic
+            ) {
                 return;
             }
             obj.iter().any(|(key, val)| {
@@ -29641,8 +34750,23 @@ impl Index {
         // Slow path: at least one new field or new nested child found.
         // Upgrade to write lock and persist the updated schema.
         let date_detection = self.date_detection_enabled();
+        // #3513: see `evolve_schema_from_docs`.
+        let templated = {
+            let candidates: Vec<(&str, &Value)> = {
+                let schema = self.schema.read().await;
+                obj.iter()
+                    .filter(|(k, _)| !schema.schema.has_field(k))
+                    .map(|(k, v)| (k.as_str(), v))
+                    .collect()
+            };
+            self.dynamic_template_fields(&candidates, date_detection)
+                .await
+        };
         let mut schema = self.schema.write().await;
-        if !matches!(schema.dynamic, xerj_common::schema::DynamicMapping::Dynamic) {
+        if !matches!(
+            self.dynamic_mode(&schema),
+            xerj_common::schema::DynamicMapping::Dynamic
+        ) {
             return;
         }
         let mut schema_changed = false;
@@ -29666,7 +34790,10 @@ impl Index {
                 }
                 continue;
             }
-            let fc = dynamic_field_config(key, val, date_detection);
+            let fc = templated
+                .get(key)
+                .cloned()
+                .unwrap_or_else(|| dynamic_field_config(key, val, date_detection));
             // #312: count the new field's real recursive subtree size, not one,
             // so a single nested-object insert cannot overshoot the budget (the
             // single-doc evolve path, the twin of `evolve_schema_from_docs`).
@@ -29706,6 +34833,56 @@ impl Index {
     /// evil against rejecting a document that is already indexed — but it is
     /// an ERROR, not a shrug. `schema_persist_failures` counts it so a health
     /// check can see it without reading logs.
+    /// #3513: the new top-level fields among `candidates` that this index's
+    /// `dynamic_templates` map to a normalized keyword (see
+    /// [`normalized_keyword_from_dynamic_templates`]). Empty, without touching
+    /// the analysis settings, when no template names a normalizer. Reads the
+    /// persisted mapping (the one `PUT _mapping` and create write), only on
+    /// the slow path where a document brought fields the schema lacks.
+    async fn dynamic_template_fields(
+        &self,
+        candidates: &[(&str, &Value)],
+        date_detection: bool,
+    ) -> HashMap<String, FieldConfig> {
+        let mut out = HashMap::new();
+        if candidates.is_empty() {
+            return out;
+        }
+        let Ok(bytes) = std::fs::read(self.data_dir.join("es_mapping.json")) else {
+            return out;
+        };
+        let Ok(parsed) = serde_json::from_slice::<Value>(&bytes) else {
+            return out;
+        };
+        let mapping = parsed.get("mappings").unwrap_or(&parsed);
+        let Some(templates) = mapping.get("dynamic_templates").and_then(Value::as_array) else {
+            return out;
+        };
+        let names_a_normalizer = templates.iter().any(|t| {
+            t.as_object().is_some_and(|o| {
+                o.values()
+                    .any(|s| s.pointer("/mapping/normalizer").is_some())
+            })
+        });
+        if !names_a_normalizer {
+            return out;
+        }
+        let analysis = self.analysis_in_force().await;
+        for (key, val) in candidates {
+            let detected = dynamic_field_config(key, val, date_detection).field_type;
+            if let Some(fc) = normalized_keyword_from_dynamic_templates(
+                templates,
+                key,
+                val,
+                detected,
+                analysis.as_ref(),
+            ) {
+                out.insert((*key).to_string(), fc);
+            }
+        }
+        out
+    }
+
     async fn persist_evolved_schema(&self, schema: &ManagedSchema) {
         if let Err(e) = self.save_schema(schema).await {
             self.schema_persist_failures.fetch_add(1, Ordering::Relaxed);
@@ -29744,6 +34921,23 @@ impl Index {
         // evolution), so this is the one place the sync-readable date-scale
         // mirror has to be refreshed (#790). Swapped as a whole `Arc` so a
         // concurrent reader never observes a half-rebuilt set.
+        // #3513: same funnel for the memtable's keyword normalizers. A field
+        // that just gained one may already have raw cells in the memtable (the
+        // document that introduced it through a dynamic template is inserted
+        // before the schema evolves); those columns stop answering, so the
+        // normalizing `_source` scan does until the next flush.
+        let previous = self.memtable.keyword_normalizers();
+        let next_normalizers =
+            xerj_common::normalizer::KeywordNormalizers::from_schema(&schema.schema);
+        let newly_normalized: Vec<String> = next_normalizers
+            .paths()
+            .filter(|p| !p.contains('.') && previous.get(p) != next_normalizers.get(p))
+            .map(str::to_string)
+            .collect();
+        self.memtable.set_keyword_normalizers(next_normalizers);
+        for field in &newly_normalized {
+            self.memtable.mark_doc_values_unusable(field);
+        }
         let next = Arc::new(date_field_scales(&schema.schema));
         let changed = {
             let mut cur = self.date_field_scales.write();
@@ -29792,13 +34986,24 @@ impl Index {
         }
     }
 
-    async fn fill_memtable_sources(&self, hits: Vec<Hit>) -> Vec<Hit> {
+    async fn fill_memtable_sources(
+        &self,
+        hits: Vec<Hit>,
+        deferred: &HashMap<String, (String, u32, u64)>,
+    ) -> Vec<Hit> {
         // Look up sources from the active memtable for unflushed docs.
         // Flushed docs already have their sources filled by the segment reader
         // path in search_inner().
+        //
+        // #3018: a segment hit a hybrid leg deferred (`deferred`) is left as
+        // it is: its source is read by the hybrid executor from the version
+        // the leg scored, and a later memtable copy of the same id is not it.
         let mem = &*self.memtable;
         hits.into_iter()
             .map(|mut h| {
+                if deferred.contains_key(&h.id) {
+                    return h;
+                }
                 if h.source.is_null() {
                     if let Some(source) = mem.get_doc_source_as_value(&h.id) {
                         h.source = source;
@@ -30196,7 +35401,40 @@ fn build_fts_field_configs(
             },
         );
     }
+    // #3464: each `object` leaf gets its own side-car under its dotted path,
+    // analysed as its type says. A configured field is written even when no
+    // document in the segment has a value, so a segment that HAS the side-car
+    // was built knowing the path, and one without it predates it (see
+    // `fts_merge_readers` and `prune_missing_should_fields`).
+    for (path, field_type) in crate::memtable::fts_object_leaf_paths(schema) {
+        let is_text = matches!(field_type, FieldType::Text);
+        out.insert(
+            path,
+            FieldIndexConfig {
+                analyzer: if is_text { text_analyzer } else { "keyword" }.to_string(),
+                store_positions: is_text,
+                store_term_vectors: false,
+            },
+        );
+    }
     out
+}
+
+/// The dotted `object` leaf paths among `field_configs` (#3464), the keys the
+/// flush and merge builds add values for with
+/// [`crate::memtable::add_object_path_values`]. A top-level field whose name
+/// has a dot is in the list too; the walk then also finds that path through
+/// nested objects, which is the same field to ES.
+fn fts_object_path_keys(
+    field_configs: &HashMap<String, xerj_fts::index::FieldIndexConfig>,
+) -> Vec<String> {
+    let mut keys: Vec<String> = field_configs
+        .keys()
+        .filter(|k| k.contains('.'))
+        .cloned()
+        .collect();
+    keys.sort_unstable();
+    keys
 }
 
 /// Log `error` and remove this segment's FTS artifacts.
@@ -30256,6 +35494,7 @@ fn fts_merge_readers(
     text_analyzer: &str,
 ) -> Option<Vec<xerj_fts::index::FtsIndexReader>> {
     let default_store_positions = xerj_fts::index::FieldIndexConfig::default().store_positions;
+    let object_paths = fts_object_path_keys(field_configs);
     // ONE directory scan for the whole batch: a converging index keeps tens of
     // thousands of side-car files here, and this runs per merge batch.
     let segment_ids: Vec<&str> = metas.iter().map(|meta| meta.id.as_str()).collect();
@@ -30287,6 +35526,27 @@ fn fts_merge_readers(
                  this batch"
             );
             return None;
+        }
+        // #3464: an input built before object leaves had side-cars of their
+        // own holds those values only in its stored documents. Replaying its
+        // postings would give the merged segment empty side-cars for them, and
+        // those would then answer "no match" with authority. Every build
+        // since writes each configured path even when it is empty, so a
+        // missing path means an older input (or a path mapped after it was
+        // built): re-analyse this batch once, and the output carries them.
+        if meta.doc_count > 0 {
+            if let Some(path) = object_paths
+                .iter()
+                .find(|path| !names.iter().any(|name| name == *path))
+            {
+                tracing::info!(
+                    segment = %meta.id,
+                    path = %path,
+                    "merge: input segment has no side-car for an object field path, \
+                     re-analysing this batch"
+                );
+                return None;
+            }
         }
         let refs: Vec<&str> = names.iter().map(|name| name.as_str()).collect();
         let reader =
@@ -30381,8 +35641,11 @@ fn fts_merge_readers(
 fn extract_fts_fields_excluding(
     source: &Value,
     excluded: &std::collections::HashSet<String>,
+    object_paths: &[String],
 ) -> HashMap<String, xerj_fts::index::FieldValues> {
-    crate::memtable::extract_field_values_excluding(source, excluded)
+    let mut fields = crate::memtable::extract_field_values_excluding(source, excluded);
+    crate::memtable::add_object_path_values(source, object_paths, &mut fields);
+    fields
 }
 
 // ── Short-circuit count helper ───────────────────────────────────────────────
@@ -30604,6 +35867,16 @@ impl Index {
         is_match_all: bool,
         mem_matches_known: Option<u64>,
         schema: &Schema,
+        // #3412: may a column-less multi-valued keyword segment be counted
+        // from its FTS dictionary? Only for a count-only request. The count is
+        // exact, but on a size>0 request a shortcut count also switches the
+        // stored scan to F1's bounded mode, which skips segments whose docs
+        // all arrived after the worst kept hit — valid only when every match
+        // scores the same. The scan's `term` score is `1 + ln(1 + tf)` over
+        // the query's tokens in EVERY array element (`match_term_frequency`),
+        // so on an array field a later doc can outscore an earlier one and
+        // the bounded page would differ from the full one.
+        fts_keyword_oracle: bool,
     ) -> Option<u64> {
         // Unwrap wrapper queries so constant_score and boosted
         // queries benefit from the same fast paths.
@@ -30709,7 +35982,7 @@ impl Index {
                                         // treating the whole subnet as an empty
                                         // predicate, which counted 0 after flush
                                         // (#786).
-                                        if s.contains('/') {
+                                        if cidr_shaped(s) {
                                             abandoned = true;
                                             break;
                                         }
@@ -31290,7 +36563,7 @@ impl Index {
         // — which expands CIDR via `ip_matches_cidr`, exactly as the memtable's
         // hit path does — answers instead.
         if let Value::String(s) = value {
-            if s.contains('/') {
+            if cidr_shaped(s) {
                 return None;
             }
         }
@@ -31414,6 +36687,25 @@ impl Index {
 
             if served_by_dv {
                 continue;
+            }
+
+            // #3412: the one column-less shape whose term dictionary IS the
+            // scan's oracle — a declared keyword field that went multi-valued
+            // in this segment (no column by design), docs-only keyword
+            // side-car, non-numeric string value. See
+            // `keyword_fts_term_oracle` for why each other shape declines;
+            // the #362 abandon below still covers them all.
+            if let Some(term) = fts_keyword_oracle
+                .then(|| keyword_fts_term_oracle(schema, field, value))
+                .flatten()
+            {
+                if let Some(reader) =
+                    self.keyword_fts_reader_without_column(&segments_dir, &meta.id, field)
+                {
+                    let df = reader.term_doc_freq(field, term).unwrap_or(0);
+                    seg_matches = seg_matches.saturating_add(u64::from(df));
+                    continue;
+                }
             }
 
             // No doc-values column for this field in this segment: ABANDON
@@ -31542,6 +36834,32 @@ impl Index {
         value: T,
         budget: &Arc<SegmentHydrationBudget>,
     ) -> Resident<T> {
+        self.publish_current_permitted(map, segment_id, key, category, bytes, value, budget, None)
+    }
+
+    /// [`Self::publish_current_with_budget`] for a value built under a
+    /// transient read reservation (#2427/#1122). Admitted to the cache, the
+    /// reservation is returned at once — the hydration budget now accounts
+    /// the bytes. Refused, the value is served uncached and keeps the
+    /// reservation until its last reader drops it, so concurrent transient
+    /// builds stay inside the read budget.
+    #[allow(clippy::too_many_arguments)]
+    fn publish_current_permitted<T>(
+        &self,
+        map: &dashmap::DashMap<String, Resident<T>>,
+        segment_id: &str,
+        key: String,
+        category: SegmentCacheCategory,
+        bytes: u64,
+        value: T,
+        budget: &Arc<SegmentHydrationBudget>,
+        mut permit: Option<ReadPermit>,
+    ) -> Resident<T> {
+        // The permit was sized from a pre-build estimate; account the
+        // measured size while the transient lives.
+        if let Some(permit) = permit.as_mut() {
+            permit.true_up(bytes);
+        }
         #[cfg(test)]
         {
             let bit = 1_u64 << category as usize;
@@ -31564,14 +36882,14 @@ impl Index {
             .iter()
             .any(|meta| meta.id == segment_id)
         {
-            return CacheResident::uncached(value);
+            return CacheResident::uncached_with_permit(value, permit);
         }
         use dashmap::mapref::entry::Entry;
         match map.entry(key) {
             Entry::Occupied(entry) => Arc::clone(entry.get()),
             Entry::Vacant(entry) => {
                 let Some(charge) = budget.try_charge(category, bytes) else {
-                    return CacheResident::uncached(value);
+                    return CacheResident::uncached_with_permit(value, permit);
                 };
                 let resident = CacheResident::admitted(value, charge, category, bytes);
                 entry.insert(Arc::clone(&resident));
@@ -31597,6 +36915,9 @@ impl Index {
             .retain(|key, _| !key.starts_with(&fts_prefix));
         let shadow_prefix = format!("{segment_id}\u{1}");
         self.sort_shadow_cache
+            .retain(|key, _| !key.starts_with(&shadow_prefix));
+        // #3467: keyed "<segment_id>\u{1}<column names>".
+        self.dv_live_view_cache
             .retain(|key, _| !key.starts_with(&shadow_prefix));
 
         // DashMap retains shard capacity after logical removals. Shrinking
@@ -31654,16 +36975,69 @@ impl Index {
             return Some(Arc::clone(hit.value()));
         }
 
+        // #2427/#1122: a reader the cache cannot hold is built per query and
+        // decompresses every requested field's postings; reserve that in the
+        // read budget before paying it (see `stored_slices_for_with`).
+        let read_budget = crate::read_budget::global();
+        let estimate = FtsIndexReader::estimate_open_bytes(fts_dir, segment_id, fields);
+        let permit = transient_read_permit(&self.segment_hydration_budget, read_budget, estimate);
         let reader = Arc::new(FtsIndexReader::open(fts_dir, segment_id, fields).ok()?);
         let bytes = reader.retained_bytes();
-        Some(self.publish_current(
+        if !self.segment_hydration_budget.has_headroom(bytes) {
+            self.make_room_for_fts_reader(bytes);
+        }
+        Some(self.publish_current_permitted(
             &self.fts_reader_cache,
             segment_id,
             key,
             SegmentCacheCategory::FtsReader,
             bytes,
             reader,
+            &self.segment_hydration_budget,
+            permit,
         ))
+    }
+
+    /// #3455: let an FTS reader displace this index's decoded stored sections
+    /// when the hydration budget is full.
+    ///
+    /// The budget admits first come, first served and never evicts. One
+    /// top-level `term` that falls to the stored scan decodes every segment's
+    /// stored section and fills it (whole decompressed sections, megabytes per
+    /// segment); after that no FTS reader is admitted, and every FTS-routed
+    /// query reopens and re-mmaps the side-cars of every segment. At the
+    /// 3 GiB cap on 496 segments that held `bool { must: [term, term] }` at
+    /// ~138 ms instead of ~16 ms, for the rest of the process's life. A
+    /// reader is small and reused by every FTS query on the segment; a
+    /// decoded section only serves the next full scan, which can decode
+    /// again. So a refused reader evicts decoded sections, then stored
+    /// slices, until it fits or none are left. Never the other way round, so
+    /// mixed workloads settle instead of thrashing. An evicted entry refunds
+    /// its charge when its last in-flight reader drops it.
+    fn make_room_for_fts_reader(&self, bytes: u64) {
+        let budget = &self.segment_hydration_budget;
+        let decoded: Vec<String> = self
+            .decoded_stored_cache
+            .iter()
+            .map(|e| e.key().clone())
+            .collect();
+        for key in decoded {
+            if budget.has_headroom(bytes) {
+                return;
+            }
+            self.decoded_stored_cache.remove(&key);
+        }
+        let slices: Vec<String> = self
+            .stored_slices_cache
+            .iter()
+            .map(|e| e.key().clone())
+            .collect();
+        for key in slices {
+            if budget.has_headroom(bytes) {
+                return;
+            }
+            self.stored_slices_cache.remove(&key);
+        }
     }
 
     fn dv_columns_for(
@@ -31671,10 +37045,45 @@ impl Index {
         segments_dir: &std::path::Path,
         segment_id: &str,
     ) -> Option<Resident<DocValueMap>> {
+        self.dv_columns_for_with(
+            segments_dir,
+            segment_id,
+            &self.segment_hydration_budget,
+            crate::read_budget::global(),
+        )
+    }
+
+    /// [`Self::dv_columns_for`] against explicit budgets (#2427). A decode
+    /// the hydration cache cannot keep is rebuilt by every query that needs
+    /// it; it reserves its size in the read budget before decoding and
+    /// holds the reservation until its last reader drops it, like the
+    /// stored-slices and FTS-reader builds. Before this, a refused decode
+    /// was neither cached nor reserved, so concurrent searches stacked
+    /// whole decoded sidecars (~100 MB late in the cap-2048 ingest run)
+    /// that no budget saw.
+    fn dv_columns_for_with(
+        &self,
+        segments_dir: &std::path::Path,
+        segment_id: &str,
+        hydration: &Arc<SegmentHydrationBudget>,
+        read_budget: &Arc<ReadTransientBudget>,
+    ) -> Option<Resident<DocValueMap>> {
         if let Some(entry) = self.dv_cache.get(segment_id) {
             return Some(Arc::clone(entry.value()));
         }
-        let cols = read_doc_values_sidecar(segments_dir, segment_id);
+        let raw = std::fs::read(segments_dir.join(format!("{segment_id}.dv"))).ok()?;
+        let doc_count = self
+            .store
+            .snapshot()
+            .segments
+            .iter()
+            .find(|meta| meta.id == segment_id)
+            .map_or(0, |meta| meta.doc_count);
+        let estimate = xerj_storage::doc_values::estimate_decoded_bytes(&raw, doc_count)
+            .saturating_add(raw.len() as u64);
+        let permit = transient_read_permit(hydration, read_budget, estimate);
+        let cols = xerj_storage::doc_values::decode_columns(&raw).unwrap_or_default();
+        drop(raw);
         if cols.is_empty() {
             return None;
         }
@@ -31684,13 +37093,15 @@ impl Index {
             std::mem::size_of::<CacheResident<DocValueMap>>(),
             &cols,
         );
-        Some(self.publish_current(
+        Some(self.publish_current_permitted(
             &self.dv_cache,
             segment_id,
             key,
             SegmentCacheCategory::DocValues,
             bytes,
             cols,
+            hydration,
+            permit,
         ))
     }
 
@@ -31705,9 +37116,33 @@ impl Index {
     /// arrival-order first-`cap` matches, so on a >`cap`-doc corpus its top-k
     /// is not the true top-k.
     ///
+    /// A segment with NO column for the field scores every row as missing
+    /// (`fvf.missing`, else 0.0) when the field is provably absent from its
+    /// docs: neither the name nor its top-level root is mapped, and no
+    /// ancestor path has a column (the `fast_aggs::field_needs_brute_fallback`
+    /// rule). A mapped field without a column may be a suppressed array or an
+    /// object leaf the brute resolver still reads, so it bails (#3486:
+    /// `ax_line` on a 504k-doc autoindex index took the brute scan,
+    /// 11-16 s, to score every doc as `missing`). "Unmapped" proves absence
+    /// only under `dynamic` or `strict` mapping (`unmapped_means_absent`):
+    /// a `runtime` schema keeps unmapped keys in `_source` without mapping
+    /// them, and the brute scorer reads them there (`obj.r` under an unmapped
+    /// `obj` has no column either), so that case bails too.
+    ///
+    /// Ties are broken by arrival order (`_seq_no` ascending), the order the
+    /// stored scan and the caller's final page sort use, so a tied page does
+    /// not depend on which path served it. Segment ROW order is not arrival
+    /// order (the sharded memtable flush interleaves rows, and the memtable
+    /// lists its shards one after another), so rows are ranked through the
+    /// cached per-segment `row_seqs_for` map, as `scored_columnar` does. An
+    /// all-missing segment contributes only its `cap` earliest rows (#3506:
+    /// 6 docs, size 3 returned ids 1 2 4 after `_bulk` and 2 3 4 after one
+    /// PUT per doc, where the stored scan returned 1 2 3).
+    ///
     /// Returns `None` — so the caller falls back to the unchanged brute scan —
-    /// for any segment lacking a numeric dv column for the field, a shape/count
-    /// mismatch, a malformed stored slice, or any per-row score that is
+    /// for any segment with a non-numeric dv column for the field, a mapped
+    /// field without a column, a segment without a complete `_id → seq_no`
+    /// map, a shape/count mismatch, a malformed stored slice, or any per-row score that is
     /// non-finite / negative (the ES `illegal_argument_exception` path, which
     /// the brute fallback reproduces with the exact reason + doc index).
     ///
@@ -31717,37 +37152,53 @@ impl Index {
     /// whereas the legacy brute path double-applies (squares) the function.
     /// The caller only reaches here with `deletes_present == false`, so every
     /// non-tombstoned row/entry is live.
+    #[allow(clippy::too_many_arguments)]
     fn function_score_columnar(
         &self,
         fvf: &FieldValueFactor,
         segments: &[xerj_storage::segment::SegmentMeta],
         segments_dir: &std::path::Path,
         cap: usize,
+        schema: &Schema,
+        unmapped_means_absent: bool,
+        missing_value: &std::sync::OnceLock<String>,
     ) -> Option<(Vec<Hit>, u64)> {
         use xerj_storage::doc_values::Column;
         let field = fvf.field.as_str();
+        let root = field.split_once('.').map_or(field, |(r, _)| r);
+        let field_mapped = schema
+            .fields
+            .iter()
+            .any(|f| f.name == field || f.name == root);
 
         enum Cand {
             Mem(u32),
             Seg(u32, u32),
         }
-        let mut cands: Vec<(f32, Cand)> = Vec::new();
+        // `(score, seq_no, candidate)`: the seq is the selection tie-break.
+        let mut cands: Vec<(f32, u64, Cand)> = Vec::new();
 
         // ── Live memtable docs ────────────────────────────────────────────
         // Sources are already parsed Values in memory; score them through the
         // identical `compute_field_value_factor` for byte-for-byte parity.
         let mem_docs = self.memtable.all_docs_with_sources_arc();
         for (i, (id, source)) in mem_docs.iter().enumerate() {
-            if let Some(ver) = self.store.version_map.get(id) {
-                if ver.deleted {
-                    continue;
-                }
+            // Same seq transform as `lookup_seq_no`, which the final page
+            // sort keys ties on.
+            let seq = match self.store.version_map.get(id) {
+                Some(ver) if ver.deleted => continue,
+                Some(ver) => ver.seq_no.saturating_sub(1),
+                None => u64::MAX,
+            };
+            if fvf.missing.is_none() && fvf_value_absent(field, source) {
+                let _ = missing_value.set(field.to_string());
+                return None;
             }
             let score = compute_field_value_factor(fvf, source);
             if !score.is_finite() || score < 0.0 {
                 return None;
             }
-            cands.push((score, Cand::Mem(i as u32)));
+            cands.push((score, seq, Cand::Mem(i as u32)));
         }
 
         // ── Segment numeric doc-values columns ────────────────────────────
@@ -31757,8 +37208,54 @@ impl Index {
         // per-row `_source`/`Value`/map lookup.
         for (si, meta) in segments.iter().enumerate() {
             let cols = self.dv_columns_for(segments_dir, &meta.id)?;
-            let Some(Column::Numeric(n)) = cols.get(field) else {
-                return None;
+            let seqs = self.row_seqs_for(meta.id.as_str(), meta.doc_count)?;
+            let n = match cols.get(field) {
+                Some(Column::Numeric(n)) => n,
+                Some(_) => return None,
+                None => {
+                    let mut rest = field;
+                    while let Some((ancestor, _)) = rest.rsplit_once('.') {
+                        if cols.contains_key(ancestor) {
+                            return None;
+                        }
+                        rest = ancestor;
+                    }
+                    // An empty map is a segment written before `.dv`
+                    // side-cars (every field reads absent), and `_`-prefixed
+                    // source keys never get a column: neither proves absence.
+                    if field_mapped
+                        || !unmapped_means_absent
+                        || cols.is_empty()
+                        || field.starts_with('_')
+                    {
+                        return None;
+                    }
+                    if fvf.missing.is_none() && meta.doc_count > 0 {
+                        let _ = missing_value.set(field.to_string());
+                        return None;
+                    }
+                    let score = fvf_score_from_raw(fvf, None);
+                    if !score.is_finite() || score < 0.0 {
+                        return None;
+                    }
+                    // Every row ties, so only the `cap` earliest arrivals can
+                    // reach the page.
+                    let rows = u32::try_from(meta.doc_count).ok()?;
+                    let mut order: Vec<u32> = (0..rows).collect();
+                    if cap < order.len() {
+                        if cap == 0 {
+                            continue;
+                        }
+                        order.select_nth_unstable_by_key(cap - 1, |&row| seqs[row as usize]);
+                        order.truncate(cap);
+                    }
+                    cands.extend(
+                        order
+                            .into_iter()
+                            .map(|row| (score, seqs[row as usize], Cand::Seg(si as u32, row))),
+                    );
+                    continue;
+                }
             };
             if n.doc_count as u64 != meta.doc_count {
                 return None;
@@ -31770,11 +37267,15 @@ impl Index {
                     // Numeric dv columns store the f64 bit-pattern.
                     Some(f64::from_bits(n.data[row as usize] as u64))
                 };
+                if raw.is_none() && fvf.missing.is_none() {
+                    let _ = missing_value.set(field.to_string());
+                    return None;
+                }
                 let score = fvf_score_from_raw(fvf, raw);
                 if !score.is_finite() || score < 0.0 {
                     return None;
                 }
-                cands.push((score, Cand::Seg(si as u32, row)));
+                cands.push((score, seqs[row as usize], Cand::Seg(si as u32, row)));
             }
         }
 
@@ -31786,7 +37287,9 @@ impl Index {
         let keep = cap.min(cands.len());
         if keep > 0 && cands.len() > keep {
             cands.select_nth_unstable_by(keep - 1, |a, b| {
-                b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal)
+                b.0.partial_cmp(&a.0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.1.cmp(&b.1))
             });
             cands.truncate(keep);
         }
@@ -31795,7 +37298,15 @@ impl Index {
         // post-loop score sort, keyed by the re-applied function score) ──────
         let mut hits: Vec<Hit> = Vec::with_capacity(keep);
         let mut seen: HashSet<String> = HashSet::with_capacity(keep);
-        for (_score, cand) in cands {
+        // One read per segment, not one per winner (#3470).
+        let mut page_docs = self.columnar_page_docs(
+            segments,
+            cands.iter().filter_map(|(_, _, cand)| match cand {
+                Cand::Seg(si, row) => Some((*si, *row)),
+                Cand::Mem(_) => None,
+            }),
+        )?;
+        for (_score, _seq, cand) in cands {
             match cand {
                 Cand::Mem(i) => {
                     let (id, source) = &mem_docs[i as usize];
@@ -31824,14 +37335,11 @@ impl Index {
                     });
                 }
                 Cand::Seg(si, row) => {
-                    let meta = &segments[si as usize];
-                    let slices = self.stored_slices_for(meta.id.as_str(), meta.doc_count)?;
-                    let &(start, end) = slices.offsets.get(row as usize)?;
-                    let slice = slices.bytes.get(start as usize..end as usize)?;
-                    // serde_json (not simd_json) for the per-doc slice parse:
-                    // only `cap` winners are parsed, and serde handles every
-                    // raw-bytes-flush payload correctly (see `stored_values_for`).
-                    let doc: Value = serde_json::from_slice(slice).ok()?;
+                    // Every row is in the map (`columnar_page_docs` fails whole);
+                    // a miss is a repeated candidate, which `seen` would skip anyway.
+                    let Some(doc) = page_docs.remove(&(si, row)) else {
+                        continue;
+                    };
                     let id = doc
                         .get("_id")
                         .and_then(Value::as_str)
@@ -31955,6 +37463,7 @@ impl Index {
         &self,
         snap: &xerj_storage::index_store::IndexSnapshot,
         query: &QueryNode,
+        schema: &Schema,
         text_fields: &[String],
         exact_fields: &HashSet<String>,
         keyword_fields: &HashSet<String>,
@@ -31963,6 +37472,8 @@ impl Index {
         // hybrid resolves its lexical leaves here too instead of declining and
         // silently reverting every segment to per-segment BM25 statistics.
         pinned: Option<PinnedIds<'_>>,
+        // #3492: the same holds for the date leaves (`DateDocs`).
+        date_doc_fields: &DocSetFields,
     ) -> Option<xerj_fts::CollectionStats> {
         // Widest pre-pass we will pay for, budgeted per COST CLASS (#1186):
         //
@@ -32005,6 +37516,7 @@ impl Index {
             keyword_fields,
             self.segment_analyzer_binding(),
             pinned,
+            DateDocs::Probe(date_doc_fields),
         )?;
         let mut fields: Vec<String> = Vec::new();
         collect_fts_query_fields(&fq, &mut fields);
@@ -32021,9 +37533,52 @@ impl Index {
         // any token the segment projection never named (per-field analyzers
         // can differ) joins `pairs` and gets its segment-side df in the single
         // pass below, instead of the memtable silently keeping a local df.
+        // A filtered `bool` (#2403) has no query text of its own, but its
+        // memtable arm scores the one `must` match: count that clause, or a
+        // mixed index scores its segment hits against a union that left the
+        // unflushed docs out. A field-centric `multi_match` (#3329) has no
+        // `extract_query_text` either; its memtable arm scores its query text
+        // over its fields, so count that too.
+        let mem_analyzer = self.memtable.default_analyzer();
+        let mem_text =
+            match bool_filter_mem_fts_must(query, schema, text_fields, mem_analyzer.as_deref()) {
+                Some((plan, _, _)) => plan.text().map(str::to_string),
+                None => extract_query_text(query)
+                    .or_else(|| {
+                        multi_match_mem_fts_subs(
+                            query,
+                            schema,
+                            text_fields,
+                            mem_analyzer.as_deref(),
+                        )
+                        .and_then(|(subs, _)| subs.first().map(|s| s.1.to_string()))
+                    })
+                    .or_else(|| {
+                        if self.scan_phrase_analyzer().is_some() {
+                            return None;
+                        }
+                        phrase_mem_fts_subs(query, schema, text_fields, mem_analyzer.as_deref())
+                            .and_then(|subs| subs.first().map(|((_, text, _), _)| text.to_string()))
+                    })
+                    .or_else(|| {
+                        // #3349: a planned `bool` scores every leaf's text.
+                        let plan = mem_score_plan(
+                            query,
+                            &MemPlanCtx {
+                                schema,
+                                text_fields,
+                                exact_fields,
+                                analyzer: mem_analyzer.as_deref()?,
+                                phrase_ok: self.scan_phrase_analyzer().is_none(),
+                            },
+                        )?;
+                        let mut texts = Vec::new();
+                        plan.collect_texts(&mut texts);
+                        Some(texts.join(" "))
+                    }),
+            };
         let mem_stats: Option<xerj_fts::CollectionStats> = if mem_doc_count > 0 {
-            extract_query_text(query)
-                .and_then(|text| self.memtable.collection_stats(&text, &field_refs))
+            mem_text.and_then(|text| self.memtable.collection_stats(&text, &field_refs))
         } else {
             None
         };
@@ -32107,6 +37662,139 @@ impl Index {
         } else {
             Some(out)
         }
+    }
+
+    /// #3497: whether the stored scan scores every SEGMENT match of the leaf
+    /// `q` the same (`scan_score_is_constant`). A numeric / boolean `term`
+    /// always does (`match_term_frequency` counts string elements only). A
+    /// keyword `term` / `match` does when every segment ships a full,
+    /// null-free keyword column for the field — the shape a segment with an
+    /// array value never has — so each match holds exactly the queried value.
+    /// Unlike `leaf_constant_score` this ignores the memtable: the stored scan
+    /// only walks segments, and memtable hits are admitted separately.
+    fn leaf_scan_score_tied(
+        &self,
+        q: &QueryNode,
+        kw_fields: &HashSet<String>,
+        num_fields: &HashSet<String>,
+        bool_fields: &HashSet<String>,
+    ) -> bool {
+        use xerj_storage::doc_values::Column;
+        let mut node = q;
+        while let QueryNode::Named { query, .. } = node {
+            node = query;
+        }
+        let field: &str = match node {
+            QueryNode::Term { field, .. } | QueryNode::Match { field, .. }
+                if num_fields.contains(field) || bool_fields.contains(field) =>
+            {
+                return true;
+            }
+            QueryNode::Term {
+                field,
+                value: Value::String(term),
+                ..
+            } if kw_fields.contains(field) && !term.contains('/') => field,
+            QueryNode::Match {
+                field,
+                analyzer: None,
+                minimum_should_match: None,
+                ..
+            } if kw_fields.contains(field) => field,
+            _ => return false,
+        };
+        let snap = self.store.snapshot();
+        let segments_dir = self.data_dir.join("segments");
+        snap.segments.iter().all(|meta| {
+            let Some(cols) = self.dv_columns_for(&segments_dir, &meta.id) else {
+                return false;
+            };
+            matches!(
+                cols.get(field),
+                Some(Column::Keyword(k))
+                    if k.doc_count as u64 == meta.doc_count && k.null_bitmap.is_empty()
+            )
+        })
+    }
+
+    /// #3509: an upper bound on the stored scan's score for a SEGMENT match
+    /// of the `term` leaf `q` (`scan_score_upper_bound`). The score is
+    /// `boost * (1 + ln(1 + tf))` (`boost` when tf is 0), tf counting the
+    /// query's tokens in the matched value (`match_term_frequency`). It is
+    /// bounded when every segment ships a full, null-free column for the field
+    /// (one value per document, the #3497 tie argument):
+    /// - keyword, string value: a match holds exactly that string
+    ///   (`json_scalar_equal`) or a non-string (tf 0), so tf is the query's
+    ///   own tf, computed here with the scorer's own function;
+    /// - numeric / boolean: a string spelling that parses to the queried
+    ///   number (or names the boolean) holds the query token at most once, so
+    ///   tf <= 1.
+    ///
+    /// Anything else (no column, an array, a CIDR term, a negative boost):
+    /// `None`.
+    fn leaf_score_bound(
+        &self,
+        q: &QueryNode,
+        kw_fields: &HashSet<String>,
+        num_fields: &HashSet<String>,
+        bool_fields: &HashSet<String>,
+    ) -> Option<f32> {
+        use xerj_storage::doc_values::Column;
+        let QueryNode::Term {
+            field,
+            value,
+            boost,
+        } = q
+        else {
+            return None;
+        };
+        let b = boost.unwrap_or(1.0);
+        if !(b.is_finite() && b >= 0.0) {
+            return None;
+        }
+        let tf: f32 = match value {
+            Value::String(term) if kw_fields.contains(field) && !term.contains('/') => {
+                match_term_frequency(&serde_json::json!({ "v": term }), "v", term)
+            }
+            Value::Number(_) | Value::Bool(_)
+                if num_fields.contains(field) || bool_fields.contains(field) =>
+            {
+                1.0
+            }
+            // One whitespace-free token: it equals at most one token of the
+            // only string it can match, itself.
+            Value::String(term)
+                if (num_fields.contains(field) || bool_fields.contains(field))
+                    && !term.contains(char::is_whitespace) =>
+            {
+                1.0
+            }
+            _ => return None,
+        };
+        let snap = self.store.snapshot();
+        let segments_dir = self.data_dir.join("segments");
+        let full = snap.segments.iter().all(|meta| {
+            let Some(cols) = self.dv_columns_for(&segments_dir, &meta.id) else {
+                return false;
+            };
+            match cols.get(field.as_str()) {
+                Some(Column::Keyword(k)) => {
+                    k.doc_count as u64 == meta.doc_count && k.null_bitmap.is_empty()
+                }
+                Some(Column::Numeric(n)) => {
+                    n.doc_count as u64 == meta.doc_count && n.null_bitmap.is_empty()
+                }
+                _ => false,
+            }
+        });
+        if !full {
+            return None;
+        }
+        Some(if tf == 0.0 {
+            b
+        } else {
+            b * (1.0 + (1.0 + tf).ln())
+        })
     }
 
     fn leaf_constant_score(
@@ -33556,12 +39244,15 @@ impl Index {
         // these shapes; the caller's score sort finalises the order).
         let mut hits: Vec<Hit> = Vec::with_capacity(cands.len());
         let mut seen: HashSet<String> = HashSet::with_capacity(cands.len());
+        // One read per segment, not one per winner (#3470).
+        let mut page_docs =
+            self.columnar_page_docs(segments, cands.iter().map(|&(_, _, si, row)| (si, row)))?;
         for (score, _seq, si, row) in cands {
-            let meta = &segments[si as usize];
-            let slices = self.stored_slices_for(meta.id.as_str(), meta.doc_count)?;
-            let &(start, end) = slices.offsets.get(row as usize)?;
-            let slice = slices.bytes.get(start as usize..end as usize)?;
-            let doc: Value = serde_json::from_slice(slice).ok()?;
+            // Every row is in the map (`columnar_page_docs` fails whole);
+            // a miss is a repeated candidate, which `seen` would skip anyway.
+            let Some(doc) = page_docs.remove(&(si, row)) else {
+                continue;
+            };
             let id = doc
                 .get("_id")
                 .and_then(Value::as_str)
@@ -33665,9 +39356,59 @@ impl Index {
     /// warms the immutable segment for the next request. The segment-current
     /// check prevents such a detached completion from resurrecting a cache
     /// entry that a concurrent merge already retired.
+    ///
+    /// Background callers (index rebuilds, presence probes) read a refused
+    /// decode as `None`, like an unreadable segment; search paths use
+    /// [`Self::stored_values_for_async_checked`] to answer it with a 429.
     async fn stored_values_for_async(&self, segment_id: &str) -> Option<Resident<Vec<Value>>> {
+        self.stored_values_for_async_checked(segment_id)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// [`Self::stored_values_for_async`] for a search: `Err` is the 429
+    /// `circuit_breaking_exception` of a cold decode the parent breaker
+    /// refused (#2427).
+    async fn stored_values_for_async_checked(
+        &self,
+        segment_id: &str,
+    ) -> Result<Option<Resident<Vec<Value>>>> {
+        self.stored_values_load_with(segment_id, self.read_admission())
+            .await
+    }
+
+    /// The process-wide budgets a read-side transient is admitted against.
+    fn read_admission(&self) -> ReadAdmission {
+        #[cfg(test)]
+        if let Some(pinned) = self.test_read_admission.lock().clone() {
+            return pinned;
+        }
+        ReadAdmission {
+            hydration: Arc::clone(&self.segment_hydration_budget),
+            read_budget: Arc::clone(crate::read_budget::global()),
+            governor: crate::governor::global(),
+        }
+    }
+
+    /// The cold load behind [`Self::stored_values_for_async_checked`], with
+    /// explicit budgets (tests pin them).
+    ///
+    /// #2427: a whole-segment decode the hydration cache cannot keep is a
+    /// per-query transient. Before the decode it reserves a bound on its peak
+    /// (decompressed section plus the parsed tree) in the read budget and
+    /// keeps the reservation until its last reader drops it, like the
+    /// stored-slices, doc-values and FTS-reader builds. One that would carry
+    /// the process past its hard memory limit is refused with a 429 before
+    /// anything is allocated. Before this the load decoded and parsed the
+    /// whole section with no reservation at all.
+    async fn stored_values_load_with(
+        &self,
+        segment_id: &str,
+        admission: ReadAdmission,
+    ) -> Result<Option<Resident<Vec<Value>>>> {
         if let Some(entry) = self.stored_value_cache.get(segment_id) {
-            return Some(Arc::clone(entry.value()));
+            return Ok(Some(Arc::clone(entry.value())));
         }
 
         let segment_id = segment_id.to_string();
@@ -33682,7 +39423,6 @@ impl Index {
                     let store = Arc::clone(&self.store);
                     let cache = Arc::clone(&self.stored_value_cache);
                     let lifecycle = Arc::clone(&self.segment_cache_lifecycle);
-                    let budget = Arc::clone(&self.segment_hydration_budget);
                     let loads = Arc::clone(&self.stored_value_loads);
                     let load_semaphore = Arc::clone(&self.stored_value_load_semaphore);
                     let load_segment_id = segment_id.clone();
@@ -33696,9 +39436,16 @@ impl Index {
                     #[cfg(test)]
                     let ready_to_publish =
                         Arc::clone(&self.test_stored_value_load_ready_to_publish);
+                    #[cfg(test)]
+                    let load_tasks = Arc::clone(&self.test_stored_value_load_tasks);
+                    #[cfg(test)]
+                    load_tasks.fetch_add(1, Ordering::AcqRel);
                     tokio::spawn(async move {
                         let Ok(permit) = load_semaphore.acquire_owned().await else {
-                            loads.remove(&segment_id);
+                            drop(sender);
+                            drop(loads.remove(&segment_id));
+                            #[cfg(test)]
+                            load_tasks.fetch_sub(1, Ordering::AcqRel);
                             return;
                         };
                         // #751 — the decode runs on the engine's own rayon
@@ -33735,8 +39482,8 @@ impl Index {
                         // pool's `nice(10)`, which only bites when every core is
                         // already saturated.
                         let (decoded_tx, decoded_rx) =
-                            tokio::sync::oneshot::channel::<Option<Resident<Vec<Value>>>>();
-                        let decode = move || -> Option<Resident<Vec<Value>>> {
+                            tokio::sync::oneshot::channel::<Option<StoredValuesLoad>>();
+                        let decode = move || -> Option<StoredValuesLoad> {
                             #[cfg(test)]
                             {
                                 load_count.fetch_add(1, Ordering::Relaxed);
@@ -33747,15 +39494,35 @@ impl Index {
                             }
                             let reader = store.open_segment(&load_segment_id).ok()?;
                             let stored_bytes_raw = reader.section(SectionType::Stored).ok()??;
+                            let doc_count = store
+                                .snapshot()
+                                .segments
+                                .iter()
+                                .find(|meta| meta.id == load_segment_id)
+                                .map_or(0, |meta| meta.doc_count);
+                            let estimate = stored_slices_bound(stored_bytes_raw, doc_count)
+                                .saturating_mul(STORED_VALUES_PEAK_FACTOR);
+                            let mut read_permit =
+                                match admission.admit(estimate, "stored_values_decode") {
+                                    Ok(permit) => permit,
+                                    Err(refused) => {
+                                        return Some(Err(Arc::from(refused.to_string())));
+                                    }
+                                };
                             let stored_bytes =
                                 xerj_storage::stored_codec::decode_stored(stored_bytes_raw).ok()?;
                             let docs: Vec<Value> = serde_json::from_slice(&stored_bytes).ok()?;
+                            drop(stored_bytes);
                             let key = load_segment_id.clone();
                             let bytes = cache_estimates::stored_values_bytes(
                                 &key,
                                 std::mem::size_of::<CacheResident<Vec<Value>>>(),
                                 &docs,
                             );
+                            if let Some(permit) = read_permit.as_mut() {
+                                permit.true_up(bytes);
+                            }
+                            let budget = &admission.hydration;
                             #[cfg(test)]
                             {
                                 ready_to_publish.store(true, Ordering::Release);
@@ -33771,7 +39538,7 @@ impl Index {
                                     .iter()
                                     .any(|meta| meta.id == load_segment_id)
                                 {
-                                    CacheResident::uncached(docs)
+                                    CacheResident::uncached_with_permit(docs, read_permit)
                                 } else {
                                     use dashmap::mapref::entry::Entry;
                                     match cache.entry(key) {
@@ -33781,6 +39548,8 @@ impl Index {
                                                 SegmentCacheCategory::StoredValues,
                                                 bytes,
                                             ) {
+                                                // The cache accounts it now;
+                                                // the reservation is returned.
                                                 let resident = CacheResident::admitted(
                                                     docs,
                                                     charge,
@@ -33790,13 +39559,16 @@ impl Index {
                                                 entry.insert(Arc::clone(&resident));
                                                 resident
                                             } else {
-                                                CacheResident::uncached(docs)
+                                                CacheResident::uncached_with_permit(
+                                                    docs,
+                                                    read_permit,
+                                                )
                                             }
                                         }
                                     }
                                 }
                             };
-                            Some(resident)
+                            Some(Ok(resident))
                         };
                         crate::background_pool().spawn(move || {
                             // Preserve the pre-#751 failure semantics: a panic
@@ -33815,7 +39587,16 @@ impl Index {
                             let _ = sender.send(Some(value));
                         }
                         drop(permit);
-                        loads.remove(&segment_id);
+                        // The watch channel keeps the last value sent, so
+                        // an uncached load stays alive, holding its read
+                        // reservation, until every sender is gone. Drop
+                        // this task's sender, then the slot's: after both
+                        // the channel holds no sender, and the load lives
+                        // only as long as its readers (#2427).
+                        drop(sender);
+                        drop(loads.remove(&segment_id));
+                        #[cfg(test)]
+                        load_tasks.fetch_sub(1, Ordering::AcqRel);
                     });
                     receiver
                 }
@@ -33823,11 +39604,17 @@ impl Index {
         };
 
         loop {
-            if let Some(value) = receiver.borrow_and_update().clone() {
-                return Some(value);
+            match receiver.borrow_and_update().clone() {
+                Some(Ok(value)) => return Ok(Some(value)),
+                Some(Err(refused)) => {
+                    return Err(EngineError::Common(
+                        xerj_common::XerjError::circuit_breaking(refused.to_string()),
+                    ))
+                }
+                None => {}
             }
             if receiver.changed().await.is_err() {
-                return None;
+                return Ok(None);
             }
         }
     }
@@ -33851,6 +39638,154 @@ impl Index {
     /// the field-sorted Range `sort_candidates_narrowed` path — pass
     /// `usize::MAX`.  The cache key deliberately EXCLUDES the cap: a set
     /// built uncapped is identical to (and valid for) any capped request.
+    /// #3492: this segment's match set for each date leaf in `query` (see
+    /// [`DateDocs`]). `None` when one of them cannot be built (no column, a
+    /// multi-valued field, a sparse date column): the segment then takes the
+    /// stored-doc scan.
+    ///
+    /// #3518: the same for each `range` filter [`filter_ranges_as_doc_sets`]
+    /// admits (a numeric or date column; any bounds). Those sets are cached
+    /// like any range prefilter: a filter's bounds repeat across queries.
+    fn date_docs_for_segment(
+        &self,
+        segments_dir: &std::path::Path,
+        segment_id: &str,
+        doc_count: u64,
+        query: &QueryNode,
+        fields: &DocSetFields,
+    ) -> Option<HashMap<String, Arc<PrefilterSet>>> {
+        let mut out = HashMap::new();
+        if fields.dates.is_empty() && fields.ranges.is_empty() {
+            return Some(out);
+        }
+        let mut leaves = Vec::new();
+        collect_date_docs_leaves(query, fields, &mut leaves);
+        for (leaf, filter_range) in leaves {
+            let QueryNode::Range {
+                field,
+                gte,
+                gt,
+                lte,
+                lt,
+                ..
+            } = leaf
+            else {
+                continue;
+            };
+            let key = if filter_range {
+                range_docs_key(leaf)
+            } else {
+                date_docs_key(leaf)
+            };
+            let Some((_, key)) = key else {
+                continue;
+            };
+            if out.contains_key(&key) {
+                continue;
+            }
+            let (gt, lt) = if filter_range {
+                (gt.as_ref(), lt.as_ref())
+            } else {
+                (None, None)
+            };
+            // A long / double field's set must come from its numeric column.
+            // Strings coerced into it at ingest file a keyword column, whose
+            // date-shadow reading `range_prefilter` would otherwise apply.
+            if filter_range {
+                let cols = self.dv_columns_for(segments_dir, segment_id)?;
+                if !matches!(
+                    cols.get(field),
+                    Some(xerj_storage::doc_values::Column::Numeric(_))
+                ) {
+                    return None;
+                }
+            }
+            let set = self
+                .range_prefilter(
+                    segments_dir,
+                    segment_id,
+                    field,
+                    gte.as_ref(),
+                    gt,
+                    lte.as_ref(),
+                    lt,
+                    usize::MAX,
+                    filter_range,
+                )
+                .or_else(|| {
+                    // Date leaves only (`gte`/`lte`): the sparse shadow.
+                    if filter_range {
+                        return None;
+                    }
+                    self.sparse_date_range_set(
+                        segments_dir,
+                        segment_id,
+                        doc_count,
+                        field,
+                        gte.as_ref(),
+                        lte.as_ref(),
+                    )
+                })?;
+            out.insert(key, set);
+        }
+        Some(out)
+    }
+
+    /// The match set of a date range the range prefilter cannot serve
+    /// (#3492), from a cached `(epoch key, pos)` shadow of the docs that
+    /// have a value. Two cases: a date-string column with missing values
+    /// (the prefilter only reads the dense sort shadow, and an optional date
+    /// field is the common case), and a segment with no column for the
+    /// field, because it is absent there, under an object, or holds numbers
+    /// and strings both. The second shadow is read once from the stored
+    /// docs. Without this, every `q: <number>` on such an index fell back
+    /// to the stored-doc scan on every query.
+    fn sparse_date_range_set(
+        &self,
+        segments_dir: &std::path::Path,
+        segment_id: &str,
+        doc_count: u64,
+        field: &str,
+        gte: Option<&Value>,
+        lte: Option<&Value>,
+    ) -> Option<Arc<PrefilterSet>> {
+        use xerj_storage::doc_values::Column;
+        let scale = self.date_scale(field);
+        let key = format!("{segment_id}\u{1}{field}\u{3}sparse");
+        let shadow = match self.sort_shadow_cache.get(&key) {
+            Some(entry) => Arc::clone(entry.value()),
+            None => {
+                let cols = self.dv_columns_for(segments_dir, segment_id)?;
+                let built = match cols.get(field) {
+                    Some(Column::Keyword(_)) => build_sparse_date_shadow(&cols, field, scale),
+                    Some(_) => None,
+                    None => {
+                        let slices = self.stored_slices_for(segment_id, doc_count)?;
+                        build_stored_date_shadow(slices.value(), field, scale)
+                    }
+                };
+                let bytes = cache_estimates::sort_shadow_bytes(
+                    &key,
+                    std::mem::size_of::<CacheResident<Option<Arc<Vec<(i64, u32)>>>>>(),
+                    built.as_ref().map(|shadow| shadow.capacity()),
+                );
+                self.publish_current(
+                    &self.sort_shadow_cache,
+                    segment_id,
+                    key,
+                    SegmentCacheCategory::SortShadow,
+                    bytes,
+                    built,
+                )
+            }
+        };
+        let shadow = shadow.value().as_ref()?;
+        let (lo, lo_incl, hi, hi_incl) = shadow_range_bounds(gte, None, lte, None, scale)?;
+        Some(Arc::new(PrefilterSet::from_vec(shadow_range_positions(
+            shadow, lo, hi, lo_incl, hi_incl,
+        ))))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn build_range_prefilter_cached(
         &self,
@@ -33862,6 +39797,26 @@ impl Index {
         lte: Option<&Value>,
         lt: Option<&Value>,
         cap: usize,
+    ) -> Option<Arc<PrefilterSet>> {
+        self.range_prefilter(segments_dir, segment_id, field, gte, gt, lte, lt, cap, true)
+    }
+
+    /// [`Self::build_range_prefilter_cached`], with `remember: false` for a
+    /// one-off set (#3492: a date leaf's bounds change with every query
+    /// text, and storing them would evict the dashboards' range sets from
+    /// the 32-entry cache). A cached set is still used when present.
+    #[allow(clippy::too_many_arguments)]
+    fn range_prefilter(
+        &self,
+        segments_dir: &std::path::Path,
+        segment_id: &str,
+        field: &str,
+        gte: Option<&Value>,
+        gt: Option<&Value>,
+        lte: Option<&Value>,
+        lt: Option<&Value>,
+        cap: usize,
+        remember: bool,
     ) -> Option<Arc<PrefilterSet>> {
         use xerj_storage::doc_values::Column;
 
@@ -33919,7 +39874,11 @@ impl Index {
                 .or_default();
             Arc::clone(e.value())
         };
-        let _g = flight.lock().ok()?;
+        let _g = if remember {
+            Some(flight.lock().ok()?)
+        } else {
+            None
+        };
         if let Some(hit) = self.range_prefilter_cache.get(&cache_key) {
             return Some(Arc::clone(hit.value()));
         }
@@ -33964,6 +39923,9 @@ impl Index {
             Some(Column::Presence(_)) | None => return None,
         };
         let built: Arc<PrefilterSet> = Arc::new(PrefilterSet::from_vec(matching));
+        if !remember {
+            return Some(built);
+        }
         if self.range_prefilter_cache.len() >= 32 {
             self.range_prefilter_cache.clear();
         }
@@ -34041,7 +40003,7 @@ impl Index {
                             // silently drops the whole subnet once the docs flush
                             // to a segment (#786). Bail to a full scan instead,
                             // mirroring the memtable fast paths' `/` bailout.
-                            if s.contains('/') {
+                            if cidr_shaped(s) {
                                 return None;
                             }
                             s.clone()
@@ -34073,6 +40035,67 @@ impl Index {
             // No ordinals to enumerate. A full scan stays correct.
             Column::Presence(_) => None,
         }
+    }
+
+    /// This segment's FTS reader for `field`, only when the field has NO
+    /// doc-values column here and its side-car is a docs-only keyword
+    /// dictionary — the case [`keyword_fts_term_oracle`] covers. A segment
+    /// with a column keeps the column paths (they are exact and cheaper); a
+    /// segment whose side-car is missing, degraded (#2349) or positional
+    /// returns `None` and the caller keeps the stored scan.
+    fn keyword_fts_reader_without_column(
+        &self,
+        segments_dir: &std::path::Path,
+        segment_id: &str,
+        field: &str,
+    ) -> Option<Resident<Arc<FtsIndexReader>>> {
+        if let Some(cols) = self.dv_columns_for(segments_dir, segment_id) {
+            if cols.get(field).is_some() {
+                return None;
+            }
+        }
+        let reader = self.fts_reader_for(segments_dir, segment_id, &[field])?;
+        if reader.field_stats(field).is_none() || reader.field_has_positions(field) {
+            return None;
+        }
+        Some(reader)
+    }
+
+    /// Doc-position pre-filter for a top-level `term` on a multi-valued
+    /// keyword field, from the segment's FTS term dictionary (#3412).
+    ///
+    /// Same contract as [`Self::build_term_prefilter_cached`]: `Some(∅)` when
+    /// the term is absent (the segment is skipped without opening its stored
+    /// section), `Some(set)` with the COMPLETE match set when selective, and
+    /// `None` when the dictionary cannot answer or the set is too large to
+    /// help. Postings doc ids are stored positions (flush and merge assign FTS
+    /// doc ids in stored-section order — see `postings_union_expand`).
+    fn build_keyword_term_fts_prefilter(
+        &self,
+        segments_dir: &std::path::Path,
+        segment_id: &str,
+        field: &str,
+        term: &str,
+    ) -> Option<Arc<PrefilterSet>> {
+        const TERM_PREFILTER_CAP: usize = 65_536;
+        let reader = self.keyword_fts_reader_without_column(segments_dir, segment_id, field)?;
+        let Some(tp) = reader.lookup_term(field, term) else {
+            return Some(Arc::new(PrefilterSet::from_vec(Vec::new())));
+        };
+        if tp.doc_frequency as usize > TERM_PREFILTER_CAP {
+            return None;
+        }
+        let mut postings = reader.postings_reader(field, &tp)?;
+        let mut positions: Vec<u32> = Vec::with_capacity(tp.doc_frequency as usize);
+        while let Some(p) = postings.next() {
+            positions.push(p.doc_id);
+        }
+        if positions.len() != tp.doc_frequency as usize {
+            // A short or corrupt posting list would drop matches: let the
+            // stored scan answer instead.
+            return None;
+        }
+        Some(Arc::new(PrefilterSet::from_vec(positions)))
     }
 
     /// Lazily-built, cached `_id → stored-position` index for a segment.
@@ -34272,6 +40295,51 @@ impl Index {
         Some(Arc::new(PrefilterSet::from_set(set)))
     }
 
+    /// Resolve a single `bool` leaf clause to its COMPLETE match-position set
+    /// for this segment (term/terms/range, also under `constant_score` /
+    /// boost). `None` = not resolvable to a complete set (e.g. a
+    /// `match`/`wildcard` clause, or a range broader than the cap).
+    fn bool_leaf_prefilter(
+        &self,
+        segments_dir: &std::path::Path,
+        segment_id: &str,
+        child: &QueryNode,
+    ) -> Option<Arc<PrefilterSet>> {
+        let child = match child {
+            QueryNode::Constant { query, .. } | QueryNode::Boosted { query, .. } => query.as_ref(),
+            _ => child,
+        };
+        match child {
+            QueryNode::Term { field, value, .. } => self.build_term_prefilter_cached(
+                segments_dir,
+                segment_id,
+                field,
+                std::slice::from_ref(value),
+            ),
+            QueryNode::Terms { field, values, .. } => {
+                self.build_term_prefilter_cached(segments_dir, segment_id, field, values)
+            }
+            QueryNode::Range {
+                field,
+                gte,
+                gt,
+                lte,
+                lt,
+                ..
+            } => self.build_range_prefilter_cached(
+                segments_dir,
+                segment_id,
+                field,
+                gte.as_ref(),
+                gt.as_ref(),
+                lte.as_ref(),
+                lt.as_ref(),
+                BOOL_PREFILTER_CAP,
+            ),
+            _ => None,
+        }
+    }
+
     /// Superset pre-filter for a pure-conjunction `bool` (`must` + `filter`
     /// only — no `should` / `must_not`).
     ///
@@ -34307,47 +40375,7 @@ impl Index {
         else {
             return None;
         };
-        const BOOL_PREFILTER_CAP: usize = 65_536;
-        // Resolve a single leaf clause to its COMPLETE match-position set for
-        // this segment (term/terms/range only). `None` = not resolvable to a
-        // complete set (e.g. a `match`/`wildcard` clause).
-        let resolve = |child: &QueryNode| -> Option<Arc<PrefilterSet>> {
-            let child = match child {
-                QueryNode::Constant { query, .. } | QueryNode::Boosted { query, .. } => {
-                    query.as_ref()
-                }
-                _ => child,
-            };
-            match child {
-                QueryNode::Term { field, value, .. } => self.build_term_prefilter_cached(
-                    segments_dir,
-                    segment_id,
-                    field,
-                    std::slice::from_ref(value),
-                ),
-                QueryNode::Terms { field, values, .. } => {
-                    self.build_term_prefilter_cached(segments_dir, segment_id, field, values)
-                }
-                QueryNode::Range {
-                    field,
-                    gte,
-                    gt,
-                    lte,
-                    lt,
-                    ..
-                } => self.build_range_prefilter_cached(
-                    segments_dir,
-                    segment_id,
-                    field,
-                    gte.as_ref(),
-                    gt.as_ref(),
-                    lte.as_ref(),
-                    lt.as_ref(),
-                    BOOL_PREFILTER_CAP,
-                ),
-                _ => None,
-            }
-        };
+        let resolve = |child: &QueryNode| self.bool_leaf_prefilter(segments_dir, segment_id, child);
 
         // CASE A — at least one REQUIRED conjunct (`must`/`filter`).
         // Every hit is a subset of the AND of all required conjuncts, hence a
@@ -34817,6 +40845,29 @@ impl Index {
     /// malformed section (offsets incomplete) — caller falls back to the
     /// legacy scan.
     fn stored_slices_for(&self, seg_id: &str, expect_docs: u64) -> Option<Resident<StoredSlices>> {
+        self.stored_slices_for_with(
+            seg_id,
+            expect_docs,
+            &self.segment_hydration_budget,
+            crate::read_budget::global(),
+        )
+    }
+
+    /// [`Self::stored_slices_for`] against explicit budgets (tests pin them).
+    ///
+    /// #2427/#1122: when the hydration cache has no room for this segment the
+    /// build is transient — decoded, used by this query, dropped. It reserves
+    /// its retained-size bound in `read_budget` *before* the decompress and
+    /// keeps the reservation until the last reader drops the value, so
+    /// concurrent cold queries queue for read memory instead of stacking
+    /// whole stored sections until the shared breaker engages.
+    fn stored_slices_for_with(
+        &self,
+        seg_id: &str,
+        expect_docs: u64,
+        hydration: &Arc<SegmentHydrationBudget>,
+        read_budget: &Arc<ReadTransientBudget>,
+    ) -> Option<Resident<StoredSlices>> {
         if let Some(entry) = self.stored_slices_cache.get(seg_id) {
             return Some(Arc::clone(entry.value()));
         }
@@ -34833,18 +40884,30 @@ impl Index {
                 .or_default();
             Arc::clone(entry.value())
         };
-        let _flight_guard = flight.lock().ok()?;
+        let _flight_guard = lock_stored_flight(&flight);
         if let Some(entry) = self.stored_slices_cache.get(seg_id) {
             return Some(Arc::clone(entry.value()));
         }
         // Reuse already-decompressed bytes from `decoded_stored_cache`
         // before paying a fresh open + decompress.
-        let bytes: Vec<u8> = if let Some(entry) = self.decoded_stored_cache.get(seg_id) {
-            entry.value().value().clone()
+        let decoded = self
+            .decoded_stored_cache
+            .get(seg_id)
+            .map(|entry| Arc::clone(entry.value()));
+        let (bytes, permit): (Vec<u8>, Option<ReadPermit>) = if let Some(decoded) = decoded {
+            let bound =
+                (decoded.value().len() as u64).saturating_add(expect_docs.saturating_mul(8));
+            let permit = transient_read_permit(hydration, read_budget, bound);
+            (decoded.value().clone(), permit)
         } else {
             let reader = self.store.open_segment_arc(seg_id).ok()?;
             let raw = reader.section(SectionType::Stored).ok()??;
-            xerj_storage::stored_codec::decode_stored(raw).ok()?
+            let permit = transient_read_permit(
+                hydration,
+                read_budget,
+                stored_slices_bound(raw, expect_docs),
+            );
+            (xerj_storage::stored_codec::decode_stored(raw).ok()?, permit)
         };
         if bytes.len() > u32::MAX as usize {
             return None;
@@ -34861,14 +40924,24 @@ impl Index {
             slices.bytes.capacity(),
             slices.offsets.capacity(),
         );
-        Some(self.publish_current(
+        Some(self.publish_current_permitted(
             &self.stored_slices_cache,
             seg_id,
             key,
             SegmentCacheCategory::StoredSlices,
             bytes,
             slices,
+            hydration,
+            permit,
         ))
+    }
+
+    /// Retained-size bound of this segment's `StoredSlices`, from framing
+    /// only (no decompress). `None` when the segment or section is missing.
+    fn stored_slices_bound_for(&self, seg_id: &str, expect_docs: u64) -> Option<u64> {
+        let reader = self.store.open_segment_arc(seg_id).ok()?;
+        let raw = reader.section(SectionType::Stored).ok()??;
+        Some(stored_slices_bound(raw, expect_docs))
     }
 
     /// `_id` of every row of a segment's columnar stored section, read from
@@ -34960,6 +41033,10 @@ impl Index {
         topk: &mut SortTopK,
         seen_ids: &mut HashSet<String>,
         total_count: &mut u64,
+        // #2431: cooperative deadline, polled every 256 candidates; on
+        // expiry the walk stops and sets `*timed_out` (partial page).
+        deadline: Option<std::time::Instant>,
+        timed_out: &mut bool,
         // Per-doc scorer from `search_inner` (`score_doc`): single-applies
         // any peeled function_score and resolves `_id` for ids clauses.
         scorer: &(dyn Fn(&Value, &str) -> f32 + Send + Sync),
@@ -34971,7 +41048,11 @@ impl Index {
         // is also rejected — break WITHOUT parsing.  After the heap warms
         // up this makes each additional segment O(ties) parses instead of
         // O(cap).
-        for &(key_bits, pos) in &candidates.ordered {
+        for (scanned, &(key_bits, pos)) in candidates.ordered.iter().enumerate() {
+            if segment_deadline_hit(scanned, deadline) {
+                *timed_out = true;
+                break;
+            }
             if topk.primary_f64_rejects(f64::from_bits(key_bits as u64)) {
                 break;
             }
@@ -35144,11 +41225,25 @@ impl Index {
         total_count: &mut u64,
         all_hits: &mut Vec<Hit>,
         seen_ids: &mut HashSet<String>,
+        // #2431: cooperative deadline, polled every 256 positions.
+        deadline: Option<std::time::Instant>,
+        timed_out: &mut bool,
         // Per-doc scorer from `search_inner` (`score_doc`): single-applies
         // any peeled function_score and resolves `_id` for ids clauses.
         scorer: &(dyn Fn(&Value, &str) -> f32 + Send + Sync),
+        // #3465: see `scan_stored_section_into`.
+        scores_tied: bool,
+        // #3509: see `scan_stored_section_into`.
+        score_bound: Option<&ScanScoreBound>,
         schema: &Schema,
     ) {
+        // One call hydrates one segment: hits from `segment_floor` on are its own.
+        let segment_floor = all_hits.len();
+        // #3509: `(all_hits.len(), displacements)` when `segment_worst` was
+        // last computed.
+        let mut displacements: u64 = 0;
+        let mut worst_at: Option<(usize, u64)> = None;
+        let mut segment_worst: Option<f32> = None;
         // LOSS_BATTLE_PLAN B7 (completed): the positions arrive PRE-SORTED
         // ascending from the cached `PrefilterSet` — zero per-query set
         // collection, selection, or sorting.  With an authoritative count
@@ -35159,9 +41254,28 @@ impl Index {
         // order.  Pre-fix this function collected the whole `HashSet` into
         // a Vec and `select_nth`ed it PER QUERY — a stable ~0.17 ms tax on
         // a 10-doc page over a 100k-position cached set.
-        for &pos in pre_filter.sorted.iter() {
+        for (scanned, &pos) in pre_filter.sorted.iter().enumerate() {
+            if segment_deadline_hit(scanned, deadline) {
+                *timed_out = true;
+                break;
+            }
             if count_authoritative && !count_only && all_hits.len() >= materialisation_limit {
                 break;
+            }
+            if let Some(bound) = score_bound {
+                if worst_at != Some((all_hits.len(), displacements)) {
+                    segment_worst =
+                        segment_worst_score(all_hits, segment_floor, materialisation_limit);
+                    worst_at = Some((all_hits.len(), displacements));
+                }
+                if bound.segment_done(segment_worst) {
+                    note_score_bound_prune();
+                    break;
+                }
+                if bound.skips(pos, segment_worst) {
+                    note_score_bound_prune();
+                    continue;
+                }
             }
             let Some(&(start, end)) = slices.offsets.get(pos as usize) else {
                 continue;
@@ -35222,6 +41336,30 @@ impl Index {
             if all_hits.len() >= materialisation_limit {
                 if count_authoritative {
                     break;
+                }
+                // #3465: a match that outscores one of this segment's hits
+                // takes its slot (see `scan_stored_section_into`).
+                if !scores_tied && !ids_only && !seen_ids.contains(id_ref) {
+                    let source_ref = doc.get("_source").unwrap_or(&doc);
+                    let score = scorer(source_ref, id_ref);
+                    if let Some(at) = stored_scan_displaced_slot(&all_hits[segment_floor..], score)
+                    {
+                        displacements += 1;
+                        let id = id_ref.to_string();
+                        seen_ids.insert(id.clone());
+                        all_hits[segment_floor + at] = Hit {
+                            id,
+                            score,
+                            source: source_ref.clone(),
+                            seq_no: hit_seq_no,
+                            version: hit_version,
+                            sort: Vec::new(),
+                            explain: None,
+                            highlight: None,
+                            matched_queries: Vec::new(),
+                            passage: None,
+                        };
+                    }
                 }
                 continue;
             }
@@ -35472,20 +41610,35 @@ impl Index {
         // empty/null; a name whose root is unmapped is genuinely absent and a
         // valid empty result. Keyed off the schema, not a column probe, since
         // by construction neither of those fields carries a column to probe.
+        //
+        // "Unmapped root means absent" also needs every `_source` field to be
+        // mapped, which `dynamic: false` breaks (#3514): the set carries the
+        // mode so `field_needs_brute_fallback` can tell.
         let (bool_fields, mapped_fields): (
             std::collections::HashSet<String>,
-            std::collections::HashSet<String>,
+            fast_aggs::MappedFields,
         ) = {
             let guard = self.schema.read().await;
             let mut bool_fields = std::collections::HashSet::new();
-            let mut mapped_fields = std::collections::HashSet::new();
+            let mut names = std::collections::HashSet::new();
             for f in &guard.schema.fields {
                 if f.field_type == xerj_common::FieldType::Boolean {
                     bool_fields.insert(f.name.clone());
                 }
-                mapped_fields.insert(f.name.clone());
+                names.insert(f.name.clone());
             }
-            (bool_fields, mapped_fields)
+            let unmapped_means_absent = matches!(
+                self.dynamic_mode(&guard),
+                xerj_common::schema::DynamicMapping::Dynamic
+                    | xerj_common::schema::DynamicMapping::Strict
+            );
+            (
+                bool_fields,
+                fast_aggs::MappedFields {
+                    names,
+                    unmapped_means_absent,
+                },
+            )
         };
         self.try_fast_aggs(
             aggs_def,
@@ -35555,8 +41708,27 @@ impl Index {
         // Per-doc scorer from `search_inner` (`score_doc`): single-applies
         // any peeled function_score and resolves `_id` for ids clauses.
         scorer: &(dyn Fn(&Value, &str) -> f32 + Send + Sync),
+        // #3465: every match scores the same (`scan_scores_tied` in
+        // `search_inner`). When false, a full collector keeps this segment's
+        // best hits by score instead of its first ones.
+        scores_tied: bool,
+        // #3509: score bounds (`ScanScoreBound`); `Some` only when the caller
+        // may skip matches (the shortcut holds `hits.total`, relevance
+        // order). A match that cannot enter the page is not parsed, and the
+        // walk stops once this segment's share is full at the ceiling.
+        score_bound: Option<&ScanScoreBound>,
         schema: &Schema,
     ) {
+        // #3285: this walk is synchronous, so the scoped analyzer covers
+        // every `doc_matches_query_typed` below.
+        let _phrase_analyzer = ScanPhraseAnalyzer::enter(self.scan_phrase_analyzer());
+        // One call walks one segment: hits from `segment_floor` on are its own.
+        let segment_floor = all_hits.len();
+        // #3509: `(all_hits.len(), displacements)` when `segment_worst` was
+        // last computed.
+        let mut displacements: u64 = 0;
+        let mut worst_at: Option<(usize, u64)> = None;
+        let mut segment_worst: Option<f32> = None;
         // Fast path: scan one doc at a time with a hand-rolled array splitter.
         // The stored section is always shaped as `[{...}, {...}, ...]` (a
         // JSON array of objects).  We walk the bytes, find each top-level
@@ -35734,6 +41906,25 @@ impl Index {
             // advanced `i` past the doc, so just loop.
             if let Some(filter) = pre_filter {
                 if !filter.contains(&cur_pos) {
+                    continue;
+                }
+            }
+
+            // #3509: skip a match that cannot enter the page before parsing
+            // it; stop once nothing left in the segment can (not while the
+            // offsets map must cover the whole section).
+            if let Some(bound) = score_bound {
+                if worst_at != Some((all_hits.len(), displacements)) {
+                    segment_worst =
+                        segment_worst_score(all_hits, segment_floor, materialisation_limit);
+                    worst_at = Some((all_hits.len(), displacements));
+                }
+                if offsets_out.is_none() && bound.segment_done(segment_worst) {
+                    note_score_bound_prune();
+                    return;
+                }
+                if bound.skips(cur_pos, segment_worst) {
+                    note_score_bound_prune();
                     continue;
                 }
             }
@@ -36018,7 +42209,30 @@ impl Index {
                     break;
                 }
                 // Count not authoritative for this shape: keep scanning to
-                // tally the exact `hits.total`, just don't materialise sources.
+                // tally the exact `hits.total`, just don't materialise sources
+                // unless this match outscores one of the segment's hits.
+                if !scores_tied && !ids_only && !seen_ids.contains(id_ref) {
+                    let source_ref = doc.get("_source").unwrap_or(&doc);
+                    let score = scorer(source_ref, id_ref);
+                    if let Some(at) = stored_scan_displaced_slot(&all_hits[segment_floor..], score)
+                    {
+                        displacements += 1;
+                        let id = id_ref.to_string();
+                        seen_ids.insert(id.clone());
+                        all_hits[segment_floor + at] = Hit {
+                            id,
+                            score,
+                            source: source_ref.clone(),
+                            seq_no: hit_seq_no,
+                            version: hit_version,
+                            sort: Vec::new(),
+                            explain: None,
+                            highlight: None,
+                            matched_queries: Vec::new(),
+                            passage: None,
+                        };
+                    }
+                }
                 continue;
             }
 
@@ -36103,6 +42317,79 @@ tokio::task_local! {
     static FLUSH_PUBLISHER_TEST_HOOK: FlushPublisherTestHook;
 }
 
+/// How [`Index::flush_with`] runs its shard flushes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlushFanout {
+    /// Every non-empty shard at once (M5.15): the shortest flush.
+    Parallel,
+    /// One shard after another: the smallest uncharged working set (#2427).
+    Serial,
+}
+
+/// Keep the last shard error, as the parallel join always has.
+fn fold_shard_flush(
+    result: &mut Result<()>,
+    joined: std::result::Result<Result<()>, tokio::task::JoinError>,
+) {
+    match joined {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => *result = Err(e),
+        Err(error) => {
+            *result = Err(EngineError::Common(xerj_common::XerjError::internal(
+                format!("flush shard task failed: {error}"),
+            )));
+        }
+    }
+}
+
+/// Test-only count of shard-flush tasks in flight per index, with the peak.
+#[cfg(test)]
+static FLUSH_SHARD_PROBE: std::sync::LazyLock<
+    dashmap::DashMap<
+        String,
+        (
+            Arc<std::sync::atomic::AtomicUsize>,
+            Arc<std::sync::atomic::AtomicUsize>,
+        ),
+    >,
+> = std::sync::LazyLock::new(dashmap::DashMap::new);
+
+#[cfg(test)]
+pub(crate) struct FlushShardProbe(Arc<std::sync::atomic::AtomicUsize>);
+
+#[cfg(test)]
+impl FlushShardProbe {
+    /// Count this shard task in, then yield so sibling tasks of a parallel
+    /// flush get scheduled while it is still counted.
+    async fn enter(index: &str) -> Self {
+        use std::sync::atomic::Ordering;
+        let (in_flight, peak) = FLUSH_SHARD_PROBE
+            .entry(index.to_string())
+            .or_default()
+            .value()
+            .clone();
+        let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        peak.fetch_max(now, Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        FlushShardProbe(in_flight)
+    }
+
+    /// Peak shard-flush tasks in flight at once for `index` so far.
+    pub(crate) fn peak(index: &str) -> usize {
+        FLUSH_SHARD_PROBE
+            .get(index)
+            .map(|e| e.value().1.load(std::sync::atomic::Ordering::SeqCst))
+            .unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+impl Drop for FlushShardProbe {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 // This deliberately remains a free function so background tasks can own every
 // flush dependency without retaining `Index`; grouping the values would only
 // hide the same pipeline dependency set behind an uninformative bag of fields.
@@ -36160,6 +42447,24 @@ fn is_collection_capture_retry(e: &EngineError) -> bool {
         e,
         EngineError::Fts(err) if err.downcast_ref::<CollectionCaptureCrossedPublication>().is_some()
     )
+}
+
+/// #2473: wait for the bracket that straddled a capture to close, and report
+/// whether there is deadline left to recapture. Polls rather than awaiting
+/// [`CollectionPublication::notified`] because the notification has to be
+/// registered before the generation is read to be race-free, and the read
+/// happens several frames down inside the scan; a 1 ms poll of a bracket that a
+/// flush or merge holds for milliseconds costs nothing and cannot miss a wake.
+/// Returns `false` once the deadline is gone, so the caller surfaces the last
+/// real error instead of inventing an empty result.
+async fn wait_out_crossed_capture(deadline: std::time::Instant) -> bool {
+    const POLL: std::time::Duration = std::time::Duration::from_millis(1);
+    let now = std::time::Instant::now();
+    if now >= deadline {
+        return false;
+    }
+    tokio::time::sleep(POLL.min(deadline - now)).await;
+    std::time::Instant::now() < deadline
 }
 
 /// #1212 — the verdict of one LIVE version-map entry read during a scan whose
@@ -36511,6 +42816,81 @@ async fn await_flush_task(
     }
 }
 
+/// Working set of one memtable flush build, in percent of the frozen
+/// memtable bytes it starts from (#2427). `XERJ_FLUSH_WORKING_SET_PCT`
+/// overrides it; `0` turns the flush reservation off.
+const FLUSH_WORKING_SET_PCT_DEFAULT: u64 = 200;
+
+/// RSS, in percent of the watermark, above which a finished flush build
+/// returns its freed pages to the OS at once (#2427).
+const FLUSH_PURGE_RSS_PCT: u64 = 70;
+
+fn flush_working_set_pct() -> u64 {
+    static PCT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *PCT.get_or_init(|| {
+        std::env::var("XERJ_FLUSH_WORKING_SET_PCT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(FLUSH_WORKING_SET_PCT_DEFAULT)
+    })
+}
+
+/// Estimated working set of a flush build over `memtable_bytes` of frozen
+/// memtable (#2427). The build re-parses every source into a `Value`, builds
+/// postings and doc-value columns, and encodes the stored section from a
+/// JSON copy of the sources, all at once; see [`FLUSH_WORKING_SET_PCT_DEFAULT`].
+fn flush_working_set_bytes(memtable_bytes: usize) -> u64 {
+    (memtable_bytes as u64).saturating_mul(flush_working_set_pct()) / 100
+}
+
+/// Release a finished build's reservation, then ask for its freed pages to
+/// go back to the OS when the process is close to the watermark (#2427).
+///
+/// jemalloc keeps freed pages resident for `dirty_decay_ms` (1 s). A build
+/// frees several hundred MB at once, and on the gate those pages were still
+/// resident when the next burst allocated: 454 MB of the 3,364 MB peak was
+/// free pages. Purging right away hands them back before the next build
+/// starts; under the threshold the decay alone is enough. The purge runs on
+/// its own thread ([`crate::engine::request_flush_build_purge`]): inline it
+/// held this flush for p50 77.8 ms, p99 281.9 ms.
+fn release_flush_build(reservation: crate::governor::FlushBuildReservation) {
+    drop(reservation);
+    let Some(governor) = crate::governor::global() else {
+        return;
+    };
+    let watermark = governor.memory_watermark_bytes();
+    if flush_build_should_purge(governor.observed_rss_bytes(), watermark) {
+        crate::engine::request_flush_build_purge();
+    }
+}
+
+fn flush_build_should_purge(rss: u64, watermark: u64) -> bool {
+    watermark > 0 && rss.saturating_mul(100) >= watermark.saturating_mul(FLUSH_PURGE_RSS_PCT)
+}
+
+#[cfg(test)]
+mod flush_working_set_tests {
+    use super::*;
+
+    #[test]
+    fn purge_only_near_the_watermark() {
+        assert!(!flush_build_should_purge(1 << 30, 0));
+        assert!(!flush_build_should_purge(69, 100));
+        assert!(flush_build_should_purge(70, 100));
+        assert!(flush_build_should_purge(150, 100));
+    }
+
+    #[test]
+    fn working_set_scales_with_the_frozen_bytes() {
+        let pct = flush_working_set_pct();
+        assert_eq!(flush_working_set_bytes(0), 0);
+        assert_eq!(
+            flush_working_set_bytes(100 << 20),
+            (100u64 << 20) * pct / 100
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn do_flush_shard(
     shard_idx: usize,
@@ -36532,9 +42912,10 @@ async fn do_flush_shard(
     warm_caches: PublishWarmCaches,
     index_name: String,
     admit_timeout: std::time::Duration,
+    finalize_gate: Arc<tokio::sync::Semaphore>,
     #[cfg(test)] test_hook: Option<FlushPublisherTestHook>,
 ) -> Result<()> {
-    // #1226 — re-check emptiness BEFORE the process-global finalize gate.
+    // #1226 — re-check emptiness BEFORE the data-dir finalize gate.
     // `Index::refresh`/`Index::flush` already skip shards that look empty
     // when they build the fan-out (#1319), but this task may have waited on
     // `flush_sema` since then while a concurrent flush drained the shard,
@@ -36545,6 +42926,9 @@ async fn do_flush_shard(
         on_drained();
         return Ok(());
     }
+    // #3513: a normalized keyword field's terms and doc-values column hold
+    // the normalized value, as the memtable's cells do.
+    let flush_normalizers = memtable.keyword_normalizers();
     // Acquire admission before draining. Once the memtable has been drained
     // there must be no cancellation point until a non-cancellable blocking
     // worker owns both rollback data and the publication barrier.
@@ -36565,7 +42949,7 @@ async fn do_flush_shard(
             &index_name,
             "the finalize gate",
             admit_timeout,
-            crate::flush_finalize_gate().acquire(),
+            finalize_gate.acquire_owned(),
         )
         .await
         {
@@ -36600,6 +42984,57 @@ async fn do_flush_shard(
     } else {
         None
     };
+    // #2427 — reserve this build's working set before the freeze. The build
+    // (JSON re-parse, postings, doc-value columns, stored encode) allocates a
+    // multiple of the frozen memtable bytes, and nothing charged it: each
+    // flush burst on the gate was ~550 MB of untracked memory that pushed RSS
+    // past the cap. A build that does not fit next to the ones in flight
+    // waits for them here; the reservation also counts against ingest
+    // admission until the segment is published. Same deadline and same
+    // before-the-freeze failure as the gates above.
+    let flush_reservation = match crate::governor::global() {
+        Some(governor) if !bypass_finalize_gate && flush_working_set_pct() > 0 => {
+            let shard_bytes = memtable.shard_load(shard_idx).1;
+            let bytes = flush_working_set_bytes(shard_bytes);
+            let wait_started = std::time::Instant::now();
+            match within_wall_clock(admit_timeout, governor.reserve_flush_build(bytes)).await {
+                Some(reservation) => {
+                    tracing::debug!(
+                        index = %index_name,
+                        shard = shard_idx,
+                        shard_bytes,
+                        reserved = bytes,
+                        wait_ms = wait_started.elapsed().as_millis() as u64,
+                        "flush build working set reserved"
+                    );
+                    if std::env::var_os("XERJ_PROF").is_some() {
+                        eprintln!(
+                            "XERJ_PROF flush-reserve shard={shard_idx} shard_bytes={shard_bytes} reserved={bytes} wait_us={}",
+                            wait_started.elapsed().as_micros()
+                        );
+                    }
+                    Some(reservation)
+                }
+                None => {
+                    drop(pressure_permit);
+                    drop(fin_permit);
+                    on_drained();
+                    return Err(flush_admit_timeout_error(
+                        &index_name,
+                        "the flush memory budget",
+                        admit_timeout,
+                    ));
+                }
+            }
+        }
+        _ => None,
+    };
+    let flush_build_trace = flush_reservation.as_ref().map(|reservation| {
+        crate::ingest_memory::Retained::new(
+            crate::ingest_memory::Category::FlushBuild,
+            reservation.bytes() as usize,
+        )
+    });
     // #1015 — NO collection-publication guard here.  The drain below is a
     // FREEZE, not a removal: the claimed docs stay reader-visible in the
     // shard's frozen generations for the whole segment build, so there is
@@ -36698,6 +43133,8 @@ async fn do_flush_shard(
             // parse on the raw-bytes path) is pure and was a ~140 ms
             // SERIAL stretch per 31k-doc flush on the flush task —
             // par_iter preserves order and spreads it across the pool.
+            // #3464: object leaves get their own side-car values too.
+            let object_paths = fts_object_path_keys(&field_configs);
             let build_drained_fts = || {
                 use rayon::prelude::*;
                 raw.par_iter()
@@ -36718,9 +43155,14 @@ async fn do_flush_shard(
                         } else {
                             std::sync::Arc::new(serde_json::Value::Null)
                         };
-                        let fields = crate::memtable::extract_field_values_excluding(
+                        let mut fields = crate::memtable::extract_field_values_excluding(
                             &val,
                             &excluded_fts_fields,
+                        );
+                        crate::memtable::add_object_path_values(&val, &object_paths, &mut fields);
+                        crate::memtable::normalize_fts_field_values(
+                            &mut fields,
+                            &flush_normalizers,
                         );
                         (doc_id.clone(), fields, val)
                     })
@@ -36808,7 +43250,9 @@ async fn do_flush_shard(
     let segments_dir = data_dir.join("segments");
     let registry_for_build = Arc::clone(&registry);
     let fts_doc_count = drained_fts.len();
-    let drained_fts_for_build = Arc::clone(&drained_fts);
+    // Moved, not cloned: the build closure is the last owner, so the parsed
+    // payload is freed as soon as the side-cars are written (#2427).
+    let drained_fts_for_build = drained_fts;
     let segments_dir_for_dv = segments_dir.clone();
     let store_for_warm = Arc::clone(&store);
     // POV battery (B-3) caught that gating FTS+DV on the raw-bytes path
@@ -36858,9 +43302,12 @@ async fn do_flush_shard(
             let t_dv = std::time::Instant::now();
             {
                 let columns = build_doc_value_columns(
-                    drained_fts_for_build
-                        .iter()
-                        .map(|(_id, _fields, src)| Some(&**src)),
+                    drained_fts_for_build.iter().map(|(_id, _fields, src)| {
+                        Some(match flush_normalizers.normalized_top_level(src) {
+                            Some(normalized) => std::borrow::Cow::Owned(normalized),
+                            None => std::borrow::Cow::Borrowed(&**src),
+                        })
+                    }),
                     &dv_skip_for_flush,
                 );
                 if !columns.is_empty() {
@@ -36968,7 +43415,7 @@ async fn do_flush_shard(
     // The segment encode + side-car build (CPU-heavy, ~600 ms) runs on the
     // deprioritised background pool (build_fts's inner install() is a
     // same-pool no-op).  Two flush-storm mitigations wrap it:
-    //   1. `flush_finalize_gate()` bounds how many shard finalizes run at
+    //   1. `flush_finalize_gate_for()` bounds how many shard finalizes run at
     //      once, staggering the 16-wide storm's core contention off the
     //      readers (see the gate's doc comment for the measured win).
     //   2. `spawn_blocking` runs the (blocking) finalize on a blocking
@@ -36978,7 +43425,7 @@ async fn do_flush_shard(
     //      dispatch.
     let t_finalize = std::time::Instant::now();
     let store_for_finalize = Arc::clone(&store);
-    let storage_drained_for_finalize = Arc::clone(&storage_drained);
+    let storage_drained_for_finalize = storage_drained;
     // #1015 — the claim rides the coordinator into the worker: the build
     // holds it (frozen generations stay reader-visible), publish RETIRES it
     // inside the bracket, and every failure path releases it.
@@ -36993,116 +43440,155 @@ async fn do_flush_shard(
             callback();
         }
         let joined = tokio::task::spawn_blocking(move || {
-            let _fin_permit = fin_permit;
+            let fin_permit = fin_permit;
             let _pressure_permit = pressure_permit;
-            // This lease lives in the blocking worker, not either async waiter.
-            // It spans build→publish exactly as before: it tracks the caches
-            // `build_fts` warms so a failed publication can evict them.
-            let lease =
-                PrePublicationLease::tracked(failed_warm_caches, Arc::clone(&warmed_segment_id));
-            // ── BUILD — NO publication bracket (#1015).  The frozen
-            // generations keep the drained docs fully reader-visible
-            // (postings, doc-values, sources) while the segment and its
-            // side-cars are written; a search racing the build sees the
-            // exact same doc set as before the flush started.  ──
-            let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                crate::background_pool().install(|| {
-                    store_for_finalize.build_flush_segment(&storage_drained_for_finalize, build_fts)
-                })
-            }));
-            let meta = match built {
-                Ok(Ok(meta)) => meta,
-                Ok(Err(error)) => {
-                    // Build failed before anything reader-visible happened:
-                    // release the claim — the frozen generations stay
-                    // readable and unclaimed, so the next flush of this
-                    // shard recycles them.  This pointer-flag flip replaces
-                    // the old `restore_failed_flush` re-insert entirely
-                    // (the docs never left the view, so there is nothing to
-                    // re-insert and no version-map resurrection guard to
-                    // re-check).
-                    claim_for_finalize.release();
-                    return Ok(Err(error));
-                }
-                Err(payload) => {
-                    claim_for_finalize.release();
-                    std::panic::resume_unwind(payload);
-                }
-            };
-            // ── PUBLISH — the ONLY reader-visible instant (#1015).  The
-            // bracket opened here spans: version-map repoint, the snapshot
-            // rcu, the frozen-generation retire, and the guard commit —
-            // millisecond-scale.  A capture that straddles any part of it
-            // fails the #1014 evenness check and retries on the next
-            // instant, instead of retrying against the full drain+build
-            // (~600 ms) window the old pre-drain bracket held.  ──
-            let mut collection_publication_guard = match collection_publication.begin() {
-                Ok(guard) => guard,
-                Err(_) => {
-                    claim_for_finalize.release();
-                    return Err(collection_publication_interrupted());
-                }
-            };
-            let published = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                crate::background_pool().install(|| {
-                    store_for_finalize.publish_flush_segment(&storage_drained_for_finalize, &meta)
-                })
-            }));
-            let outcome = match published {
-                Ok(Ok(
-                    outcome @ xerj_storage::index_store::FlushFinalizeOutcome::Published { .. },
-                )) => {
-                    // Retire INSIDE the bracket, immediately after the
-                    // snapshot swap: "the segment is in the snapshot" and
-                    // "the frozen docs left the memtable" are one atomic
-                    // instant for capturing readers.  The freed bytes leave
-                    // the memtable aggregate here (they were resident — and
-                    // charged — for the whole build).
-                    let _retained = claim_for_finalize.retire();
-                    collection_publication_guard.commit();
-                    // finalize published the snapshot before it returned;
-                    // commit the lease while still in the worker, no await.
-                    lease.commit();
-                    outcome
-                }
-                Ok(Ok(xerj_storage::index_store::FlushFinalizeOutcome::Empty)) => {
-                    // publish_flush_segment never returns Empty on a
-                    // non-empty drain set (build_flush_segment errors
-                    // first); handle it defensively as a failure.
-                    claim_for_finalize.release();
-                    collection_publication_guard.cancel();
-                    xerj_storage::index_store::FlushFinalizeOutcome::Empty
-                }
-                Ok(Err(error)) => {
-                    // Publication failed and was rolled back (failpoints
-                    // included): the segment is abandoned, the version map
-                    // is restored, and the docs must stay visible — release
-                    // the claim so the next flush retries them.
-                    claim_for_finalize.release();
-                    collection_publication_guard.cancel();
-                    return Ok(Err(error));
-                }
-                Err(payload) => {
-                    claim_for_finalize.release();
-                    collection_publication_guard.cancel();
-                    std::panic::resume_unwind(payload);
-                }
-            };
-            // ── POST-publish maintenance — OUTSIDE the bracket (#1015):
-            // the bucket catalog PUT is network I/O and the WAL
-            // checkpoint/prune takes locks; neither belongs between
-            // `begin()` and `commit()`.  Deferred failures are warn-only —
-            // the segment is already published.  ──
-            if let Err(error) =
-                store_for_finalize.after_flush_publish(&storage_drained_for_finalize, &meta)
-            {
-                tracing::warn!(
-                    error = %error,
-                    segment_id = %meta.id,
-                    "flush maintenance deferred after publication"
+            let flush_reservation = flush_reservation;
+            let flush_build_trace = flush_build_trace;
+            // The build, publish and maintenance run in this inner closure so
+            // every payload it owns (drained docs, segment buffers) is freed
+            // before the reservation is released below (#2427).
+            let result = (move || {
+                // This lease lives in the blocking worker, not either async waiter.
+                // It spans build→publish exactly as before: it tracks the caches
+                // `build_fts` warms so a failed publication can evict them.
+                let lease = PrePublicationLease::tracked(
+                    failed_warm_caches,
+                    Arc::clone(&warmed_segment_id),
                 );
+                // ── BUILD — NO publication bracket (#1015).  The frozen
+                // generations keep the drained docs fully reader-visible
+                // (postings, doc-values, sources) while the segment and its
+                // side-cars are written; a search racing the build sees the
+                // exact same doc set as before the flush started.  ──
+                let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    crate::background_pool().install(|| {
+                        store_for_finalize
+                            .build_flush_segment(&storage_drained_for_finalize, build_fts)
+                    })
+                }));
+                let meta = match built {
+                    Ok(Ok(meta)) => meta,
+                    Ok(Err(error)) => {
+                        // Build failed before anything reader-visible happened:
+                        // release the claim — the frozen generations stay
+                        // readable and unclaimed, so the next flush of this
+                        // shard recycles them.  This pointer-flag flip replaces
+                        // the old `restore_failed_flush` re-insert entirely
+                        // (the docs never left the view, so there is nothing to
+                        // re-insert and no version-map resurrection guard to
+                        // re-check).
+                        claim_for_finalize.release();
+                        return Ok(Err(error));
+                    }
+                    Err(payload) => {
+                        claim_for_finalize.release();
+                        std::panic::resume_unwind(payload);
+                    }
+                };
+                // ── PUBLISH — the ONLY reader-visible instant (#1015).  The
+                // bracket opened here spans: version-map repoint, the snapshot
+                // rcu, the frozen-generation retire, and the guard commit —
+                // millisecond-scale.  A capture that straddles any part of it
+                // fails the #1014 evenness check and retries on the next
+                // instant, instead of retrying against the full drain+build
+                // (~600 ms) window the old pre-drain bracket held.  ──
+                let mut collection_publication_guard = match collection_publication.begin() {
+                    Ok(guard) => guard,
+                    Err(_) => {
+                        claim_for_finalize.release();
+                        return Err(collection_publication_interrupted());
+                    }
+                };
+                let bracket_opened = std::time::Instant::now();
+                let published = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    crate::background_pool().install(|| {
+                        let queued = bracket_opened.elapsed();
+                        if xerj_storage::stall_trace::is_slow(queued) {
+                            tracing::warn!(
+                                queued_ms = queued.as_millis() as u64,
+                                "flush publish queued on the background pool inside the publication bracket"
+                            );
+                        }
+                        store_for_finalize
+                            .publish_flush_segment(&storage_drained_for_finalize, &meta)
+                    })
+                }));
+                let outcome = match published {
+                    Ok(Ok(
+                        outcome @ xerj_storage::index_store::FlushFinalizeOutcome::Published {
+                            ..
+                        },
+                    )) => {
+                        // Retire INSIDE the bracket, immediately after the
+                        // snapshot swap: "the segment is in the snapshot" and
+                        // "the frozen docs left the memtable" are one atomic
+                        // instant for capturing readers.  The freed bytes leave
+                        // the memtable aggregate here (they were resident — and
+                        // charged — for the whole build).
+                        let _retained = claim_for_finalize.retire();
+                        collection_publication_guard.commit();
+                        // finalize published the snapshot before it returned;
+                        // commit the lease while still in the worker, no await.
+                        lease.commit();
+                        outcome
+                    }
+                    Ok(Ok(xerj_storage::index_store::FlushFinalizeOutcome::Empty)) => {
+                        // publish_flush_segment never returns Empty on a
+                        // non-empty drain set (build_flush_segment errors
+                        // first); handle it defensively as a failure.
+                        claim_for_finalize.release();
+                        collection_publication_guard.cancel();
+                        xerj_storage::index_store::FlushFinalizeOutcome::Empty
+                    }
+                    Ok(Err(error)) => {
+                        // Publication failed and was rolled back (failpoints
+                        // included): the segment is abandoned, the version map
+                        // is restored, and the docs must stay visible — release
+                        // the claim so the next flush retries them.
+                        claim_for_finalize.release();
+                        collection_publication_guard.cancel();
+                        return Ok(Err(error));
+                    }
+                    Err(payload) => {
+                        claim_for_finalize.release();
+                        collection_publication_guard.cancel();
+                        std::panic::resume_unwind(payload);
+                    }
+                };
+                // #3324 — close the bracket HERE. `commit()` only records the
+                // outcome; the bracket stays open until the guard drops, and
+                // this guard used to live to the end of the closure, across
+                // `after_flush_publish` below (snapshot fsync, WAL rotate and
+                // prune). Every search on the index waited out that disk
+                // work: measured 0.5-1.7 s per flush under I/O pressure, the
+                // all-op stalls that ended at the "segment flushed" log line.
+                drop(collection_publication_guard);
+                // #3324 — the finalize permit bounds CPU-heavy segment builds.
+                // What follows is disk and network wait (snapshot fsync, WAL
+                // checkpoint, bucket catalog PUT), so the next queued
+                // finalize may start now instead of waiting on this disk.
+                drop(fin_permit);
+                // ── POST-publish maintenance — OUTSIDE the bracket (#1015):
+                // the bucket catalog PUT is network I/O and the WAL
+                // checkpoint/prune takes locks; neither belongs between
+                // `begin()` and `commit()`.  Deferred failures are warn-only —
+                // the segment is already published.  ──
+                if let Err(error) =
+                    store_for_finalize.after_flush_publish(&storage_drained_for_finalize, &meta)
+                {
+                    tracing::warn!(
+                        error = %error,
+                        segment_id = %meta.id,
+                        "flush maintenance deferred after publication"
+                    );
+                }
+                Ok(Ok(outcome))
+            })();
+            drop(flush_build_trace);
+            if let Some(reservation) = flush_reservation {
+                release_flush_build(reservation);
             }
-            Ok(Ok(outcome))
+            result
         })
         .await;
         match joined {
@@ -37570,7 +44056,7 @@ fn cheap_element_len(value: &Value) -> Option<u64> {
 /// * The sample is strided across the whole array rather than taken from the
 ///   head, and the extrapolation truncates rather than rounds, so what bias
 ///   remains leans toward under-claiming.
-fn json_len_sampled(value: &Value) -> u64 {
+pub fn json_len_sampled(value: &Value) -> u64 {
     json_len_sampled_at(value, 0)
 }
 
@@ -40109,6 +46595,10 @@ fn apply_highlight(hits: Vec<Hit>, hl: &HighlightRequest, query: &QueryNode) -> 
     if query_terms.is_empty() {
         return hits;
     }
+    // A field holding none of the terms may still have matched on single
+    // CJK characters (the standard tokenizer indexes one per ideograph):
+    // tag those there rather than return a hit with no highlight.
+    let cjk_char_terms = cjk_char_fallback_terms(&query_terms);
 
     let pre_default = hl.pre_tag.as_deref().unwrap_or("<em>");
     let post_default = hl.post_tag.as_deref().unwrap_or("</em>");
@@ -40143,12 +46633,18 @@ fn apply_highlight(hits: Vec<Hit>, hl: &HighlightRequest, query: &QueryNode) -> 
                     // so matches can be translated back to original-text char
                     // boundaries (fixes the multibyte highlight SIGABRT).
                     let (text_lower, lower_map) = build_lower_offset_map(&text);
-                    let has_any = query_terms
-                        .iter()
-                        .any(|t| next_term_match(&text_lower, t, 0).is_some());
-                    if !has_any {
+                    let has_any = |terms: &[String]| {
+                        terms
+                            .iter()
+                            .any(|t| next_term_match(&text_lower, t, 0).is_some())
+                    };
+                    let query_terms = if has_any(&query_terms) {
+                        &query_terms
+                    } else if has_any(&cjk_char_terms) {
+                        &cjk_char_terms
+                    } else {
                         continue;
-                    }
+                    };
                     let fragments = if num_frags_raw == 0 {
                         // ES semantics: `number_of_fragments: 0` disables
                         // fragmenting entirely and emits the full text
@@ -40159,7 +46655,7 @@ fn apply_highlight(hits: Vec<Hit>, hl: &HighlightRequest, query: &QueryNode) -> 
                             &text,
                             &text_lower,
                             &lower_map,
-                            &query_terms,
+                            query_terms,
                             pre,
                             post,
                         )]
@@ -40169,7 +46665,7 @@ fn apply_highlight(hits: Vec<Hit>, hl: &HighlightRequest, query: &QueryNode) -> 
                             &text,
                             &text_lower,
                             &lower_map,
-                            &query_terms,
+                            query_terms,
                             pre,
                             post,
                             frag_size,
@@ -40329,16 +46825,31 @@ fn extract_highlight_terms(query: &QueryNode) -> Vec<String> {
 
 fn collect_highlight_terms(query: &QueryNode, out: &mut Vec<String>) {
     match query {
-        QueryNode::Match { query, .. }
-        | QueryNode::MatchPhrase { query, .. }
-        | QueryNode::MultiMatch { query, .. } => {
-            for tok in query.split_whitespace() {
+        QueryNode::Match { query: text, .. }
+        | QueryNode::MatchPhrase { query: text, .. }
+        | QueryNode::MultiMatch { query: text, .. } => {
+            // A phrase is contiguous, so its whole token is the term; `match`
+            // also matched the analyzer's CJK pieces one by one.
+            let phrase = matches!(
+                query,
+                QueryNode::MatchPhrase { .. }
+                    | QueryNode::MultiMatch {
+                        match_type: xerj_query::ast::MultiMatchType::Phrase
+                            | xerj_query::ast::MultiMatchType::PhrasePrefix,
+                        ..
+                    }
+            );
+            for tok in text.split_whitespace() {
                 let tok = tok
                     .trim_matches(|c: char| !c.is_alphanumeric())
                     .to_lowercase();
-                if !tok.is_empty() {
-                    out.push(tok);
+                if tok.is_empty() {
+                    continue;
                 }
+                if !phrase {
+                    push_unspaced_terms(&tok, out);
+                }
+                out.push(tok);
             }
         }
         QueryNode::QueryString { query, .. } => {
@@ -40372,6 +46883,15 @@ fn collect_highlight_terms(query: &QueryNode, out: &mut Vec<String>) {
                 collect_highlight_terms(q, out);
             }
         }
+        // A `best_fields` `multi_match` over text and keyword fields reaches
+        // here as a `dis_max` (#572), and since #3413 so does every
+        // unqualified `query_string` term and native `q`. Without this arm
+        // they highlighted nothing.
+        QueryNode::DisMax { queries, .. } => {
+            for q in queries {
+                collect_highlight_terms(q, out);
+            }
+        }
         QueryNode::Boosted { query, .. }
         | QueryNode::Constant { query, .. }
         | QueryNode::FunctionScore { query, .. } => {
@@ -40386,6 +46906,68 @@ fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
+/// Han, kana and Hangul: scripts the analyzers split inside an unbroken run
+/// (the standard tokenizer emits one token per ideograph, the `cjk` analyzer
+/// emits bigrams), so a run of them is not one word for highlighting.
+fn is_unspaced_script(c: char) -> bool {
+    matches!(c as u32,
+        0x3040..=0x30FF | 0x31F0..=0x31FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF |
+        0xAC00..=0xD7AF | 0xF900..=0xFAFF | 0x20000..=0x3FFFF)
+}
+
+/// Whether `a` followed by `b` is one word, so a highlight may not start or
+/// end between them. A Han, kana or Hangul character on either side is a
+/// token boundary, as in UAX #29 word segmentation.
+fn glued(a: char, b: char) -> bool {
+    is_word_char(a) && is_word_char(b) && !is_unspaced_script(a) && !is_unspaced_script(b)
+}
+
+/// Every Han, kana or Hangul character of `terms`, sorted and deduplicated:
+/// the highlight terms for a field where no whole term or pair occurs.
+fn cjk_char_fallback_terms(terms: &[String]) -> Vec<String> {
+    let mut chars: Vec<String> = terms
+        .iter()
+        .flat_map(|t| t.chars())
+        .filter(|&c| is_unspaced_script(c))
+        .map(String::from)
+        .collect();
+    chars.sort();
+    chars.dedup();
+    chars
+}
+
+/// Push the highlight terms of one query token. A token holding Han, kana or
+/// Hangul also yields its non-CJK parts and every adjacent CJK pair (a lone
+/// CJK character stands for itself), so a `match` on `北京天气` tags `北京`
+/// and `天气` in `北京的天气` the way the analyzers matched it.
+fn push_unspaced_terms(tok: &str, out: &mut Vec<String>) {
+    if !tok.chars().any(is_unspaced_script) {
+        return;
+    }
+    let chars: Vec<char> = tok.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let cjk = is_unspaced_script(chars[i]);
+        let mut j = i;
+        while j < chars.len() && is_unspaced_script(chars[j]) == cjk {
+            j += 1;
+        }
+        let run = &chars[i..j];
+        if cjk && run.len() == 1 {
+            out.push(run[0].to_string());
+        } else if cjk {
+            out.extend(run.windows(2).map(|w| w.iter().collect::<String>()));
+        } else {
+            let part: String = run.iter().collect();
+            let part = part.trim_matches(|c: char| !c.is_alphanumeric());
+            if !part.is_empty() {
+                out.push(part.to_string());
+            }
+        }
+        i = j;
+    }
+}
+
 /// The next occurrence of highlight `term` in `text_lower` at or after byte
 /// `from` that stands as a whole word: the characters on either side are not
 /// word characters. A term ending in `*` (a `query_string` prefix) needs a
@@ -40394,12 +46976,20 @@ fn is_word_char(c: char) -> bool {
 /// Plain substring search (#1948) highlighted `or` inside `for`, `no` inside `not`
 /// and `OR` inside `SECTOR`, and a phrase's short words then claimed the
 /// fragment away from the phrase itself.
+///
+/// Han, kana and Hangul have no spaces between words, so a neighbour in one
+/// of those scripts is a boundary (see [`glued`]). Treating every ideograph
+/// as a word character made `北京` in `我喜欢北京的天气` never a whole word,
+/// and a CJK `match_phrase` hit came back with no highlight at all.
 fn next_term_match(text_lower: &str, term: &str, from: usize) -> Option<(usize, usize)> {
     let (needle, prefix) = match term.strip_suffix('*') {
         Some(stem) => (stem, true),
         None => (term, false),
     };
-    if needle.is_empty() || from > text_lower.len() {
+    let (Some(first), Some(last)) = (needle.chars().next(), needle.chars().next_back()) else {
+        return None;
+    };
+    if from > text_lower.len() {
         return None;
     }
     let mut start = from;
@@ -40409,15 +46999,19 @@ fn next_term_match(text_lower: &str, term: &str, from: usize) -> Option<(usize, 
         let before_ok = !text_lower[..abs]
             .chars()
             .next_back()
-            .is_some_and(is_word_char);
+            .is_some_and(|prev| glued(prev, first));
         if prefix {
             end += text_lower[end..]
                 .char_indices()
-                .find(|&(_, c)| !is_word_char(c))
+                .find(|&(_, c)| !is_word_char(c) || is_unspaced_script(c))
                 .map(|(i, _)| i)
                 .unwrap_or(text_lower.len() - end);
         }
-        let after_ok = prefix || !text_lower[end..].chars().next().is_some_and(is_word_char);
+        let after_ok = prefix
+            || !text_lower[end..]
+                .chars()
+                .next()
+                .is_some_and(|next| glued(last, next));
         if before_ok && after_ok {
             return Some((abs, end));
         }
@@ -40802,18 +47396,16 @@ fn semantic_width_mismatch_error(detail: &str) -> xerj_common::XerjError {
 /// Takes `impl Display` because the `Embedder` surfaces `anyhow::Error` (the
 /// classification of transient-vs-permanent already happened inside the proxy).
 fn is_embedding_admission_rejection(e: &anyhow::Error) -> bool {
-    if e.downcast_ref::<xerj_ai::embedder::EmbeddingAdmissionError>()
-        .is_some()
-    {
-        return true;
-    }
+    let is_general = e
+        .downcast_ref::<xerj_ai::embedder::EmbeddingAdmissionError>()
+        .is_some();
     #[cfg(feature = "onnx-experimental")]
-    if e.downcast_ref::<xerj_ai::embedder::OnnxAdmissionError>()
-        .is_some()
-    {
-        return true;
-    }
-    false
+    let is_onnx = e
+        .downcast_ref::<xerj_ai::embedder::OnnxAdmissionError>()
+        .is_some();
+    #[cfg(not(feature = "onnx-experimental"))]
+    let is_onnx = false;
+    is_general || is_onnx
 }
 
 fn embed_backend_error(e: anyhow::Error, ctx: &str) -> xerj_common::XerjError {
@@ -42107,7 +48699,8 @@ mod embedding_identity_tests {
 
     /// One HTTP embedding response, then the socket closes. `status` is 200 or 400.
     fn serve_proxy_embeddings(width: usize, status: u16) -> String {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener =
+            xerj_common::loopback_test::expect_loopback(std::net::TcpListener::bind("127.0.0.1:0"));
         let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || {
             let _ = listener.set_nonblocking(false);
@@ -43057,8 +49650,8 @@ fn make_neural_embedder(_cfg: &xerj_common::config::EmbeddingConfig) -> Result<x
 
 struct LoadedHnsw {
     graph: xerj_vector::HnswIndex,
-    id_map: HashMap<String, u64>,
-    id_rev: HashMap<u64, String>,
+    id_map: HashMap<HnswDocId, u64>,
+    id_rev: HashMap<u64, HnswDocId>,
     next_id: u64,
     /// Pinned field identity stamped into ids.json at save time.
     /// `None` = legacy snapshot (pre-field-stamp): the HNSW query path
@@ -43139,14 +49732,12 @@ fn load_hnsw_artifacts_sync(
             return None;
         }
     };
-    let mut id_map: HashMap<String, u64> = HashMap::with_capacity(map_obj.len());
-    let mut id_rev: HashMap<u64, String> = HashMap::with_capacity(map_obj.len());
-    for (doc_id, node_id_v) in map_obj.iter() {
-        if let Some(nid) = node_id_v.as_u64() {
-            id_map.insert(doc_id.clone(), nid);
-            id_rev.insert(nid, doc_id.clone());
-        }
-    }
+    let (id_map, id_rev) = hnsw_id_maps_from(
+        map_obj
+            .iter()
+            .filter_map(|(doc_id, node_id_v)| node_id_v.as_u64().map(|nid| (doc_id.clone(), nid))),
+        map_obj.len(),
+    );
     let graph = match xerj_vector::HnswIndex::load_from(&graph_path) {
         Ok(g) => g,
         Err(e) => {
@@ -43633,6 +50224,22 @@ fn backfill_date_precision(fields: &mut [FieldConfig], props: &Value) -> usize {
                 _ => {}
             }
         }
+        // #3492: the mapping `format`, which a schema.json from before that
+        // change does not carry. Same rule: only an unset value is filled.
+        if fc.field_type == FieldType::Date && fc.options.date_format.is_none() {
+            let is_date = matches!(
+                def.get("type").and_then(Value::as_str),
+                Some("date" | "date_nanos")
+            );
+            if let Some(format) = def
+                .get("format")
+                .and_then(Value::as_str)
+                .filter(|f| is_date && !f.trim().is_empty())
+            {
+                fc.options.date_format = Some(format.to_string());
+                filled += 1;
+            }
+        }
         // Object/nested children live under `properties`; ES multi-fields
         // under `fields`. `FieldConfig::fields` holds both, keyed off the
         // parent's own type, so follow whichever the mapping supplies.
@@ -43671,9 +50278,8 @@ fn backfill_date_precision_from_disk(index_dir: &Path, schema: &mut ManagedSchem
         info!(
             index = name,
             fields = filled,
-            "back-filled date precision from es_mapping.json (index predates the \
-             date_precision flag); its date fields no longer guess their epoch \
-             scale per value"
+            "back-filled date precision / format from es_mapping.json (index \
+             predates the date_precision or date_format flag)"
         );
     }
 }
@@ -44067,6 +50673,96 @@ impl<'a> QueryScorer<'a> {
 /// importantly — every ES-YAML vector test (≤ a few hundred docs) keeps
 /// today's byte-identical exact path.
 const HNSW_MIN_DOCS: u64 = 1024;
+
+/// #3006: default byte budget below which an unfiltered kNN skips a complete
+/// HNSW graph and scans every stored vector exactly.
+///
+/// The cutover is a size of vector data, not a document count, because the
+/// exact scan's cost is `docs * dims` multiply-adds over a cached flat column,
+/// while the graph path pays a beam search (`ef >= HNSW_EF_FLOOR` = 800, so
+/// the beam alone visits most of a few-thousand-node graph) plus fetching and
+/// parsing EVERY candidate's stored document for the exact rescore. qdrant
+/// makes the same call with the same unit: `full_scan_threshold` in KB of
+/// vectors, default 10,000 (qdrant `lib/segment/src/types.rs:820-827,2321`;
+/// applied per segment in `lib/segment/src/index/hnsw_index/hnsw.rs:81-95`),
+/// and Lucene's `AbstractKnnVectorQuery` falls back to `exactSearch` when it
+/// is cheaper (`AbstractKnnVectorQuery.java:282-302`). Same default here;
+/// XERJ's measured crossover is in the #3006 commit body.
+///
+/// The process-wide override is `XERJ_KNN_EXACT_SCAN_MAX_KB` (`0` turns the
+/// cutover off and restores the old `HNSW_MIN_DOCS`-only gate).
+const KNN_EXACT_SCAN_MAX_KB_DEFAULT: u64 = 10_000;
+
+/// The exact-scan byte budget a new [`Index`] starts with (#3006).
+///
+/// Unit tests start at `0`, the pre-#3006 gate, so the many tests that build
+/// a just-over-`HNSW_MIN_DOCS` low-dimension corpus to exercise the ANN path
+/// keep exercising it; the cutover's own tests set the production value.
+fn knn_exact_scan_max_bytes_default() -> u64 {
+    if cfg!(test) {
+        return 0;
+    }
+    static BUDGET: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        std::env::var("XERJ_KNN_EXACT_SCAN_MAX_KB")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .unwrap_or(KNN_EXACT_SCAN_MAX_KB_DEFAULT)
+            .saturating_mul(1024)
+    })
+}
+
+/// #3018: whether a hybrid request fuses its legs on ids and hydrates only
+/// the page (`Index::run_hybrid_pass` with `defer`). On by default;
+/// `XERJ_HYBRID_DEFER_SOURCE=0` hydrates inside every leg, the pre-change
+/// execution — for measuring what the deferral is worth.
+fn hybrid_defer_source_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("XERJ_HYBRID_DEFER_SOURCE")
+                .as_deref()
+                .map(str::trim),
+            Ok("0") | Ok("false") | Ok("off")
+        )
+    })
+}
+
+/// #3018: whether a hybrid request on the multi-thread runtime runs its legs
+/// on one OS thread each. On by default; `XERJ_HYBRID_PARALLEL_LEGS=0` keeps
+/// every leg on the request's thread, the pre-#3018 execution — for a node
+/// saturated with concurrent hybrid requests, where the extra threads buy no
+/// throughput, and for measuring what the parallel legs are worth.
+fn hybrid_parallel_legs_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("XERJ_HYBRID_PARALLEL_LEGS")
+                .as_deref()
+                .map(str::trim),
+            Ok("0") | Ok("false") | Ok("off")
+        )
+    })
+}
+
+/// Whether an unfiltered kNN over `vector_doc_count` vectors of `dims` f32s
+/// should take the exact scan instead of the HNSW graph (#3006).
+fn knn_prefers_exact_scan(vector_doc_count: u64, dims: usize, max_bytes: u64) -> bool {
+    let bytes = vector_doc_count
+        .saturating_mul(dims as u64)
+        .saturating_mul(std::mem::size_of::<f32>() as u64);
+    max_bytes > 0 && bytes <= max_bytes && vector_doc_count <= KNN_EXACT_SCAN_MAX_DOCS
+}
+
+/// #3006: document ceiling on the exact-scan cutover, beside the byte budget.
+///
+/// The byte rule alone sends a low-dimension set to the scan at any size
+/// (10,000 KiB is 1.28 M vectors of 2 dims), and the scan pays a fixed
+/// per-candidate cost (pool entry, rank, id) on top of the dot product, so
+/// its cost there is the document count, not the bytes. 16,384 is about 5x
+/// the 3,080-vector set measured in #3006 and never binds at 768 dims
+/// (3,333 vectors fill the byte budget first).
+const KNN_EXACT_SCAN_MAX_DOCS: u64 = 16_384;
 
 /// Lower bound on the HNSW beam width (`ef`).
 ///
@@ -44857,6 +51553,28 @@ fn apply_lexical_passages(hits: Vec<Hit>, query: &QueryNode) -> Vec<Hit> {
         .collect()
 }
 
+/// Exact distance in the HNSW graph's convention (smaller is nearer).
+fn exact_hnsw_distance(metric: DistanceMetric, query: &[f32], vector: &[f32]) -> f32 {
+    let dot: f32 = query.iter().zip(vector).map(|(a, b)| a * b).sum();
+    match metric {
+        DistanceMetric::Cosine => {
+            let qn = query.iter().map(|x| x * x).sum::<f32>().sqrt();
+            let vn = vector.iter().map(|x| x * x).sum::<f32>().sqrt();
+            if qn > 0.0 && vn > 0.0 {
+                1.0 - dot / (qn * vn)
+            } else {
+                1.0
+            }
+        }
+        DistanceMetric::DotProduct => -dot,
+        DistanceMetric::L2 => query
+            .iter()
+            .zip(vector)
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum(),
+    }
+}
+
 /// Shared tail of every top-level kNN executor (brute force and HNSW):
 /// rank by score desc, cap the candidate pool at `k`, window with
 /// `from`/`size`, and shape the response. Centralised so the exact and
@@ -44874,7 +51592,8 @@ fn knn_result_from_scored(
     generated_companion_fields: &HashSet<String>,
     schema: Option<&Schema>,
 ) -> SearchResult {
-    rank_knn_pool(&mut scored, k, |entry| entry.1);
+    order_knn_pool_page_order(index, &mut scored);
+    scored.truncate(k.max(1));
     knn_result_from_ranked(
         index,
         request,
@@ -44884,6 +51603,43 @@ fn knn_result_from_scored(
         generated_companion_fields,
         schema,
     )
+}
+
+/// #3017: order a hydrated kNN pool into THE score-ranked page order,
+/// `score DESC, seq_no ASC (arrival, ES `_doc`), _id ASC` — the same key
+/// [`Index::sort_hits_page_order`] and hybrid fusion (`fuse_finish`) use.
+///
+/// Equal scores used to keep the order the executor collected them in. For
+/// the HNSW path that is the graph's traversal order, and the graph's layers
+/// come from `thread_rng`, so a graph built while indexing and the one a
+/// restarted process loads or rebuilds visit tied neighbours differently: the
+/// kNN page and every RRF rank fed from it changed across server processes
+/// (#3017 repro on a synthetic corpus of 5,000 docs carrying 2,500 distinct
+/// 384-dim vectors: 116 of 160 kNN and 118 of 160 hybrid rankings identical
+/// between the indexing process and a restart).
+///
+/// The seq_no is resolved once per candidate (a pool is at most `k` plus a
+/// few rescore candidates on the ANN path), and a NaN score sorts last as in
+/// `fuse_finish`, so the comparator is a total order.
+fn order_knn_pool_page_order(index: &Index, pool: &mut Vec<(String, f32, Value, Option<u32>)>) {
+    fn key(score: f32) -> f32 {
+        if score.is_nan() {
+            f32::NEG_INFINITY
+        } else {
+            score
+        }
+    }
+    let mut decorated: Vec<(u64, (String, f32, Value, Option<u32>))> = std::mem::take(pool)
+        .into_iter()
+        .map(|entry| (index.lookup_seq_no(&entry.0).unwrap_or(u64::MAX), entry))
+        .collect();
+    decorated.sort_by(|a, b| {
+        key(b.1 .1)
+            .total_cmp(&key(a.1 .1))
+            .then_with(|| a.0.cmp(&b.0))
+            .then_with(|| a.1 .0.cmp(&b.1 .0))
+    });
+    *pool = decorated.into_iter().map(|(_, entry)| entry).collect();
 }
 
 /// Rank a kNN candidate pool by score, descending, and cap it at `k` — the one
@@ -45003,12 +51759,18 @@ fn knn_result_from_ranked(
         }
     })
     .collect();
-    let (hits, savings) = apply_source_filter_measured(
-        hits,
-        &request.source,
-        generated_companion_fields,
-        Some(request),
-    );
+    // #3018: a hybrid leg returns its sources raw; the hybrid executor
+    // filters (and measures) the fused page.
+    let (hits, savings) = if request.defer_source {
+        (hits, None)
+    } else {
+        apply_source_filter_measured(
+            hits,
+            &request.source,
+            generated_companion_fields,
+            Some(request),
+        )
+    };
 
     SearchResult {
         hits,
@@ -45089,6 +51851,30 @@ impl KnnCandidateAt {
         }
     }
 
+    /// The candidate's `_id` alone, without touching its source (#3006): a
+    /// column-scanned segment answers from the column's identity, so the
+    /// whole capped pool can be put in page order before any hydration.
+    fn id(&self, mem_docs: &[(String, Arc<Value>)], segment_views: &[KnnSegmentView]) -> String {
+        match *self {
+            Self::Memtable(slot) => mem_docs[slot].0.clone(),
+            Self::Segment { view, position } => {
+                let segment = &segment_views[view];
+                match segment.docs.as_ref() {
+                    Some(docs) => docs[position]
+                        .get("_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    None => segment
+                        .column
+                        .identity(position)
+                        .map(|(id, _)| id.to_string())
+                        .unwrap_or_default(),
+                }
+            }
+        }
+    }
+
     /// The candidate's id and an OWNED source — paid for returned hits only.
     fn hydrate(
         &self,
@@ -45131,6 +51917,26 @@ fn knn_stored_hit(doc: &Value) -> (String, Value) {
         d
     });
     (id, source)
+}
+
+/// [`knn_stored_hit`] for a document the caller owns: the source is moved out,
+/// not cloned (#3006, the warm hydration of the exact scan).
+fn knn_stored_hit_owned(doc: Value) -> (String, Value) {
+    let mut doc = match doc {
+        Value::Object(doc) => doc,
+        other => return knn_stored_hit(&other),
+    };
+    let id = match doc.get("_id") {
+        Some(Value::String(id)) => id.clone(),
+        _ => String::new(),
+    };
+    match doc.remove("_source") {
+        Some(source) => (id, source),
+        None => {
+            doc.remove("_id");
+            (id, Value::Object(doc))
+        }
+    }
 }
 
 /// How the exact kNN scan shows one document to its `filter` (#939).
@@ -45599,12 +52405,15 @@ fn replace_direct_knn_with_pinned(q: &QueryNode, pinned: &QueryNode) -> QueryNod
 // when matched.
 // ── Hybrid fusion helpers ────────────────────────────────────────────────────
 //
-// Both fuse_rrf and fuse_linear take a slice of (hits, weight) pairs and
+// Both fuse_rrf and fuse_linear take the (hits, weight) pairs by value and
 // return a single Vec<Hit> in the fused order below. The same doc_id
 // appearing across multiple lists collapses to one Hit; the source is taken
 // from the first list that produced it (sub-lists may differ on what they
-// materialise, e.g. a kNN list returns the full source while a BM25 list
-// with `_source: false` returns null — first non-null wins).
+// materialise, e.g. a kNN list returns the full source while a deferred
+// BM25 leg returns null — first non-null wins). #3018: the hits are MOVED
+// into the fused list, never cloned. Cloning every leg hit's `_source`
+// (each one carrying its stored vector) cost ~1.2 ms of a ~5 ms two-leg
+// request on a 768-dim index, to keep `size` of the 100 copies.
 //
 // THE FUSED ORDER (#940) is the ONE total order every score-ranked page in
 // this engine uses (#270, `Index::sort_hits_page_order`):
@@ -45658,26 +52467,30 @@ fn fuse_accumulate(
     entries: &mut Vec<FusedEntry>,
     slot_by_id: &mut HashMap<String, usize>,
     contrib: f32,
-    h: &Hit,
+    mut h: Hit,
     seq_no_of: &dyn Fn(&str) -> u64,
 ) {
     match slot_by_id.get(&h.id) {
         Some(&slot) => {
             let existing = &mut entries[slot];
             existing.score += contrib;
-            // Take a non-null source from a later list if the first had
-            // `_source: false`.
+            // Take a non-null source from a later list if the first left it
+            // null (a deferred leg, #3018).
             if existing.hit.source.is_null() && !h.source.is_null() {
-                existing.hit.source = h.source.clone();
+                existing.hit.source = std::mem::take(&mut h.source);
+                if existing.hit.seq_no.is_none() {
+                    existing.hit.seq_no = h.seq_no;
+                    existing.hit.version = h.version;
+                }
             }
         }
         None => {
-            let mut hit = h.clone();
+            let mut hit = h;
             hit.score = 0.0; // overwritten with the fused score on output
-            slot_by_id.insert(h.id.clone(), entries.len());
+            slot_by_id.insert(hit.id.clone(), entries.len());
             entries.push(FusedEntry {
                 score: contrib,
-                seq_no: seq_no_of(&h.id),
+                seq_no: seq_no_of(&hit.id),
                 hit,
             });
         }
@@ -45723,12 +52536,16 @@ fn fuse_finish(mut entries: Vec<FusedEntry>) -> Vec<Hit> {
 /// OpenSearch / TREC convention) and is small enough that the top
 /// few ranks still dominate. Output is in THE FUSED ORDER (#940);
 /// `seq_no_of` resolves a document's arrival `seq_no` for the tie-break.
-fn fuse_rrf(sub_results: &[(Vec<Hit>, f32)], k: u32, seq_no_of: &dyn Fn(&str) -> u64) -> Vec<Hit> {
+fn fuse_rrf(
+    sub_results: Vec<(Vec<Hit>, f32)>,
+    k: u32,
+    seq_no_of: &dyn Fn(&str) -> u64,
+) -> Vec<Hit> {
     let kf = k as f32;
     let mut entries: Vec<FusedEntry> = Vec::new();
     let mut slot_by_id: HashMap<String, usize> = HashMap::new();
     for (hits, weight) in sub_results {
-        for (rank_zero_based, h) in hits.iter().enumerate() {
+        for (rank_zero_based, h) in hits.into_iter().enumerate() {
             let rank = (rank_zero_based + 1) as f32;
             let contrib = weight / (kf + rank);
             fuse_accumulate(&mut entries, &mut slot_by_id, contrib, h, seq_no_of);
@@ -45743,13 +52560,13 @@ fn fuse_rrf(sub_results: &[(Vec<Hit>, f32)], k: u32, seq_no_of: &dyn Fn(&str) ->
 /// score outliers. Output is in THE FUSED ORDER (#940) — a constant-score
 /// leg contributes 0.0 to every document it returns, so whole lists tie
 /// here, not just pairs.
-fn fuse_linear(sub_results: &[(Vec<Hit>, f32)], seq_no_of: &dyn Fn(&str) -> u64) -> Vec<Hit> {
+fn fuse_linear(sub_results: Vec<(Vec<Hit>, f32)>, seq_no_of: &dyn Fn(&str) -> u64) -> Vec<Hit> {
     let mut entries: Vec<FusedEntry> = Vec::new();
     let mut slot_by_id: HashMap<String, usize> = HashMap::new();
     for (hits, weight) in sub_results {
         // Min-max normalise within this sub-list.
         let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
-        for h in hits {
+        for h in &hits {
             if h.score < lo {
                 lo = h.score;
             }
@@ -45769,6 +52586,51 @@ fn fuse_linear(sub_results: &[(Vec<Hit>, f32)], seq_no_of: &dyn Fn(&str) -> u64)
         }
     }
     fuse_finish(entries)
+}
+
+/// #3018: whether `search_inner` may read a hit's `_source` after the
+/// segment walk has scored it, other than to return it — today that is the
+/// `matched_queries` pass, which evaluates every `_name`d clause against the
+/// hit's source. Conservative: a node not listed as a plain leaf or a
+/// transparent wrapper answers `true`, which keeps a deferred hybrid leg on
+/// the hydrating path.
+fn query_may_read_source_after_scoring(q: &QueryNode) -> bool {
+    match q {
+        QueryNode::MatchAll
+        | QueryNode::MatchNone
+        | QueryNode::Term { .. }
+        | QueryNode::Terms { .. }
+        | QueryNode::Range { .. }
+        | QueryNode::Prefix { .. }
+        | QueryNode::Wildcard { .. }
+        | QueryNode::Exists { .. }
+        | QueryNode::Ids { .. }
+        | QueryNode::Match { .. }
+        | QueryNode::MatchPhrase { .. }
+        | QueryNode::MatchPhrasePrefix { .. }
+        | QueryNode::MultiMatch { .. }
+        | QueryNode::Fuzzy { .. }
+        | QueryNode::Regexp { .. } => false,
+        QueryNode::Bool {
+            must,
+            should,
+            must_not,
+            filter,
+            ..
+        } => must
+            .iter()
+            .chain(should)
+            .chain(must_not)
+            .chain(filter)
+            .any(query_may_read_source_after_scoring),
+        QueryNode::Constant { query, .. } | QueryNode::Boosted { query, .. } => {
+            query_may_read_source_after_scoring(query)
+        }
+        QueryNode::DisMax { queries, .. } => {
+            queries.iter().any(query_may_read_source_after_scoring)
+        }
+        _ => true,
+    }
 }
 
 /// Detect a semantic query (parser node `QueryNode::SemanticSearch`)
@@ -46093,32 +52955,171 @@ fn lookup_vector_quantization(schema: &Schema, field: &str) -> Option<String> {
 /// `FieldConfig::fields` (object sub-paths and multi-fields). Returns `None`
 /// for anything the schema does not declare — dynamic fields have no declared
 /// mapping options to honour.
-pub(crate) fn declared_field<'a>(schema: &'a Schema, field: &str) -> Option<&'a FieldConfig> {
-    fn find<'a>(fields: &'a [FieldConfig], path: &[&str]) -> Option<&'a FieldConfig> {
-        if path.is_empty() {
-            return None;
-        }
-        // Prefer the longest dotted-key match starting at this level, matching
-        // `get_field_value_parts` so literal dotted field names in `Schema::fields`
-        // (such as `files_manifest.json_recorded_at` or its `.keyword`
-        // multi-field) resolve instead of failing with `No mapping found`.
-        for take in (1..=path.len()).rev() {
-            let candidate = path[..take].join(".");
-            let tail = &path[take..];
-            for fc in fields {
-                if fc.name == candidate {
-                    if tail.is_empty() {
-                        return Some(fc);
-                    }
-                    if let Some(found) = find(&fc.fields, tail) {
-                        return Some(found);
-                    }
+/// Zero-allocation dotted-path lookup through `FieldConfig::fields`, preferring
+/// the longest literal dotted key at each level (matching `get_field_value_parts`).
+fn declared_field_in<'a>(fields: &'a [FieldConfig], path: &str) -> Option<&'a FieldConfig> {
+    if path.is_empty() {
+        return None;
+    }
+    if let Some(fc) = fields.iter().find(|fc| fc.name == path) {
+        return Some(fc);
+    }
+    let mut end = path.len();
+    while let Some(dot) = path[..end].rfind('.') {
+        let head = &path[..dot];
+        let tail = &path[dot + 1..];
+        for fc in fields {
+            if fc.name == head {
+                if let Some(found) = declared_field_in(&fc.fields, tail) {
+                    return Some(found);
                 }
             }
         }
-        None
+        end = dot;
     }
-    find(&schema.fields, &field.split('.').collect::<Vec<_>>())
+    None
+}
+
+pub(crate) fn declared_field<'a>(schema: &'a Schema, field: &str) -> Option<&'a FieldConfig> {
+    declared_field_in(&schema.fields, field)
+}
+
+/// True when `field` names an undeclared dotted sub-field under a declared
+/// non-container leaf field — e.g. `title.raw` when `title` is a dynamic
+/// `text` field whose only declared multi-field is `.keyword`, or
+/// `obj.name.raw` when `obj.name` is a leaf field without a `.raw`
+/// multi-field (#3515).
+///
+/// Ancestors typed `Object` or `Nested` are skipped: a dotted path under an
+/// object/nested mapping (such as `meta.owner` on an empty `object` mapping)
+/// names a JSON child key rather than a multi-field suffix and resolves
+/// directly against `_source`.
+pub(crate) fn is_unmapped_leaf_subfield(schema: &Schema, field: &str) -> bool {
+    if schema.fields.is_empty()
+        || !field.contains('.')
+        || field.contains('*')
+        || field.starts_with('_')
+    {
+        return false;
+    }
+    if declared_field_in(&schema.fields, field).is_some() {
+        return false;
+    }
+    for (idx, ch) in field.char_indices() {
+        if ch == '.' {
+            if let Some(ancestor) = declared_field_in(&schema.fields, &field[..idx]) {
+                if !matches!(ancestor.field_type, FieldType::Object | FieldType::Nested) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Child schema for elements inside a `nested` query at `path`: field names
+/// after `strip_nested_path_in_query` are relative to the nested element, not
+/// the root document. Returns a borrowed empty schema when `path` is undeclared
+/// or has no child mappings so root fields cannot shadow element fields.
+fn nested_element_schema<'a>(schema: &'a Schema, path: &str) -> std::borrow::Cow<'a, Schema> {
+    static EMPTY_SCHEMA: std::sync::LazyLock<Schema> = std::sync::LazyLock::new(Schema::empty);
+    match declared_field_in(&schema.fields, path) {
+        Some(fc) if !fc.fields.is_empty() => std::borrow::Cow::Owned(Schema {
+            fields: fc.fields.clone(),
+            version: 0,
+            updated_at: schema.updated_at,
+        }),
+        _ => std::borrow::Cow::Borrowed(&EMPTY_SCHEMA),
+    }
+}
+
+/// Cheap pre-check so queries without any unmapped leaf sub-field skip cloning
+/// the query tree in `lower_unsatisfiable_clauses` when `typeless` is empty.
+/// Mapped dotted fields (such as ECS/OTel `obj.name` or `title.keyword`) return
+/// `false` with zero allocation.
+fn query_has_unmapped_leaf_subfield(q: &QueryNode, schema: &Schema) -> bool {
+    match q {
+        QueryNode::Match { field, .. }
+        | QueryNode::MatchPhrase { field, .. }
+        | QueryNode::MatchPhrasePrefix { field, .. }
+        | QueryNode::Prefix { field, .. }
+        | QueryNode::Wildcard { field, .. }
+        | QueryNode::Fuzzy { field, .. }
+        | QueryNode::Intervals { field, .. } => is_unmapped_leaf_subfield(schema, field),
+        // #3533: term-level leaves on an unmapped sub-field are lowered too,
+        // so a bare `term` / `exists` query must also trip this pre-check or
+        // the lowering below never runs for it.
+        QueryNode::Term { field, .. }
+        | QueryNode::Terms { field, .. }
+        | QueryNode::Range { field, .. }
+        | QueryNode::Regexp { field, .. }
+        | QueryNode::SpanTerm { field, .. }
+        | QueryNode::Exists { field } => is_unmapped_leaf_subfield(schema, field),
+        QueryNode::MultiMatch { fields, .. } | QueryNode::SimpleQueryString { fields, .. } => {
+            fields
+                .iter()
+                .any(|s| is_unmapped_leaf_subfield(schema, parse_field_boost(s).0))
+        }
+        QueryNode::QueryString {
+            default_field: Some(f),
+            ..
+        } => is_unmapped_leaf_subfield(schema, parse_field_boost(f).0),
+        QueryNode::Bool {
+            must,
+            should,
+            must_not,
+            filter,
+            ..
+        } => must
+            .iter()
+            .chain(should)
+            .chain(must_not)
+            .chain(filter)
+            .any(|c| query_has_unmapped_leaf_subfield(c, schema)),
+        QueryNode::Constant { query, .. }
+        | QueryNode::Boosted { query, .. }
+        | QueryNode::Named { query, .. } => query_has_unmapped_leaf_subfield(query, schema),
+        QueryNode::FunctionScore {
+            query, functions, ..
+        } => {
+            query_has_unmapped_leaf_subfield(query, schema)
+                || functions
+                    .iter()
+                    .filter_map(|f| f.filter.as_ref())
+                    .any(|c| query_has_unmapped_leaf_subfield(c, schema))
+        }
+        QueryNode::Pinned { organic, .. } => query_has_unmapped_leaf_subfield(organic, schema),
+        QueryNode::Boosting {
+            positive, negative, ..
+        } => {
+            query_has_unmapped_leaf_subfield(positive, schema)
+                || query_has_unmapped_leaf_subfield(negative, schema)
+        }
+        QueryNode::DisMax { queries, .. } => queries
+            .iter()
+            .any(|c| query_has_unmapped_leaf_subfield(c, schema)),
+        QueryNode::Hybrid { queries, .. } => queries
+            .iter()
+            .any(|wq| query_has_unmapped_leaf_subfield(&wq.query, schema)),
+        QueryNode::Knn { filter, .. } | QueryNode::SemanticSearch { filter, .. } => filter
+            .as_deref()
+            .is_some_and(|c| query_has_unmapped_leaf_subfield(c, schema)),
+        QueryNode::SpanNear { clauses, .. } | QueryNode::SpanOr { clauses } => clauses
+            .iter()
+            .any(|c| query_has_unmapped_leaf_subfield(c, schema)),
+        QueryNode::SpanNot { include, exclude } => {
+            query_has_unmapped_leaf_subfield(include, schema)
+                || query_has_unmapped_leaf_subfield(exclude, schema)
+        }
+        QueryNode::SpanFirst { match_query, .. } => {
+            query_has_unmapped_leaf_subfield(match_query, schema)
+        }
+        QueryNode::SpanContaining { little, big } | QueryNode::SpanWithin { little, big } => {
+            query_has_unmapped_leaf_subfield(little, schema)
+                || query_has_unmapped_leaf_subfield(big, schema)
+        }
+        _ => false,
+    }
 }
 
 /// Is `field` an ANALYZED `text` field in `schema`?
@@ -46126,7 +53127,7 @@ pub(crate) fn declared_field<'a>(schema: &'a Schema, field: &str) -> Option<&'a 
 /// Such a field's doc-values column — when its mapping asks for one (ES's
 /// `mapper.text.doc_values`) — holds the RAW `_source` values, while `_search`
 /// resolves a `term`/`terms` leaf against the analyzed token stream
-/// (`tokens_contain` in `doc_matches_query_typed` — the answer the memtable
+/// (`text_tokens_contain` in `doc_matches_query_typed` — the answer the memtable
 /// gives before any flush). A set built from the column is therefore NOT a
 /// superset of the segment's matches, and every consumer that treats it as one
 /// (the term/terms prefilters, the doc-values count shortcuts) silently drops
@@ -46140,6 +53141,71 @@ pub(crate) fn declared_field<'a>(schema: &'a Schema, field: &str) -> Option<&'a 
 fn field_is_analyzed_text(schema: &Schema, field: &str) -> bool {
     declared_field(schema, field)
         .is_some_and(|f| matches!(f.field_type, FieldType::Text) && f.options.indexed)
+}
+
+/// The term a top-level `term` leaf looks up in a segment's FTS term
+/// dictionary, when that dictionary answers exactly what the stored scan
+/// (`doc_matches_query_typed` → `json_scalar_equal`) answers. `None` means
+/// "do not use the dictionary for this leaf".
+///
+/// Why it exists: a keyword field that holds an ARRAY in any document of a
+/// segment ships no doc-values column there (`build_doc_value_columns`'s
+/// `multi_valued` rule — a one-slot column would lie). Every term fast path
+/// keyed on the column then falls back to decoding and parsing the whole
+/// stored section, segment after segment. On an autoindex index whose
+/// `headings` field is an array this made a `term` 28-30 s over 493
+/// segments (#3412). The field's FTS side-car still holds every element as
+/// one whole-value term (`build_fts_field_configs` gives every non-text field
+/// the `keyword` analyzer; `extract_field_values` adds one value per array
+/// element), which is the oracle tantivy uses for the same query: look the
+/// term up in the segment's term dictionary, skip the segment when it is
+/// absent, else read that one posting list
+/// (`tantivy/src/query/term_query/term_weight.rs:179-200`, MIT).
+///
+/// The dictionary is exact against the scan only where both compare the same
+/// strings, so this declines:
+/// - a dotted field (object sub-field or `.keyword` multi-field: resolved
+///   through `_source`, and an `ignore_above` multi-field may not index long
+///   values);
+/// - any field not declared `keyword` (a `text` dictionary holds analysed
+///   tokens — the #362 trap; numeric/boolean/ip compare by value, not text);
+/// - a non-string query value, and a string that parses as a number (the scan
+///   matches `"5"` against a stored `5.0`, whose dictionary term is `"5.0"`);
+/// - a CIDR-shaped value, `<anything>/<integer>` (the scan expands a CIDR;
+///   #786). Any other `/` is an ordinary character: `ip_matches_cidr` needs
+///   the text after the first `/` to parse as a prefix length, so a path
+///   such as `src/main.rs` is compared as a literal by the scan too. Paths
+///   are the common case: autoindex's `ax_paths` is an array keyword of file
+///   paths, and declining every `/` kept #3412's fix off it entirely
+///   (#3456);
+/// - the empty string (never indexed as a term).
+///
+/// The per-segment caller adds one more guard: the field's side-car must be
+/// docs-only (`!field_has_positions`), i.e. written with the keyword analyzer.
+fn keyword_fts_term_oracle<'a>(schema: &Schema, field: &str, value: &'a Value) -> Option<&'a str> {
+    if field.contains('.') {
+        return None;
+    }
+    let declared = declared_field(schema, field)?;
+    if !matches!(declared.field_type, FieldType::Keyword) || declared.name != field {
+        return None;
+    }
+    let Value::String(s) = value else {
+        return None;
+    };
+    if s.is_empty() || cidr_shaped(s) || s.trim().parse::<f64>().is_ok() {
+        return None;
+    }
+    Some(s.as_str())
+}
+
+/// Could the stored scan read `s` as a CIDR? Mirrors the gate in
+/// `ip_matches_cidr`: a `/` whose suffix parses as a prefix length. Wider
+/// than a real CIDR on purpose (the network part is not checked), so every
+/// value the scan might expand is declined.
+fn cidr_shaped(s: &str) -> bool {
+    s.split_once('/')
+        .is_some_and(|(_, prefix)| prefix.parse::<u32>().is_ok())
 }
 
 /// Does `q` contain a `match` leaf for declared doc-values-only text?
@@ -46246,17 +53312,24 @@ fn check_buildable_query(
     query: &QueryNode,
     schema: &Schema,
 ) -> std::result::Result<QueryNode, xerj_common::XerjError> {
-    let resolved = rewrite_keyword_full_text_to_term(&rewrite_query_aliases(query, schema), schema);
+    let aliased = rewrite_query_aliases(query, schema);
+    let resolved = resolve_keyword_query(&aliased, schema);
     if let Some(field) = unsearchable_query_field(&resolved, schema) {
         return Err(xerj_common::XerjError::invalid_query(format!(
             "failed to create query: Cannot search on field [{field}] \
              since it is not indexed nor has doc values."
         )));
     }
-    if let Some(value) = non_numeric_term_value(&resolved, schema) {
+    // #3511: the value checks read the tree before field patterns expand:
+    // the expansion (#3413/#3463) turns `*` into lenient typed leaves, which
+    // would hide a mismatch from a clause that set `lenient: false`.
+    if let Some(value) = non_numeric_term_value(&aliased, schema) {
         return Err(xerj_common::XerjError::invalid_query(format!(
             "failed to create query: For input string: \"{value}\""
         )));
+    }
+    if let Some(reason) = mistyped_term_value(&aliased, schema) {
+        return Err(xerj_common::XerjError::invalid_query(reason));
     }
     Ok(resolved)
 }
@@ -46319,9 +53392,11 @@ fn check_buildable_query(
 /// only in an unsearchable field still matches when no field is named at all.
 /// `query_string {"query": "…"}` and a `more_like_this` with no `fields` both
 /// still return the document — and so does a *wildcard* spec in
-/// `query_string` / `simple_query_string`, because `fields: ["*"]` lowers to
-/// that same field-less `"*"` placeholder rather than to an expansion over the
-/// searchable fields. Measured, not assumed. That divergence from the FTS
+/// `query_string`, because `fields: ["*"]` lowers to that same field-less
+/// `"*"` placeholder rather than to an expansion over the searchable fields.
+/// (`simple_query_string` `["*"]` now lowers like an absent `fields` (#2427),
+/// so a flushed segment answers it from the FTS projection, which applies the
+/// searchable-field rule; only memtable documents still see the scan arm.) Measured, not assumed. That divergence from the FTS
 /// projection predates this change and is called out in its own comment in
 /// `doc_matches_query`; making it schema-aware means threading a schema
 /// through ~79 call sites and is left as its own change.
@@ -46545,6 +53620,160 @@ fn non_numeric_term_value(q: &QueryNode, schema: &Schema) -> Option<String> {
     }
 }
 
+/// The ES error for the first value a clause sends to a `boolean`, `ip` or
+/// `date` field that the field's type cannot read (#3511): the boolean, ip
+/// and date half of [`non_numeric_term_value`].
+///
+/// ES builds a term query from the whole value on these types, and a value
+/// that does not parse fails the request with a 400 (read for semantics only,
+/// no code copied): `BooleanFieldType.indexedValueForSearch`, `InetAddresses`
+/// `forString` / `parseCidr`, and the date field's format parser. XERJ
+/// answered a silent 0-hit 200. The clauses checked, and the `lenient` rule,
+/// are the same as for numeric fields: `term` / `terms` always, and the
+/// full-text leaves (`match`, `match_phrase`, `multi_match`, and what
+/// `query_string` lowers to) unless lenient. A field pattern checks every
+/// typed field it matches. Only string values are checked; date math (`now`,
+/// `||`) is left to the date resolver.
+///
+/// The reason is the text ES puts in `root_cause`: boolean and ip errors are
+/// wrapped as `failed to create query: …` (`query_shard_exception`), and a
+/// date error is the bare `failed to parse date field …` message, which the
+/// API maps to a `parse_exception` root cause.
+fn mistyped_term_value(q: &QueryNode, schema: &Schema) -> Option<String> {
+    let check = |field: &str, text: &str| -> Option<String> {
+        if text.is_empty() {
+            return None;
+        }
+        if field.contains(['*', '?']) {
+            pattern_field_paths(schema)
+                .into_iter()
+                .filter(|(path, _)| crate::engine::glob_match(field, path))
+                .find_map(|(_, f)| typed_value_error(f, text))
+        } else {
+            declared_field(schema, field).and_then(|f| typed_value_error(f, text))
+        }
+    };
+    let check_value = |field: &str, v: &serde_json::Value| check(field, v.as_str()?);
+    match q {
+        QueryNode::Term { field, value, .. } => check_value(field, value),
+        QueryNode::Terms { field, values, .. } => values.iter().find_map(|v| check_value(field, v)),
+        QueryNode::Match {
+            field,
+            query,
+            lenient: false,
+            ..
+        }
+        | QueryNode::MatchPhrase {
+            field,
+            query,
+            lenient: false,
+            ..
+        } => check(field, query),
+        QueryNode::MultiMatch {
+            fields,
+            query,
+            lenient: false,
+            ..
+        } => fields
+            .iter()
+            .find_map(|f| check(parse_field_boost(f).0, query)),
+        QueryNode::Bool {
+            must,
+            should,
+            must_not,
+            filter,
+            ..
+        } => must
+            .iter()
+            .chain(should)
+            .chain(must_not)
+            .chain(filter)
+            .find_map(|c| mistyped_term_value(c, schema)),
+        QueryNode::Constant { query, .. }
+        | QueryNode::Boosted { query, .. }
+        | QueryNode::Named { query, .. }
+        | QueryNode::Nested { query, .. }
+        | QueryNode::FunctionScore { query, .. } => mistyped_term_value(query, schema),
+        QueryNode::Pinned { organic, .. } => mistyped_term_value(organic, schema),
+        QueryNode::Boosting {
+            positive, negative, ..
+        } => {
+            mistyped_term_value(positive, schema).or_else(|| mistyped_term_value(negative, schema))
+        }
+        QueryNode::DisMax { queries, .. } => {
+            queries.iter().find_map(|c| mistyped_term_value(c, schema))
+        }
+        QueryNode::Knn { filter, .. } | QueryNode::SemanticSearch { filter, .. } => {
+            filter.as_ref().and_then(|f| mistyped_term_value(f, schema))
+        }
+        _ => None,
+    }
+}
+
+/// The ES error for `text` sent to the boolean, ip or date field `f`, or
+/// `None` when the field reads it (or has another type). See
+/// [`mistyped_term_value`].
+fn typed_value_error(f: &FieldConfig, text: &str) -> Option<String> {
+    match f.field_type {
+        FieldType::Boolean => (text != "true" && text != "false").then(|| {
+            format!(
+                "failed to create query: Can't parse boolean value [{text}], \
+                 expected [true] or [false]"
+            )
+        }),
+        FieldType::Ip => {
+            let not_ip =
+                |s: &str| format!("failed to create query: '{s}' is not an IP string literal.");
+            let parts: Vec<&str> = text.split('/').collect();
+            match parts.as_slice() {
+                [addr] => addr
+                    .parse::<std::net::IpAddr>()
+                    .is_err()
+                    .then(|| not_ip(addr)),
+                [addr, bits] => {
+                    let Ok(ip) = addr.parse::<std::net::IpAddr>() else {
+                        return Some(not_ip(addr));
+                    };
+                    let Ok(bits) = bits.parse::<i32>() else {
+                        return Some(format!(
+                            "failed to create query: For input string: \"{bits}\""
+                        ));
+                    };
+                    let max = if ip.is_ipv4() { 32 } else { 128 };
+                    (!(0..=max).contains(&bits)).then(|| {
+                        format!(
+                            "failed to create query: Illegal prefix length [{bits}] in \
+                             [{text}]. Must be 0-32 for IPv4 ranges, 0-128 for IPv6 ranges"
+                        )
+                    })
+                }
+                _ => Some(format!(
+                    "failed to create query: Expected [ip/prefix] but was [{text}]"
+                )),
+            }
+        }
+        FieldType::Date => {
+            if text.trim_start().starts_with("now") || text.contains("||") {
+                return None;
+            }
+            let format = f
+                .options
+                .date_format
+                .as_deref()
+                .unwrap_or(DEFAULT_DATE_FORMAT);
+            let formats = xerj_query::dates::compile_formats_cached(format).ok()?;
+            match xerj_query::dates::resolve_date_bound_str(text, false, Some(&formats)) {
+                Err(xerj_query::dates::DateResolveError::UnparseableValue(v)) => Some(format!(
+                    "failed to parse date field [{v}] with format [{format}]: \
+                     [failed to parse date field [{v}] with format [{format}]]"
+                )),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Whether `field` names a numeric (`long` / `double`) field or, for a pattern
 /// containing `*` / `?`, whether any declared numeric field matches it
 /// (#1284). Dotted paths are matched in full, as `multi_match` and
@@ -46569,6 +53798,114 @@ fn numeric_field_matches(schema: &Schema, field: &str) -> bool {
     } else {
         declared_field(schema, field).is_some_and(is_numeric)
     }
+}
+
+/// Agg `field` a `dynamic: false` mapping leaves unmapped is rewritten to
+/// this prefix plus the name: no `_source` key and no column can carry it,
+/// so the columnar and the stored-doc agg paths both answer "absent" (empty
+/// buckets, `null` metrics, every doc `missing`), which is what ES answers
+/// for an unmapped field.
+const UNMAPPED_AGG_FIELD_PREFIX: &str = "\u{1}unmapped\u{1}";
+
+/// Rewrite, in an `aggs` tree, every `"field": "<name>"` that `hidden`
+/// flags (#3514). Agg types whose parameters are a QUERY (`filter`,
+/// `filters`, `adjacency_matrix`) are not walked: their field names are
+/// object keys, not `field` values, and a `term` on a field literally named
+/// `field` must not be touched. Scripts are left alone. Returns whether
+/// anything changed.
+fn mask_unmapped_agg_fields(aggs: &mut Value, hidden: &dyn Fn(&str) -> bool) -> bool {
+    fn params(v: &mut Value, hidden: &dyn Fn(&str) -> bool) -> bool {
+        let mut changed = false;
+        match v {
+            Value::Object(o) => {
+                for (k, child) in o.iter_mut() {
+                    match (k.as_str(), &mut *child) {
+                        ("script", _) => {}
+                        ("field", Value::String(name)) => {
+                            if hidden(name) {
+                                *name = format!("{UNMAPPED_AGG_FIELD_PREFIX}{name}");
+                                changed = true;
+                            }
+                        }
+                        _ => changed |= params(child, hidden),
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    changed |= params(item, hidden);
+                }
+            }
+            _ => {}
+        }
+        changed
+    }
+    let Some(named) = aggs.as_object_mut() else {
+        return false;
+    };
+    let mut changed = false;
+    for body in named.values_mut() {
+        let Some(body) = body.as_object_mut() else {
+            continue;
+        };
+        for (kind, value) in body.iter_mut() {
+            changed |= match kind.as_str() {
+                "aggs" | "aggregations" => mask_unmapped_agg_fields(value, hidden),
+                "meta" | "filter" | "filters" | "adjacency_matrix" => false,
+                _ => params(value, hidden),
+            };
+        }
+    }
+    changed
+}
+
+/// The #328 pass over lexically typeless fields; see [`lower_clauses_naming`].
+#[cfg(test)]
+fn lower_lexically_typeless_clauses(
+    q: &QueryNode,
+    typeless: &std::collections::HashSet<String>,
+) -> QueryNode {
+    static EMPTY_SCHEMA: std::sync::LazyLock<Schema> = std::sync::LazyLock::new(Schema::empty);
+    lower_unsatisfiable_clauses(q, typeless, &EMPTY_SCHEMA)
+}
+
+/// #3514: under a root `dynamic: false` a field the mapping does not declare
+/// stays in `_source` but is not indexed, and ES answers every clause on it,
+/// `exists` included, with no hits. The stored-doc scan reads `_source`
+/// whatever the mapping says, so those clauses are lowered to `match_none`
+/// before any path decision, with the same folds as the typeless pass below.
+fn lower_unmapped_clauses(q: &QueryNode, hidden: &dyn Fn(&str) -> bool) -> QueryNode {
+    // No unmapped-leaf term lowering here: `hidden` already covers the
+    // `dynamic: false` cases, and a dotted sub-field of a declared leaf is
+    // caught by the `lower_unsatisfiable_clauses` pass instead.
+    lower_clauses_naming(q, hidden, hidden, &|_| false, true)
+}
+
+/// Whether `field` is one a root `dynamic: false` keeps out of the index: a
+/// name the engine schema does not map (no declared field, and no declared
+/// LEAF ancestor whose multi-field or sub-key it could be) and the ES mapping
+/// does not cover either (`MappingCoverage`: runtime fields, objects that
+/// re-open dynamic mapping, leaves the schema does not model). Metadata
+/// names and patterns are never hidden.
+fn hidden_by_dynamic_false(
+    schema: &Schema,
+    coverage: &xerj_common::mapping_dynamic::MappingCoverage,
+    field: &str,
+) -> bool {
+    if field.is_empty() || field.starts_with('_') || field.contains('*') || field.contains('?') {
+        return false;
+    }
+    if declared_field(schema, field).is_some() || coverage.covers(field) {
+        return false;
+    }
+    let mut rest = field;
+    while let Some((ancestor, _)) = rest.rsplit_once('.') {
+        if let Some(fc) = declared_field(schema, ancestor) {
+            return matches!(fc.field_type, FieldType::Object | FieldType::Nested);
+        }
+        rest = ancestor;
+    }
+    true
 }
 
 /// Lower every LEXICAL clause that names a lexically typeless field to
@@ -46657,9 +53994,43 @@ fn numeric_field_matches(schema: &Schema, field: &str) -> bool {
 /// the set is not the same `emb` the inner clause names. Rewriting through it
 /// could turn a legitimate inner clause into a silent zero. The inner clause
 /// keeps exactly today's behaviour.
-fn lower_lexically_typeless_clauses(
+///
+/// Lower lexically typeless (`dense_vector`, #328) leaves and full-text leaves
+/// naming an undeclared sub-field of a declared leaf field (`title.raw`, #3515)
+/// to `MatchNone`, then fold the resulting `MatchNone` nodes through `Bool`,
+/// `Constant`, and `Boosted` so they never fall back to a stored-doc scan that
+/// strips unknown suffixes or walks unindexed vectors. #3533 extends the same
+/// lowering to the term-level leaves (`term`, `terms`, `range`, `regexp`,
+/// `span_term`) and `exists` on those sub-fields: the field does not exist,
+/// so ES matches nothing there either.
+fn lower_unsatisfiable_clauses(
     q: &QueryNode,
     typeless: &std::collections::HashSet<String>,
+    schema: &Schema,
+) -> QueryNode {
+    lower_clauses_naming(
+        q,
+        &|field: &str| typeless.contains(field),
+        &|field: &str| typeless.contains(field) || is_unmapped_leaf_subfield(schema, field),
+        &|field: &str| is_unmapped_leaf_subfield(schema, field),
+        false,
+    )
+}
+
+/// The shared lowering walk. `unsatisfiable` flags a field no leaf can match
+/// (typeless #328, unmapped under `dynamic: false` #3514); `fulltext_dead`
+/// additionally flags fields only FULL-TEXT leaves and `fields` lists cannot
+/// match (an unmapped sub-field of a declared leaf, #3515); `unmapped_leaf`
+/// flags exactly that unmapped-sub-field case for the TERM-LEVEL leaves and
+/// `exists` (#3533), kept separate from `fulltext_dead` because a typeless
+/// (vector) field is dead for full-text but alive for `exists`, which ES
+/// answers from `_source` / doc values. `exists_too` also lowers `exists`.
+fn lower_clauses_naming(
+    q: &QueryNode,
+    unsatisfiable: &dyn Fn(&str) -> bool,
+    fulltext_dead: &dyn Fn(&str) -> bool,
+    unmapped_leaf: &dyn Fn(&str) -> bool,
+    exists_too: bool,
 ) -> QueryNode {
     // One entry of a `fields: [...]` list. `"emb^3"` carries a boost.
     //
@@ -46690,53 +54061,74 @@ fn lower_lexically_typeless_clauses(
     // contains a `0`, while `liquidity` never appears in the array. Not a
     // regression (both columns agree) and not closed here; the CHANGELOG says
     // "names one outright" rather than "names one" for exactly this reason.
-    let is_typeless_spec = |spec: &String| -> bool {
+    let is_dead_fulltext_spec = |spec: &String| -> bool {
         let (name, _boost) = parse_field_boost(spec);
-        !name.contains('*') && typeless.contains(name)
+        !name.contains('*') && fulltext_dead(name)
     };
-    // A `fields: [...]` list with every vector entry removed. `None` means
-    // "leave this node alone": either nothing was dropped, or the list was
-    // already empty, which means "all fields" rather than "no fields".
+    // A `fields: [...]` list with every vector / unmapped sub-field entry
+    // removed. `None` means "leave this node alone": either nothing was
+    // dropped, or the list was already empty, which means "all fields" rather
+    // than "no fields".
     let prune_specs = |fields: &Vec<String>| -> Option<Vec<String>> {
-        if fields.is_empty() || !fields.iter().any(is_typeless_spec) {
+        if fields.is_empty() || !fields.iter().any(is_dead_fulltext_spec) {
             return None;
         }
         Some(
             fields
                 .iter()
-                .filter(|spec| !is_typeless_spec(spec))
+                .filter(|spec| !is_dead_fulltext_spec(spec))
                 .cloned()
                 .collect(),
         )
     };
-    let recurse = |c: &QueryNode| lower_lexically_typeless_clauses(c, typeless);
+    let recurse = |c: &QueryNode| {
+        lower_clauses_naming(c, unsatisfiable, fulltext_dead, unmapped_leaf, exists_too)
+    };
     match q {
         // ── Leaves that name exactly one field ────────────────────────────
+        // #3533: term-level leaves on an unmapped leaf sub-field lower to
+        // MatchNone like the full-text ones, since the field does not exist, so
+        // ES matches nothing. A typeless (vector) field is already covered
+        // by `unsatisfiable`; a declared multi-field is not unmapped, so it
+        // keeps matching.
         QueryNode::Term { field, .. }
         | QueryNode::Terms { field, .. }
         | QueryNode::Range { field, .. }
-        | QueryNode::Prefix { field, .. }
-        | QueryNode::Wildcard { field, .. }
-        | QueryNode::Match { field, .. }
-        | QueryNode::MatchPhrase { field, .. }
-        | QueryNode::MatchPhrasePrefix { field, .. }
-        | QueryNode::Fuzzy { field, .. }
         | QueryNode::Regexp { field, .. }
-        | QueryNode::Intervals { field, .. }
         | QueryNode::SpanTerm { field, .. } => {
-            if typeless.contains(field) {
+            if unsatisfiable(field) || unmapped_leaf(field) {
                 QueryNode::MatchNone
             } else {
                 q.clone()
             }
         }
+        QueryNode::Match { field, .. }
+        | QueryNode::MatchPhrase { field, .. }
+        | QueryNode::MatchPhrasePrefix { field, .. }
+        | QueryNode::Prefix { field, .. }
+        | QueryNode::Wildcard { field, .. }
+        | QueryNode::Fuzzy { field, .. }
+        | QueryNode::Intervals { field, .. } => {
+            if fulltext_dead(field) {
+                QueryNode::MatchNone
+            } else {
+                q.clone()
+            }
+        }
+        // `exists` reads `_source` / doc values, which is right for a typeless
+        // field (it has a value) and wrong for one `dynamic: false` left
+        // unmapped (ES: no hits), hence the flag. #3533: it is equally wrong
+        // for an unmapped leaf sub-field (`title.raw` has no value of its
+        // own), so that case lowers regardless of the flag.
+        QueryNode::Exists { field } if exists_too && unsatisfiable(field) => QueryNode::MatchNone,
+        QueryNode::Exists { field } if unmapped_leaf(field) => QueryNode::MatchNone,
 
         // ── Multi-field forms: prune the list, empty list → MatchNone ─────
         // The empty case is the specific hole. `query_node_to_fts` returns
         // `None` for a field spec it cannot project, and `MultiMatch` is
         // unconditionally in `is_doc_scan_query`, so a list that named ONLY
-        // vector fields would otherwise reach the stored-doc scan and match
-        // every document instead of none.
+        // vector or unmapped sub-fields would otherwise reach the stored-doc
+        // scan and match through the parent field instead of matching nothing.
         QueryNode::MultiMatch {
             fields,
             query,
@@ -46773,7 +54165,7 @@ fn lower_lexically_typeless_clauses(
         QueryNode::QueryString {
             default_field: Some(f),
             ..
-        } if is_typeless_spec(f) => QueryNode::MatchNone,
+        } if is_dead_fulltext_spec(f) => QueryNode::MatchNone,
 
         // ── Composites: recurse, then fold the MatchNone we just created ──
         QueryNode::Bool {
@@ -46966,7 +54358,14 @@ fn lower_lexically_typeless_clauses(
             max_boost,
         } => QueryNode::FunctionScore {
             query: Box::new(recurse(query)),
-            functions: functions.clone(),
+            functions: functions
+                .iter()
+                .map(|f| {
+                    let mut nf = f.clone();
+                    nf.filter = f.filter.as_ref().map(recurse);
+                    nf
+                })
+                .collect(),
             score_mode: *score_mode,
             boost_mode: *boost_mode,
             max_boost: *max_boost,
@@ -46987,10 +54386,21 @@ fn lower_lexically_typeless_clauses(
         QueryNode::DisMax {
             queries,
             tie_breaker,
-        } => QueryNode::DisMax {
-            queries: queries.iter().map(recurse).collect(),
-            tie_breaker: *tie_breaker,
-        },
+        } => {
+            let mut live: Vec<QueryNode> = queries
+                .iter()
+                .map(recurse)
+                .filter(|c| !c.is_match_none())
+                .collect();
+            match live.len() {
+                0 => QueryNode::MatchNone,
+                1 => live.pop().unwrap_or(QueryNode::MatchNone),
+                _ => QueryNode::DisMax {
+                    queries: live,
+                    tie_breaker: *tie_breaker,
+                },
+            }
+        }
         QueryNode::Hybrid { queries, fusion } => QueryNode::Hybrid {
             queries: queries
                 .iter()
@@ -47595,6 +55005,880 @@ mod lexically_typeless_lowering_tests {
             q
         );
     }
+
+    #[test]
+    fn unmapped_leaf_subfield_predicate_distinguishes_leaves_multifields_and_objects() {
+        let mut schema = Schema::empty();
+        let mut title = FieldConfig::new("title", FieldType::Text);
+        title
+            .fields
+            .push(FieldConfig::new("keyword", FieldType::Keyword));
+        schema.fields.push(title);
+
+        let mut obj = FieldConfig::new("obj", FieldType::Object);
+        let mut name = FieldConfig::new("name", FieldType::Text);
+        name.fields
+            .push(FieldConfig::new("keyword", FieldType::Keyword));
+        obj.fields.push(name);
+        schema.fields.push(obj);
+
+        schema
+            .fields
+            .push(FieldConfig::new("open_obj", FieldType::Object));
+
+        assert!(is_unmapped_leaf_subfield(&schema, "title.raw"));
+        assert!(is_unmapped_leaf_subfield(&schema, "title.raw.extra"));
+        assert!(is_unmapped_leaf_subfield(&schema, "title.keyword.raw"));
+        assert!(is_unmapped_leaf_subfield(&schema, "obj.name.raw"));
+
+        assert!(!is_unmapped_leaf_subfield(&schema, "title"));
+        assert!(!is_unmapped_leaf_subfield(&schema, "title.keyword"));
+        assert!(!is_unmapped_leaf_subfield(&schema, "obj.name"));
+        assert!(!is_unmapped_leaf_subfield(&schema, "obj.name.keyword"));
+        assert!(!is_unmapped_leaf_subfield(&schema, "open_obj.dynamic_leaf"));
+        assert!(!is_unmapped_leaf_subfield(&schema, "ghost.raw"));
+        assert!(!is_unmapped_leaf_subfield(&schema, "title.*"));
+        assert!(!is_unmapped_leaf_subfield(&schema, "_id.raw"));
+    }
+
+    #[test]
+    fn unmapped_leaf_subfield_lowering_folds_fulltext_and_term_level() {
+        let mut schema = Schema::empty();
+        let mut title = FieldConfig::new("title", FieldType::Text);
+        title
+            .fields
+            .push(FieldConfig::new("keyword", FieldType::Keyword));
+        schema.fields.push(title);
+
+        let empty_typeless = std::collections::HashSet::new();
+        let m = |field: &str| QueryNode::Match {
+            field: field.into(),
+            query: "fruit".into(),
+            operator: xerj_query::ast::BoolOperator::Or,
+            analyzer: None,
+            boost: None,
+            minimum_should_match: None,
+            lenient: false,
+        };
+
+        // Bare match and constant_score bubble up to MatchNone.
+        assert!(
+            lower_unsatisfiable_clauses(&m("title.raw"), &empty_typeless, &schema).is_match_none()
+        );
+        assert!(lower_unsatisfiable_clauses(
+            &QueryNode::Constant {
+                score: 1.0,
+                query: Box::new(m("title.raw")),
+            },
+            &empty_typeless,
+            &schema,
+        )
+        .is_match_none());
+
+        // `bool.should` drops dead unmapped sub-field under default msm,
+        // preserving FTS projection for the live clause.
+        match lower_unsatisfiable_clauses(
+            &bool_of(
+                vec![],
+                vec![m("title.raw"), m("title")],
+                vec![],
+                vec![],
+                None,
+            ),
+            &empty_typeless,
+            &schema,
+        ) {
+            QueryNode::Bool { should, .. } => assert_eq!(should, vec![m("title")]),
+            other => panic!("expected pruned bool, got {other:?}"),
+        }
+
+        // Percentage msm preserves clause count so the denominator does not shift.
+        match lower_unsatisfiable_clauses(
+            &bool_of(
+                vec![],
+                vec![m("title.raw"), m("title")],
+                vec![],
+                vec![],
+                Some(MinShouldMatch::Percentage(100)),
+            ),
+            &empty_typeless,
+            &schema,
+        ) {
+            QueryNode::Bool { should, .. } => {
+                assert_eq!(should.len(), 2);
+                assert!(should[0].is_match_none());
+            }
+            other => panic!("expected bool with MatchNone preserved, got {other:?}"),
+        }
+
+        // Mapped multi-field match queries remain untouched.
+        assert_eq!(
+            lower_unsatisfiable_clauses(&m("title.keyword"), &empty_typeless, &schema),
+            m("title.keyword")
+        );
+        // #3533: term-level leaves on the unmapped sub-field lower to
+        // MatchNone; the same leaves on the mapped multi-field stay.
+        let t = term("title.raw", "Fruit");
+        assert!(lower_unsatisfiable_clauses(&t, &empty_typeless, &schema).is_match_none());
+        let tk = term("title.keyword", "Fruit");
+        assert_eq!(
+            lower_unsatisfiable_clauses(&tk, &empty_typeless, &schema),
+            tk
+        );
+        assert!(lower_unsatisfiable_clauses(
+            &QueryNode::Terms {
+                field: "title.raw".into(),
+                values: vec![Value::String("Fruit".into())],
+                boost: None,
+            },
+            &empty_typeless,
+            &schema,
+        )
+        .is_match_none());
+        assert!(lower_unsatisfiable_clauses(
+            &QueryNode::Range {
+                field: "title.raw".into(),
+                gte: Some(Value::String("a".into())),
+                gt: None,
+                lte: None,
+                lt: None,
+                boost: None,
+                lenient: false,
+            },
+            &empty_typeless,
+            &schema,
+        )
+        .is_match_none());
+        assert!(lower_unsatisfiable_clauses(
+            &QueryNode::Regexp {
+                field: "title.raw".into(),
+                pattern: "fru.*".into(),
+                case_insensitive: false,
+            },
+            &empty_typeless,
+            &schema,
+        )
+        .is_match_none());
+        assert!(lower_unsatisfiable_clauses(
+            &QueryNode::Exists {
+                field: "title.raw".into()
+            },
+            &empty_typeless,
+            &schema,
+        )
+        .is_match_none());
+        assert_eq!(
+            lower_unsatisfiable_clauses(
+                &QueryNode::Exists {
+                    field: "title".into()
+                },
+                &empty_typeless,
+                &schema,
+            ),
+            QueryNode::Exists {
+                field: "title".into()
+            }
+        );
+
+        // `DisMax` drops dead children, unwraps a single survivor, and folds all-dead to MatchNone.
+        assert_eq!(
+            lower_unsatisfiable_clauses(
+                &QueryNode::DisMax {
+                    queries: vec![m("title.raw"), m("title")],
+                    tie_breaker: 0.3,
+                },
+                &empty_typeless,
+                &schema,
+            ),
+            m("title")
+        );
+        assert!(lower_unsatisfiable_clauses(
+            &QueryNode::DisMax {
+                queries: vec![m("title.raw"), m("title.missing")],
+                tie_breaker: 0.0,
+            },
+            &empty_typeless,
+            &schema,
+        )
+        .is_match_none());
+
+        // Parser-lowered `Prefix`/`Wildcard`/`Fuzzy` and `Intervals` on unmapped sub-fields fold to MatchNone.
+        assert!(lower_unsatisfiable_clauses(
+            &QueryNode::Prefix {
+                field: "title.raw".into(),
+                value: "fru".into(),
+                boost: None,
+                constant_score: false,
+                case_insensitive: false,
+            },
+            &empty_typeless,
+            &schema,
+        )
+        .is_match_none());
+        assert!(lower_unsatisfiable_clauses(
+            &QueryNode::Wildcard {
+                field: "title.raw".into(),
+                value: "fru*".into(),
+                boost: None,
+                constant_score: false,
+                case_insensitive: false,
+            },
+            &empty_typeless,
+            &schema,
+        )
+        .is_match_none());
+
+        // Hot-path pre-check skips mapped dotted fields with zero tree clone.
+        assert!(!query_has_unmapped_leaf_subfield(
+            &m("title.keyword"),
+            &schema
+        ));
+        assert!(query_has_unmapped_leaf_subfield(&m("title.raw"), &schema));
+    }
+}
+
+/// Whether a `*` / `prefix*` field pattern may expand onto `f` (#3413): a
+/// searchable `text` or `keyword` field. Searchable is the rule the field-less
+/// expansion in `search_inner` already uses (`indexed` or doc values).
+///
+/// ES expands a pattern over every mapped field whose type can be searched as
+/// text and, under the `lenient` that `*` turns on, drops the ones a value
+/// does not parse for (`QueryParserHelper.resolveMappingField`, which skips
+/// `TextSearchInfo.NONE` types and metadata fields for `*`; elasticsearch
+/// `server/src/main/java/org/elasticsearch/index/search/
+/// QueryParserHelper.java:116-150`, AGPL, read for semantics only). This is
+/// the text and keyword part of that set. Numeric, boolean, date and ip fields
+/// get one exact typed leaf each, and only when the query text parses for the
+/// type ([`lenient_typed_pattern_leaves`], #3463).
+fn field_pattern_target(f: &FieldConfig) -> bool {
+    matches!(f.field_type, FieldType::Text | FieldType::Keyword)
+        && (f.options.indexed || f.options.doc_values)
+        && !f.name.starts_with('_')
+}
+
+/// Every mapped leaf field a pattern can name, by its dotted path: top-level
+/// fields and the properties of `object` fields, recursively. `nested`
+/// properties are left out (ES matches them only inside a `nested` query),
+/// and so are multi-fields (`title.raw`): their parent already holds the
+/// same value, and the expansion does not add a second clause for it.
+fn pattern_field_paths(schema: &Schema) -> Vec<(String, &FieldConfig)> {
+    fn walk<'s>(fields: &'s [FieldConfig], prefix: &str, out: &mut Vec<(String, &'s FieldConfig)>) {
+        for f in fields {
+            let path = if prefix.is_empty() {
+                f.name.clone()
+            } else {
+                format!("{prefix}.{}", f.name)
+            };
+            if matches!(f.field_type, FieldType::Object) {
+                walk(&f.fields, &path, out);
+            } else if !matches!(f.field_type, FieldType::Nested) {
+                out.push((path, f));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(&schema.fields, "", &mut out);
+    out
+}
+
+/// Resolve a `multi_match` style field list that holds at least one pattern
+/// into concrete field names, keeping each `^boost`. A field reached twice
+/// gets the product of its boosts, as ES does
+/// (`QueryParserHelper.resolveMappingFields`). `None` when nothing in the
+/// mapping matches, so the caller keeps the clause as it was.
+fn expand_field_specs(specs: &[String], schema: &Schema) -> Option<Vec<String>> {
+    let mut out: Vec<(String, f32)> = Vec::new();
+    let mut add = |name: &str, boost: f32| match out.iter_mut().find(|(f, _)| f == name) {
+        Some((_, b)) => *b *= boost,
+        None => out.push((name.to_string(), boost)),
+    };
+    for spec in specs {
+        let (name, boost) = parse_field_boost(spec);
+        if name.contains('*') {
+            for (path, f) in pattern_field_paths(schema) {
+                if field_pattern_target(f) && crate::engine::glob_match(name, &path) {
+                    add(&path, boost);
+                }
+            }
+        } else {
+            add(name, boost);
+        }
+    }
+    if out.is_empty() {
+        return None;
+    }
+    Some(
+        out.into_iter()
+            .map(|(f, b)| {
+                if (b - 1.0).abs() < f32::EPSILON {
+                    f
+                } else {
+                    format!("{f}^{b}")
+                }
+            })
+            .collect(),
+    )
+}
+
+/// The format a `date` field parses with when its mapping names none.
+const DEFAULT_DATE_FORMAT: &str = "strict_date_optional_time||epoch_millis";
+
+/// The exact leaf a full-text query makes on one numeric, boolean, date or ip
+/// field. `None` when `text` does not parse for the field's type (#3463).
+///
+/// ES runs a match query on these types as one term query over the whole text
+/// (`MatchQueryParser`, keyword search analyzer). A `*` field list turns
+/// `lenient` on, so a value that does not parse drops that field and the
+/// request does not fail (`MultiMatchQueryBuilder`, `QueryStringQueryBuilder`;
+/// read for semantics only, no code copied). ES scores the term query as a
+/// constant (its boost). Per type:
+///
+/// - `long`: an integer, or a float with no fractional part (`42.0` is 42).
+///   `42.5` matches no long.
+/// - `double`: any finite float. `42` and `42.0` are the same value.
+/// - `boolean`: exactly `true` or `false`.
+/// - `ip`: an address, or a CIDR block.
+/// - `date`: text the field's date format parses (the mapping `format`, or
+///   the default `strict_date_optional_time||epoch_millis`), as a `range`
+///   from the text rounded down to the text rounded up. That is ES
+///   `DateFieldType.termQuery`, so `2024-01-15` covers the whole day. Under
+///   the default format four digits are a year (a strict ISO year is exactly
+///   four digits; ES rounds it up to the end of 1 January) and any other
+///   bare integer is epoch millis (#3492).
+///   Date math (`now`, `||`) is not read here.
+///
+/// Numbers and IPv4 addresses become `constant_score` over a `match`
+/// for each spelling the field's keyword side-car can hold (the FTS writer
+/// indexes the source value's JSON text: 42 is `42`, 42.0 is `42.0`). That form
+/// projects onto the postings, so a query that mixes words and a number keeps
+/// BM25 for its words. The stored-doc scan answers the same `match` from the
+/// same text, so a hit does not change at `_flush`. Ingest coerces a numeric
+/// string (`"042"`) and a fractional value on a `long` to the integer
+/// (`field_coercion`, #781), but keeps an integral float (`42.0`) as sent, so
+/// a `long` leaf spells both `42` and `42.0` (#3492). Booleans, IPv6 and CIDR
+/// use the exact `term` leaf, and a clause that holds one of those is answered
+/// by the stored-doc scan. A date leaf is a `constant_score` over the
+/// `range`, which projects onto the segment's doc values (`DateDocs`).
+fn lenient_typed_leaf(
+    path: &str,
+    f: &FieldConfig,
+    text: &str,
+    boost: Option<f32>,
+) -> Option<QueryNode> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let spelled = |spellings: Vec<String>| {
+        let mut matches: Vec<QueryNode> = spellings
+            .into_iter()
+            .map(|s| QueryNode::Match {
+                field: path.to_string(),
+                query: s,
+                operator: Default::default(),
+                analyzer: None,
+                boost: None,
+                minimum_should_match: None,
+                lenient: true,
+            })
+            .collect();
+        let query = if matches.len() == 1 {
+            matches.pop()?
+        } else {
+            QueryNode::Bool {
+                must: Vec::new(),
+                should: matches,
+                must_not: Vec::new(),
+                filter: Vec::new(),
+                minimum_should_match: Some(MinShouldMatch::Fixed(1)),
+            }
+        };
+        Some(QueryNode::Constant {
+            score: boost.unwrap_or(1.0),
+            query: Box::new(query),
+        })
+    };
+    match f.field_type {
+        FieldType::Long => {
+            let n = match text.parse::<i64>() {
+                Ok(n) => n,
+                Err(_) => {
+                    let x = text.parse::<f64>().ok()?;
+                    // `i64::MAX as f64` rounds up to 2^63, so that bound is
+                    // exclusive.
+                    if !x.is_finite()
+                        || x.fract() != 0.0
+                        || x < i64::MIN as f64
+                        || x >= i64::MAX as f64
+                    {
+                        return None;
+                    }
+                    x as i64
+                }
+            };
+            let mut spellings = vec![n.to_string()];
+            // An integral float on a `long` stays as sent in `_source`, so
+            // its side-car text is the float form (`42.0`). Exact in f64
+            // only below 2^53.
+            if n.unsigned_abs() < (1u64 << 53) {
+                if let Some(float) = serde_json::Number::from_f64(n as f64) {
+                    spellings.push(float.to_string());
+                }
+            }
+            spelled(spellings)
+        }
+        FieldType::Double => {
+            let x = text.parse::<f64>().ok().filter(|x| x.is_finite())?;
+            let float = serde_json::Number::from_f64(x)?.to_string();
+            let mut spellings = vec![float];
+            if x.fract() == 0.0 && x.abs() < 9.0e15 {
+                spellings.push((x as i64).to_string());
+            }
+            spelled(spellings)
+        }
+        // A boolean keeps the exact `term`: in the memtable a
+        // `constant_score` over `match` on a boolean field matches nothing
+        // (a separate defect), so the spelled form would change hits at
+        // `_flush`.
+        FieldType::Boolean => match text {
+            "true" | "false" => Some(QueryNode::Term {
+                field: path.to_string(),
+                value: Value::Bool(text == "true"),
+                boost,
+            }),
+            _ => None,
+        },
+        FieldType::Ip => {
+            let ip = |s: &str| s.parse::<std::net::IpAddr>().ok();
+            let exact = |ok: bool| {
+                ok.then(|| QueryNode::Term {
+                    field: path.to_string(),
+                    value: Value::String(text.to_string()),
+                    boost,
+                })
+            };
+            match text.split_once('/') {
+                Some((addr, bits)) => exact(match (ip(addr), bits.parse::<u8>()) {
+                    (Some(std::net::IpAddr::V4(_)), Ok(b)) => b <= 32,
+                    (Some(std::net::IpAddr::V6(_)), Ok(b)) => b <= 128,
+                    _ => false,
+                }),
+                None => match ip(text)? {
+                    std::net::IpAddr::V4(v4) => spelled(vec![v4.to_string()]),
+                    std::net::IpAddr::V6(_) => exact(true),
+                },
+            }
+        }
+        FieldType::Date => {
+            if text.starts_with("now") || text.contains("||") {
+                return None;
+            }
+            let format = f
+                .options
+                .date_format
+                .as_deref()
+                .unwrap_or(DEFAULT_DATE_FORMAT);
+            let formats = xerj_query::dates::compile_formats_cached(format).ok()?;
+            // The bounds resolve here, as `parse_range` resolves a parsed
+            // `range`: every comparator (memtable, doc values, stored scan)
+            // reads the resolved instants, and `lte` rounds up. A value no
+            // format parses skips the field (lenient).
+            let bound = |round_up: bool| match xerj_query::dates::resolve_date_bound_str(
+                text,
+                round_up,
+                Some(&formats),
+            ) {
+                Ok(Some(iso)) => Some(Value::String(iso)),
+                _ => None,
+            };
+            // ES scores the range as a constant (its boost). The
+            // `constant_score` form is also what `DateDocs` projects onto
+            // the segment's doc values (#3492).
+            Some(QueryNode::Constant {
+                score: boost.unwrap_or(1.0),
+                query: Box::new(QueryNode::Range {
+                    field: path.to_string(),
+                    gte: Some(bound(false)?),
+                    gt: None,
+                    lte: Some(bound(true)?),
+                    lt: None,
+                    boost: None,
+                    lenient: false,
+                }),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// The typed leaves that a field list with patterns adds for the numeric,
+/// boolean, date and ip fields its patterns reach (#3463). There is one leaf
+/// per field the text parses for. A field named outright in `specs` keeps its
+/// existing route and is not added twice. A field reached by two patterns gets
+/// the product of their boosts, as in [`expand_field_specs`]. The clause boost
+/// multiplies in the same way as in the keyword split.
+fn lenient_typed_pattern_leaves(
+    specs: &[String],
+    text: &str,
+    clause_boost: Option<f32>,
+    schema: &Schema,
+) -> Vec<QueryNode> {
+    let named: Vec<&str> = specs
+        .iter()
+        .map(|s| parse_field_boost(s).0)
+        .filter(|n| !n.contains('*'))
+        .collect();
+    let paths = pattern_field_paths(schema);
+    let mut hits: Vec<(&str, &FieldConfig, f32)> = Vec::new();
+    for spec in specs {
+        let (pattern, boost) = parse_field_boost(spec);
+        if !pattern.contains('*') {
+            continue;
+        }
+        for (path, f) in &paths {
+            let typed = matches!(
+                f.field_type,
+                FieldType::Long
+                    | FieldType::Double
+                    | FieldType::Boolean
+                    | FieldType::Date
+                    | FieldType::Ip
+            );
+            if !typed
+                || !(f.options.indexed || f.options.doc_values)
+                || f.name.starts_with('_')
+                || named.contains(&path.as_str())
+                || !crate::engine::glob_match(pattern, path)
+            {
+                continue;
+            }
+            match hits.iter_mut().find(|(p, _, _)| *p == path.as_str()) {
+                Some((_, _, b)) => *b *= boost,
+                None => hits.push((path.as_str(), *f, boost)),
+            }
+        }
+    }
+    hits.into_iter()
+        .filter_map(|(path, f, fboost)| {
+            let boost = if (fboost - 1.0).abs() < f32::EPSILON {
+                clause_boost
+            } else {
+                Some(fboost * clause_boost.unwrap_or(1.0))
+            };
+            lenient_typed_leaf(path, f, text, boost)
+        })
+        .collect()
+}
+
+/// Combine the text/keyword clause of a pattern with its typed leaves (#3463),
+/// the same way the keyword split combines its two halves. The best-field
+/// types (`best_fields`, the phrase types, and the per-term `query_string`
+/// form) get a `dis_max`. `most_fields` and `cross_fields` get a `should`.
+fn join_pattern_clauses(
+    base: Option<QueryNode>,
+    typed: Vec<QueryNode>,
+    match_type: xerj_query::ast::MultiMatchType,
+) -> Option<QueryNode> {
+    use xerj_query::ast::MultiMatchType;
+    let mut queries: Vec<QueryNode> = base.into_iter().chain(typed).collect();
+    match queries.len() {
+        0 => None,
+        1 => queries.pop(),
+        _ if matches!(
+            match_type,
+            MultiMatchType::MostFields | MultiMatchType::CrossFields
+        ) =>
+        {
+            Some(QueryNode::Bool {
+                must: Vec::new(),
+                should: queries,
+                must_not: Vec::new(),
+                filter: Vec::new(),
+                minimum_should_match: Some(MinShouldMatch::Fixed(1)),
+            })
+        }
+        _ => Some(QueryNode::DisMax {
+            queries,
+            tie_breaker: 0.0,
+        }),
+    }
+}
+
+/// #3413: a full-text clause whose field is a pattern, rewritten onto the
+/// concrete fields the pattern names, or `None` to leave the clause alone.
+///
+/// - `multi_match` with `"*"` / `"title*"` in `fields` (the native `q`
+///   parameter sends `["*"]`) keeps its type and parameters over the expanded
+///   list. Before this, no projection resolved a pattern: `["*"]` was
+///   dropped as unmapped, the query fell to the stored-doc scan, and it
+///   matched nothing.
+/// - `match` / `match_phrase` on a pattern (what an unqualified `query_string`
+///   term lowers to) becomes a `best_fields` `multi_match` over the expanded
+///   fields, the per-term `dis_max` ES builds for `query_string`
+///   (`QueryStringQueryParser`, type `best_fields`, tie_breaker 0). Before
+///   this the clause was answered by the stored-doc scan, which scores one
+///   point per matched clause, so a field-less `query_string` ranked by match
+///   count instead of BM25. A `match` with `minimum_should_match` has no
+///   `multi_match` form and is left alone.
+///
+/// #3463: numeric, boolean, date and ip fields that the pattern reaches get
+/// one exact typed leaf each when the text parses for the type, and are
+/// skipped without an error when it does not (ES lenient). The leaves join the
+/// text clause as a `dis_max` or a `should` ([`join_pattern_clauses`]).
+/// `q: "42"` now hits a `long` 42 and `q: "10.0.0.1"` hits an ip field. Before
+/// this, a date- or ip-shaped `match` leaf was left on the stored-doc scan,
+/// and a `multi_match` never reached those fields.
+fn expand_field_pattern_clause(q: &QueryNode, schema: &Schema) -> Option<QueryNode> {
+    use xerj_query::ast::{BoolOperator, MultiMatchType};
+    let multi = |fields: Vec<String>,
+                 query: &str,
+                 match_type: MultiMatchType,
+                 operator: Option<BoolOperator>,
+                 analyzer: &Option<String>,
+                 boost: Option<f32>,
+                 slop: u32,
+                 lenient: bool| QueryNode::MultiMatch {
+        fields,
+        query: query.to_string(),
+        match_type,
+        operator,
+        analyzer: analyzer.clone(),
+        boost,
+        slop,
+        max_expansions: 50,
+        lenient,
+    };
+    match q {
+        QueryNode::MultiMatch {
+            fields,
+            query,
+            match_type,
+            boost,
+            ..
+        } if fields.iter().any(|s| parse_field_boost(s).0.contains('*')) => {
+            let typed = lenient_typed_pattern_leaves(fields, query, *boost, schema);
+            let base = expand_field_specs(fields, schema).map(|expanded| {
+                let mut out = q.clone();
+                if let QueryNode::MultiMatch { fields, .. } = &mut out {
+                    *fields = expanded;
+                }
+                out
+            });
+            join_pattern_clauses(base, typed, *match_type)
+        }
+        QueryNode::Match {
+            field,
+            query,
+            operator,
+            analyzer,
+            boost,
+            minimum_should_match: None,
+            lenient,
+        } if field.contains('*') => {
+            let typed =
+                lenient_typed_pattern_leaves(std::slice::from_ref(field), query, *boost, schema);
+            let base =
+                expand_field_specs(std::slice::from_ref(field), schema).map(|mut targets| {
+                    if targets.len() == 1 {
+                        if let Some(field) = targets.pop() {
+                            return QueryNode::Match {
+                                field,
+                                query: query.clone(),
+                                operator: *operator,
+                                analyzer: analyzer.clone(),
+                                boost: *boost,
+                                minimum_should_match: None,
+                                lenient: *lenient,
+                            };
+                        }
+                    }
+                    let operator =
+                        matches!(operator, BoolOperator::And).then_some(BoolOperator::And);
+                    multi(
+                        targets,
+                        query,
+                        MultiMatchType::BestFields,
+                        operator,
+                        analyzer,
+                        *boost,
+                        0,
+                        *lenient,
+                    )
+                });
+            join_pattern_clauses(base, typed, MultiMatchType::BestFields)
+        }
+        QueryNode::MatchPhrase {
+            field,
+            query,
+            slop,
+            analyzer,
+            boost,
+            lenient,
+        } if field.contains('*') => {
+            let typed =
+                lenient_typed_pattern_leaves(std::slice::from_ref(field), query, *boost, schema);
+            let base =
+                expand_field_specs(std::slice::from_ref(field), schema).map(|mut targets| {
+                    if targets.len() == 1 {
+                        if let Some(field) = targets.pop() {
+                            return QueryNode::MatchPhrase {
+                                field,
+                                query: query.clone(),
+                                slop: *slop,
+                                analyzer: analyzer.clone(),
+                                boost: *boost,
+                                lenient: *lenient,
+                            };
+                        }
+                    }
+                    multi(
+                        targets,
+                        query,
+                        MultiMatchType::Phrase,
+                        None,
+                        analyzer,
+                        *boost,
+                        *slop,
+                        *lenient,
+                    )
+                });
+            join_pattern_clauses(base, typed, MultiMatchType::Phrase)
+        }
+        // The opaque node (a string the parser could not lower) with
+        // `default_field: "*"` means what no `default_field` means, and only
+        // the field-less form has an FTS projection.
+        QueryNode::QueryString {
+            query,
+            default_field: Some(f),
+            default_operator,
+            boost,
+        } if f == "*" => Some(QueryNode::QueryString {
+            query: query.clone(),
+            default_field: None,
+            default_operator: *default_operator,
+            boost: *boost,
+        }),
+        _ => None,
+    }
+}
+
+/// The keyword half of query resolution: keyword `match`/`multi_match`
+/// become whole-value `Term`s ([`rewrite_keyword_full_text_to_term`]), then
+/// every value compared against a normalized keyword field is normalized
+/// ([`normalize_keyword_query_values`], #3513).
+fn resolve_keyword_query(q: &QueryNode, schema: &Schema) -> QueryNode {
+    let mut resolved = rewrite_keyword_full_text_to_term(q, schema);
+    let normalizers = xerj_common::normalizer::KeywordNormalizers::from_schema(schema);
+    if !normalizers.is_empty() {
+        normalize_keyword_query_values(&mut resolved, &normalizers);
+    }
+    resolved
+}
+
+/// #3513: ES normalizes the value of a `term`, `terms`, `prefix`, `wildcard`,
+/// `fuzzy` and `range` (and of `match`, which is a `term` here by now) on a
+/// keyword field with a normalizer, so `term tag: "FRUIT"` finds the
+/// normalized term `fruit`. Every structure such a query can be answered from
+/// holds normalized values (FTS terms, doc-values columns, memtable cells), and
+/// the `_source` matcher normalizes the document side
+/// ([`doc_matches_query_typed`]), so normalizing the query once here makes all
+/// of them agree. `regexp` is left as written, as ES leaves it. A field with
+/// no normalizer is untouched.
+fn normalize_keyword_query_values(
+    q: &mut QueryNode,
+    normalizers: &xerj_common::normalizer::KeywordNormalizers,
+) {
+    fn norm_value(n: &xerj_common::normalizer::KeywordNormalizer, v: &mut Value) {
+        if let Value::String(s) = v {
+            *s = n.normalize(s);
+        }
+    }
+    match q {
+        QueryNode::Term { field, value, .. } => {
+            if let Some(n) = normalizers.get(field) {
+                norm_value(n, value);
+            }
+        }
+        QueryNode::Terms { field, values, .. } => {
+            if let Some(n) = normalizers.get(field) {
+                values.iter_mut().for_each(|v| norm_value(n, v));
+            }
+        }
+        QueryNode::Prefix { field, value, .. }
+        | QueryNode::Wildcard { field, value, .. }
+        | QueryNode::Fuzzy { field, value, .. } => {
+            if let Some(n) = normalizers.get(field) {
+                *value = n.normalize(value);
+            }
+        }
+        QueryNode::Range {
+            field,
+            gte,
+            gt,
+            lte,
+            lt,
+            ..
+        } => {
+            if let Some(n) = normalizers.get(field) {
+                for bound in [gte, gt, lte, lt].into_iter().flatten() {
+                    norm_value(n, bound);
+                }
+            }
+        }
+        QueryNode::Bool {
+            must,
+            should,
+            must_not,
+            filter,
+            ..
+        } => {
+            for c in must
+                .iter_mut()
+                .chain(should.iter_mut())
+                .chain(must_not.iter_mut())
+                .chain(filter.iter_mut())
+            {
+                normalize_keyword_query_values(c, normalizers);
+            }
+        }
+        QueryNode::Constant { query, .. }
+        | QueryNode::Boosted { query, .. }
+        | QueryNode::Nested { query, .. }
+        | QueryNode::Named { query, .. } => normalize_keyword_query_values(query, normalizers),
+        QueryNode::Pinned { organic, .. } => normalize_keyword_query_values(organic, normalizers),
+        QueryNode::FunctionScore {
+            query, functions, ..
+        } => {
+            normalize_keyword_query_values(query, normalizers);
+            for f in functions.iter_mut() {
+                if let Some(filter) = f.filter.as_mut() {
+                    normalize_keyword_query_values(filter, normalizers);
+                }
+            }
+        }
+        QueryNode::Boosting {
+            positive, negative, ..
+        } => {
+            normalize_keyword_query_values(positive, normalizers);
+            normalize_keyword_query_values(negative, normalizers);
+        }
+        QueryNode::DisMax { queries, .. } => {
+            for c in queries.iter_mut() {
+                normalize_keyword_query_values(c, normalizers);
+            }
+        }
+        QueryNode::Hybrid { queries, .. } => {
+            for wq in queries.iter_mut() {
+                normalize_keyword_query_values(&mut wq.query, normalizers);
+            }
+        }
+        QueryNode::Knn { filter, .. } | QueryNode::SemanticSearch { filter, .. } => {
+            if let Some(f) = filter.as_mut() {
+                normalize_keyword_query_values(f, normalizers);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// #354: `match`/`multi_match` on a `keyword` field must take the query text
@@ -47608,11 +55892,37 @@ mod lexically_typeless_lowering_tests {
 /// over the remaining text fields. Same traversal coverage as
 /// `rewrite_query_aliases`, and applied after it so field names are canonical.
 fn rewrite_keyword_full_text_to_term(q: &QueryNode, schema: &Schema) -> QueryNode {
+    // #3413: resolve `*` / `title*` field patterns against the mapping first,
+    // so the keyword split below and every path after it see concrete names.
+    // The expanded clause names no pattern, so this recursion runs once.
+    if let Some(expanded) = expand_field_pattern_clause(q, schema) {
+        return rewrite_keyword_full_text_to_term(&expanded, schema);
+    }
     fn is_keyword(schema: &Schema, field: &str) -> bool {
+        // #3464: an object leaf (`meta.tag`) by its dotted path, too. Its
+        // side-car holds whole values, so the memtable must also compare it
+        // whole, or a hit would change at `_flush`.
+        // A keyword multi-field (`title.raw` under a `text` title, or the
+        // dynamic `.keyword`) is not analysed either: ES runs `match` on it as
+        // a whole-value term. Without this arm the memtable answered 0 for an
+        // exact value and segments tokenised it, so `match title.raw: "World"`
+        // hit "Hello World" after `_flush`.
         schema
             .fields
             .iter()
             .any(|f| f.name == field && matches!(f.field_type, FieldType::Keyword))
+            || (field.contains('.')
+                && pattern_field_paths(schema).iter().any(|(path, f)| {
+                    (path == field && matches!(f.field_type, FieldType::Keyword))
+                        || field
+                            .strip_prefix(path.as_str())
+                            .and_then(|rest| rest.strip_prefix('.'))
+                            .is_some_and(|sub| {
+                                f.fields.iter().any(|m| {
+                                    m.name == sub && matches!(m.field_type, FieldType::Keyword)
+                                })
+                            })
+                }))
     }
     match q {
         QueryNode::Match {
@@ -49015,6 +57325,110 @@ const DYNAMIC_MAPPING_DEPTH_LIMIT: usize = 20;
 /// attempting to reconcile a heterogeneous shape across array entries --
 /// no behavior change for arrays beyond what recursing into their inferred
 /// Object element already implies.
+/// #3513: the field a `dynamic_templates` list maps a NEW top-level string
+/// field to, when the first template that matches it maps it to a `keyword`
+/// with a `normalizer`. `None` otherwise, and the field keeps the dynamic
+/// mapping it always had.
+///
+/// This build applies dynamic templates for exactly this case. A template
+/// that maps a field any other way is still not applied (as before), so the
+/// first-match rule is kept by stopping at the first template that matches,
+/// whatever it maps to. Matching follows the ES template conditions for a
+/// root field: `match_mapping_type` (`string`, `date`, `*`, or a list),
+/// `match`/`unmatch` and `path_match`/`path_unmatch` (globs, or regexes with
+/// `match_pattern: regex`). Templates that use `runtime` are skipped.
+fn normalized_keyword_from_dynamic_templates(
+    templates: &[Value],
+    key: &str,
+    val: &Value,
+    detected: FieldType,
+    analysis: Option<&Value>,
+) -> Option<FieldConfig> {
+    let is_string = match val {
+        Value::String(_) => true,
+        Value::Array(arr) => arr
+            .iter()
+            .find(|v| !v.is_null())
+            .is_some_and(Value::is_string),
+        _ => false,
+    };
+    if !is_string {
+        return None;
+    }
+    let mapping_type = match detected {
+        FieldType::Date => "date",
+        FieldType::Text | FieldType::Keyword => "string",
+        _ => return None,
+    };
+    fn list(v: Option<&Value>) -> Option<Vec<&str>> {
+        match v {
+            None => None,
+            Some(Value::String(s)) => Some(vec![s.as_str()]),
+            Some(Value::Array(a)) => Some(a.iter().filter_map(Value::as_str).collect()),
+            Some(_) => Some(Vec::new()),
+        }
+    }
+    for entry in templates {
+        let Some((_, spec)) = entry.as_object().and_then(|o| o.iter().next()) else {
+            continue;
+        };
+        let Some(mapping) = spec.get("mapping") else {
+            continue;
+        };
+        let regex = spec.get("match_pattern").and_then(Value::as_str) == Some("regex");
+        let matches_any = |patterns: &[&str]| {
+            patterns.iter().any(|p| {
+                if regex {
+                    Regex::new(p).is_ok_and(|r| r.is_match(key))
+                } else {
+                    wildcard_match(key, p)
+                }
+            })
+        };
+        if let Some(types) = list(spec.get("match_mapping_type")) {
+            if !types.iter().any(|t| *t == "*" || *t == mapping_type) {
+                continue;
+            }
+        }
+        let mut excluded = false;
+        for (positive, negative) in [("match", "unmatch"), ("path_match", "path_unmatch")] {
+            if let Some(p) = list(spec.get(positive)) {
+                if !matches_any(&p) {
+                    excluded = true;
+                }
+            }
+            if let Some(p) = list(spec.get(negative)) {
+                if matches_any(&p) {
+                    excluded = true;
+                }
+            }
+        }
+        if excluded {
+            continue;
+        }
+        // First matching template wins.
+        if mapping.get("type").and_then(Value::as_str) != Some("keyword") {
+            return None;
+        }
+        let name = mapping.get("normalizer").and_then(Value::as_str)?;
+        let normalizer =
+            xerj_common::normalizer::KeywordNormalizer::resolve(name, analysis).ok()?;
+        let mut fc = FieldConfig::new(key, FieldType::Keyword);
+        fc.options.normalizer = Some(normalizer);
+        if let Some(n) = mapping.get("ignore_above").and_then(Value::as_u64) {
+            fc.options.ignore_above = u32::try_from(n).ok();
+        }
+        if let Some(dv) = mapping.get("doc_values").and_then(Value::as_bool) {
+            fc.options.doc_values = dv;
+        }
+        if let Some(indexed) = mapping.get("index").and_then(Value::as_bool) {
+            fc.options.indexed = indexed;
+        }
+        return Some(fc);
+    }
+    None
+}
+
 fn dynamic_field_config(key: &str, val: &Value, date_detection: bool) -> FieldConfig {
     dynamic_field_config_at_depth(key, val, date_detection, 1)
 }
@@ -49457,6 +57871,7 @@ fn mem_bool_preds(q: &QueryNode) -> Option<Vec<crate::memtable::MemBoolPred>> {
                 preds.push(MemBoolPred::Term {
                     field: field.clone(),
                     value: val_str,
+                    num: value.as_f64(),
                 });
             }
             QueryNode::Terms { field, values, .. } => {
@@ -49482,6 +57897,7 @@ fn mem_bool_preds(q: &QueryNode) -> Option<Vec<crate::memtable::MemBoolPred>> {
                 preds.push(MemBoolPred::Terms {
                     field: field.clone(),
                     values: lowered,
+                    nums: values.iter().filter_map(Value::as_f64).collect(),
                 });
             }
             QueryNode::Range {
@@ -49533,6 +57949,18 @@ fn try_doc_values_query(
     limit: usize,
 ) -> Option<(Vec<(String, usize)>, u64)> {
     match q {
+        // A JSON-number needle must match by value, which the keyword-column
+        // walks below cannot do (they compare the needle's string form with
+        // the document's own spelling, so `10` missed a stored `10.0`). The
+        // fused walk carries the typed needle; it has the same array, dotted
+        // path and analyzed-text bailouts.
+        QueryNode::Term {
+            value: Value::Number(_),
+            ..
+        } => mem.doc_values_bool_query(&mem_bool_preds(q)?, limit),
+        QueryNode::Terms { values, .. } if values.iter().any(Value::is_number) => {
+            mem.doc_values_bool_query(&mem_bool_preds(q)?, limit)
+        }
         QueryNode::Term { field, value, .. } => {
             // Skip if the value is complex or the field uses CIDR notation.
             let val_str = match value {
@@ -49743,6 +58171,780 @@ fn dis_max_mem_fts_subs(q: &QueryNode) -> Option<(Vec<(&str, &str, f32)>, f32)> 
             .collect::<Option<Vec<_>>>()
             .map(|subs| (subs, *tie_breaker)),
         _ => None,
+    }
+}
+
+/// The per-field `(field, query, boost)` subs and the combine `tie_breaker`
+/// of a field-centric `multi_match` the memtable BM25 path can score the way
+/// the segment projection does (#3329).
+///
+/// `query_node_to_fts_projected` lowers `best_fields` / `most_fields` /
+/// `cross_fields` to one clause per field — the per-token BM25 sum, times the
+/// field's `^boost` — and combines them with `dis_max` (tie 0.0) for
+/// `best_fields` and a summing `bool.should` for the other two, under the
+/// outer `boost`. Each field clause is exactly what the memtable scores for a
+/// standalone single-field `match`, so the combination is
+/// `max + tie × (Σ − max)` with tie 0.0 (max) or 1.0 (sum), and the outer
+/// boost folds into every sub because both combines are linear.
+///
+/// Without this every buffered `multi_match` hit took the stored-doc scan,
+/// whose scorer gives 1.0 per matched field, so the ranking changed at
+/// `_flush` (BEIR scifact nDCG@10 0.19 unflushed vs 0.62 flushed).
+///
+/// Declines (`None`, keeping the doc-scan route) wherever the segment
+/// projection would take a different path or the memtable could not
+/// reproduce it: phrase types, a per-query `analyzer`, multi-token
+/// `operator: and`, a query that analyses to no token, a wildcard field, or
+/// any field that is not an analysed, indexed `text` field of the mapping
+/// (keyword fields are already split out by
+/// `rewrite_keyword_full_text_to_term`; unmapped and dotted sub-field names
+/// keep their existing routing).
+fn multi_match_mem_fts_subs<'a>(
+    q: &'a QueryNode,
+    schema: &Schema,
+    text_fields: &'a [String],
+    analyzer: Option<&AnalyzerPipeline>,
+) -> Option<(Vec<(&'a str, &'a str, f32)>, f32)> {
+    use xerj_query::ast::{BoolOperator, MultiMatchType};
+    let QueryNode::MultiMatch {
+        fields,
+        query,
+        match_type,
+        operator,
+        analyzer: None,
+        boost,
+        ..
+    } = q
+    else {
+        return None;
+    };
+    let tie = match match_type {
+        MultiMatchType::BestFields => 0.0,
+        MultiMatchType::MostFields | MultiMatchType::CrossFields => 1.0,
+        MultiMatchType::Phrase | MultiMatchType::PhrasePrefix => return None,
+    };
+    let tokens = analyzer?.analyze(query).len();
+    if tokens == 0 || (matches!(operator, Some(BoolOperator::And)) && tokens > 1) {
+        return None;
+    }
+    let outer = boost.unwrap_or(1.0);
+    let specs: Vec<(&'a str, f32)> = if fields.is_empty() {
+        text_fields.iter().map(|f| (f.as_str(), 1.0)).collect()
+    } else {
+        fields.iter().map(|s| parse_field_boost(s)).collect()
+    };
+    if specs.is_empty()
+        || !specs
+            .iter()
+            .all(|(f, _)| mem_fts_scorable_text_field(schema, f))
+    {
+        return None;
+    }
+    Some((
+        specs
+            .into_iter()
+            .map(|(f, fb)| (f, query.as_str(), fb * outer))
+            .collect(),
+        tie,
+    ))
+}
+
+/// `true` when the memtable BM25 path scores `name` exactly as the segment
+/// does: an analysed, indexed `text` field of the mapping, named outright (no
+/// wildcard).
+fn mem_fts_scorable_text_field(schema: &Schema, name: &str) -> bool {
+    !name.contains('*')
+        && schema.fields.iter().any(|f| {
+            f.name == name
+                && matches!(f.field_type, FieldType::Text)
+                && f.options.indexed
+                && f.options.analyzed
+        })
+}
+
+/// Per-field phrase subs for the memtable BM25 path (#3329): each
+/// `(field, query, boost)` plus the single-field clause whose stored-doc
+/// match is that sub's membership gate.
+type MemPhraseSubs<'a> = Vec<((&'a str, &'a str, f32), QueryNode)>;
+
+/// The phrase shapes the segment projection lowers to positional
+/// `FtsQuery::Phrase` clauses (#3329): `match_phrase` with slop 0, and
+/// `multi_match` `type: phrase` (any slop, one clause per field, combined by
+/// `dis_max` with tie 0.0). `execute_phrase` scores a matching doc as the sum
+/// of its phrase terms' BM25 on that field — the same number a single-field
+/// `match` of the phrase text gives that doc — so the memtable scores each
+/// field through the `match` path and keeps only the docs the stored-doc
+/// phrase predicate admits (the predicate the doc-scan already used, so the
+/// hit set is unchanged).
+///
+/// Same declines as the segment projection plus the memtable's own:
+/// `phrase_prefix`, a per-query `analyzer`, sloppy `match_phrase`, a query
+/// with no analysed token, and any field that is not an analysed, indexed
+/// `text` field.
+fn phrase_mem_fts_subs<'a>(
+    q: &'a QueryNode,
+    schema: &Schema,
+    text_fields: &'a [String],
+    analyzer: Option<&AnalyzerPipeline>,
+) -> Option<MemPhraseSubs<'a>> {
+    match q {
+        QueryNode::MatchPhrase {
+            field,
+            query,
+            slop: 0,
+            analyzer: None,
+            boost,
+            ..
+        } => {
+            if !mem_fts_scorable_text_field(schema, field) || analyzer?.analyze(query).is_empty() {
+                return None;
+            }
+            Some(vec![(
+                (field.as_str(), query.as_str(), boost.unwrap_or(1.0)),
+                q.clone(),
+            )])
+        }
+        QueryNode::MultiMatch {
+            fields,
+            query,
+            match_type: xerj_query::ast::MultiMatchType::Phrase,
+            analyzer: None,
+            boost,
+            ..
+        } => {
+            if analyzer?.analyze(query).is_empty() {
+                return None;
+            }
+            let specs: Vec<&'a str> = if fields.is_empty() {
+                text_fields.iter().map(String::as_str).collect()
+            } else {
+                fields.iter().map(String::as_str).collect()
+            };
+            if specs.is_empty()
+                || !specs
+                    .iter()
+                    .all(|s| mem_fts_scorable_text_field(schema, parse_field_boost(s).0))
+            {
+                return None;
+            }
+            let outer = boost.unwrap_or(1.0);
+            Some(
+                specs
+                    .into_iter()
+                    .map(|spec| {
+                        let (field, fb) = parse_field_boost(spec);
+                        let mut gate = q.clone();
+                        if let QueryNode::MultiMatch { fields, .. } = &mut gate {
+                            *fields = vec![spec.to_string()];
+                        }
+                        ((field, query.as_str(), fb * outer), gate)
+                    })
+                    .collect(),
+            )
+        }
+        _ => None,
+    }
+}
+
+/// How the memtable BM25 path scores the lone `must` clause of a filtered
+/// `bool` (#2403, #3329).
+enum MemFtsMust<'a> {
+    /// A single-field `match`: `(field, query)`, boost via
+    /// `collect_field_boosts`.
+    Match(&'a str, &'a str),
+    /// A field-centric `multi_match`: per-field subs and the combine tie.
+    MultiMatch(Vec<(&'a str, &'a str, f32)>, f32),
+}
+
+impl MemFtsMust<'_> {
+    /// The query text the memtable scores, for its share of the index-wide
+    /// collection statistics.
+    fn text(&self) -> Option<&str> {
+        match self {
+            MemFtsMust::Match(_, text) => Some(text),
+            MemFtsMust::MultiMatch(subs, _) => subs.first().map(|s| s.1),
+        }
+    }
+}
+
+/// The lone `must` match's `(field, query)` and the non-scoring gate of a
+/// `bool{must:[match], filter:[..], must_not:[..]}` whose `must` clause would
+/// take the standalone-`Match` memtable FTS arm on its own (#2403): same
+/// carve-outs as that arm (`is_doc_scan_query` and `extract_query_text`), no
+/// per-query `analyzer`, no `should`, no `minimum_should_match`, and at least
+/// one `filter` or `must_not` clause (a lone `must` is already erased by
+/// `unwrap_single_clause_bool`). The gate is a `bool` holding only the
+/// `filter` and `must_not` clauses, evaluated per hit by the stored-doc
+/// matcher, so membership stays what the doc-scan route enforced. Any other
+/// shape answers `None` and keeps its existing route.
+///
+/// #3329: a `multi_match` `must` clause qualifies on the same terms as a
+/// standalone one (`multi_match_mem_fts_subs`).
+fn bool_filter_mem_fts_must<'a>(
+    q: &'a QueryNode,
+    schema: &Schema,
+    text_fields: &'a [String],
+    analyzer: Option<&AnalyzerPipeline>,
+) -> Option<(MemFtsMust<'a>, &'a QueryNode, QueryNode)> {
+    let QueryNode::Bool {
+        must,
+        should,
+        must_not,
+        filter,
+        minimum_should_match: None,
+    } = q
+    else {
+        return None;
+    };
+    if must.len() != 1 || !should.is_empty() || (filter.is_empty() && must_not.is_empty()) {
+        return None;
+    }
+    let clause = &must[0];
+    // A per-query `analyzer` declines: the memtable FTS path tokenizes with
+    // the index default, while the stored-doc matcher and the segment
+    // projection honour it, so taking this arm would change the hit set at
+    // flush.
+    let plan = match clause {
+        QueryNode::Match {
+            field,
+            query,
+            analyzer: None,
+            ..
+        } => {
+            if is_doc_scan_query(clause) || extract_query_text(clause).is_none() {
+                return None;
+            }
+            MemFtsMust::Match(field.as_str(), query.as_str())
+        }
+        QueryNode::MultiMatch { .. } => {
+            let (subs, tie) = multi_match_mem_fts_subs(clause, schema, text_fields, analyzer)?;
+            MemFtsMust::MultiMatch(subs, tie)
+        }
+        _ => return None,
+    };
+    let gate = QueryNode::Bool {
+        must: Vec::new(),
+        should: Vec::new(),
+        must_not: must_not.clone(),
+        filter: filter.clone(),
+        minimum_should_match: None,
+    };
+    Some((plan, clause, gate))
+}
+
+/// What a memtable `match` leaf requires of the query tokens a document
+/// matched (#3349). The segment projection lowers `match` to a per-token
+/// `bool`: `should` (any token), `must` (`operator: and`), or `should` with a
+/// `minimum_should_match`, and scores every one of them as the sum of the
+/// matching tokens' BM25.
+#[derive(Clone, Copy)]
+enum MemTokenNeed {
+    /// At least one token.
+    Any,
+    /// Every token occurrence (`operator: and`).
+    All,
+    /// At least this many token occurrences (`minimum_should_match`).
+    AtLeast(u32),
+}
+
+/// A query tree the memtable can score the way the segment's `FtsQuery`
+/// executor scores its projection (#3349): every scoring leaf goes through
+/// the memtable BM25 path a standalone `match` takes, and the combinators
+/// mirror `FtsSearcher::execute_bool` / `execute_dis_max` /
+/// `ConstantScore`. Built by [`mem_score_plan`]; executed by
+/// [`exec_mem_score_plan`].
+enum MemScorePlan<'a> {
+    /// One field's `match` (also a `query_string` with a text
+    /// `default_field`): per-token BM25 sum times `boost`, kept when the
+    /// matched-token count meets `need`.
+    Text {
+        field: &'a str,
+        query: &'a str,
+        boost: f32,
+        need: MemTokenNeed,
+    },
+    /// A positional phrase on one field: scored like a `match` of the phrase
+    /// text (what `execute_phrase` sums for a matching doc), kept only when
+    /// the stored-doc phrase predicate admits the doc (#3329).
+    Phrase {
+        field: &'a str,
+        query: &'a str,
+        boost: f32,
+        gate: QueryNode,
+    },
+    /// `max + tie × (Σ − max)` over the subs, times `boost`.
+    DisMax {
+        subs: Vec<MemScorePlan<'a>>,
+        tie: f32,
+        boost: f32,
+    },
+    /// `execute_bool`: required `must` clauses intersect, `should` clauses
+    /// count towards `min_should`, the score is the sum of the matching
+    /// scoring clauses. `filter` / `must_not` are non-scoring, so they are a
+    /// stored-doc `gate` applied to the combined hits, the way the #2403 arm
+    /// and the segment's residual gate apply them.
+    Bool {
+        must: Vec<MemScorePlan<'a>>,
+        should: Vec<MemScorePlan<'a>>,
+        min_should: u32,
+        gate: Option<QueryNode>,
+    },
+    /// `constant_score`: the inner query's hit set, every hit scoring
+    /// `score`.
+    Constant {
+        inner: Box<MemScorePlan<'a>>,
+        score: f32,
+    },
+}
+
+impl MemScorePlan<'_> {
+    /// Every query text a leaf scores, for the memtable's share of the
+    /// index-wide collection statistics (#188).
+    fn collect_texts<'s>(&'s self, out: &mut Vec<&'s str>) {
+        match self {
+            MemScorePlan::Text { query, .. } | MemScorePlan::Phrase { query, .. } => {
+                if !out.contains(query) {
+                    out.push(query);
+                }
+            }
+            MemScorePlan::DisMax { subs, .. } => subs.iter().for_each(|s| s.collect_texts(out)),
+            MemScorePlan::Bool { must, should, .. } => must
+                .iter()
+                .chain(should.iter())
+                .for_each(|s| s.collect_texts(out)),
+            MemScorePlan::Constant { inner, .. } => inner.collect_texts(out),
+        }
+    }
+}
+
+/// The inputs [`mem_score_plan`] reads besides the query.
+struct MemPlanCtx<'a> {
+    schema: &'a Schema,
+    text_fields: &'a [String],
+    exact_fields: &'a HashSet<String>,
+    analyzer: &'a AnalyzerPipeline,
+    /// `false` on an index whose text analyzer is not `standard`: the phrase
+    /// leaf then declines, as the #3329 phrase arm does (#3285).
+    phrase_ok: bool,
+}
+
+/// `true` for a `match` query text the stored-doc scan answers with its
+/// date-equality short-circuit (`is_doc_scan_query`), which a token search
+/// cannot reproduce.
+fn date_shaped_match_text(query: &str) -> bool {
+    crate::aggs::parse_date_ms(&Value::String(query.to_string())).is_some()
+        && query.chars().any(|c| c == '-' || c == '/' || c == 'T')
+}
+
+/// The memtable score plan for a `bool` query tree (#3349), or `None` when
+/// any part of it would score differently from the segment projection
+/// (`query_node_to_fts_projected`) — the query then keeps its stored-doc
+/// scan route.
+///
+/// Only a top-level `bool` or `query_string` is planned: the other bare leaf
+/// shapes already have their own memtable arms (`match`, `dis_max` #834,
+/// `multi_match` and phrases #3329, filtered `bool` #2403). A bare opaque
+/// `query_string` had none: the generic memtable text arm searched every
+/// field, so `default_field: title` matched `body`-only documents until a
+/// flush (#3413). Leaves: single-field text `match`
+/// (any operator or `minimum_should_match`), text `match_phrase` (slop 0),
+/// field-centric and `phrase` `multi_match`, `query_string` with a text
+/// `default_field` or none (every text field, summed);
+/// combinators: `bool`, `dis_max`, `constant_score`.
+/// Declines everything else, notably a keyword `term` (its segment BM25 runs
+/// on keyword postings the memtable does not keep), `boost` wrappers (the
+/// projection declines them too), a per-query `analyzer`, wildcard or
+/// non-text fields, and a `bool` whose `filter` is its only required clause.
+fn mem_score_plan<'a>(q: &'a QueryNode, cx: &MemPlanCtx<'a>) -> Option<MemScorePlan<'a>> {
+    if !matches!(q, QueryNode::Bool { .. } | QueryNode::QueryString { .. }) {
+        return None;
+    }
+    mem_score_plan_node(q, cx)
+}
+
+fn mem_score_plan_node<'a>(q: &'a QueryNode, cx: &MemPlanCtx<'a>) -> Option<MemScorePlan<'a>> {
+    use xerj_query::ast::{BoolOperator, MultiMatchType};
+    match q {
+        QueryNode::Match {
+            field,
+            query,
+            operator,
+            boost,
+            analyzer: None,
+            minimum_should_match,
+            ..
+        } => {
+            if !mem_fts_scorable_text_field(cx.schema, field) || date_shaped_match_text(query) {
+                return None;
+            }
+            let tokens = cx.analyzer.analyze(query).len();
+            if tokens == 0 {
+                return None;
+            }
+            // Same resolution as the projection's `match` arm.
+            let need = if tokens == 1 {
+                MemTokenNeed::Any
+            } else if matches!(operator, BoolOperator::And) {
+                MemTokenNeed::All
+            } else {
+                match minimum_should_match {
+                    None => MemTokenNeed::Any,
+                    Some(MinShouldMatch::Fixed(n)) => MemTokenNeed::AtLeast(*n),
+                    Some(MinShouldMatch::Percentage(pct)) => MemTokenNeed::AtLeast(
+                        ((tokens as f32 * (*pct as f32 / 100.0)).floor() as u32).max(1),
+                    ),
+                    Some(_) => return None,
+                }
+            };
+            Some(MemScorePlan::Text {
+                field,
+                query,
+                boost: boost.unwrap_or(1.0),
+                need,
+            })
+        }
+        QueryNode::QueryString {
+            query,
+            default_field: Some(field),
+            boost,
+            ..
+        } => {
+            if !mem_fts_scorable_text_field(cx.schema, field)
+                || cx.analyzer.analyze(query).is_empty()
+            {
+                return None;
+            }
+            Some(MemScorePlan::Text {
+                field,
+                query,
+                boost: boost.unwrap_or(1.0),
+                need: MemTokenNeed::Any,
+            })
+        }
+        // #3413: the field-less opaque `query_string`. The segment projects it
+        // as one `should` of every (token, text field) term, i.e. the SUM of
+        // the per-field scores, so the memtable sums the same per-field `Text`
+        // leaves (tie 1.0). Same `tokens × fields` cap as the projection,
+        // which declines past it.
+        QueryNode::QueryString {
+            query,
+            default_field: None,
+            boost,
+            ..
+        } => {
+            let tokens = cx.analyzer.analyze(query).len();
+            if tokens == 0
+                || cx.text_fields.is_empty()
+                || tokens.saturating_mul(cx.text_fields.len()) > 4_096
+                || !cx
+                    .text_fields
+                    .iter()
+                    .all(|f| mem_fts_scorable_text_field(cx.schema, f))
+            {
+                return None;
+            }
+            Some(MemScorePlan::DisMax {
+                subs: cx
+                    .text_fields
+                    .iter()
+                    .map(|field| MemScorePlan::Text {
+                        field,
+                        query,
+                        boost: 1.0,
+                        need: MemTokenNeed::Any,
+                    })
+                    .collect(),
+                tie: 1.0,
+                boost: boost.unwrap_or(1.0),
+            })
+        }
+        QueryNode::MatchPhrase {
+            field,
+            query,
+            slop: 0,
+            analyzer: None,
+            boost,
+            ..
+        } => {
+            if !cx.phrase_ok || !mem_fts_scorable_text_field(cx.schema, field) {
+                return None;
+            }
+            let tokens = cx.analyzer.analyze(query).len();
+            if tokens == 0 {
+                return None;
+            }
+            let boost = boost.unwrap_or(1.0);
+            Some(if tokens == 1 {
+                MemScorePlan::Text {
+                    field,
+                    query,
+                    boost,
+                    need: MemTokenNeed::Any,
+                }
+            } else {
+                MemScorePlan::Phrase {
+                    field,
+                    query,
+                    boost,
+                    gate: q.clone(),
+                }
+            })
+        }
+        QueryNode::MultiMatch {
+            fields,
+            query,
+            match_type,
+            operator,
+            analyzer: None,
+            boost,
+            ..
+        } => {
+            let tokens = cx.analyzer.analyze(query).len();
+            if tokens == 0 {
+                return None;
+            }
+            let is_and = matches!(operator, Some(BoolOperator::And)) && tokens > 1;
+            let (tie, phrase) = match match_type {
+                MultiMatchType::BestFields => (0.0, false),
+                MultiMatchType::MostFields => (1.0, false),
+                // The projection declines a multi-token `operator: and`
+                // cross_fields (term-centric, no per-field lowering).
+                MultiMatchType::CrossFields if !is_and => (1.0, false),
+                MultiMatchType::Phrase if cx.phrase_ok => (0.0, true),
+                _ => return None,
+            };
+            // The projection drops unmapped fields; every kept one must be a
+            // text field the memtable scores exactly.
+            let specs: Vec<(&'a str, f32, &'a str)> = if fields.is_empty() {
+                cx.text_fields
+                    .iter()
+                    .map(|f| (f.as_str(), 1.0, f.as_str()))
+                    .collect()
+            } else {
+                fields
+                    .iter()
+                    .map(|s| {
+                        let (f, b) = parse_field_boost(s);
+                        (f, b, s.as_str())
+                    })
+                    .filter(|(f, _, _)| {
+                        multi_match_field_is_mapped(f, cx.text_fields, cx.exact_fields)
+                    })
+                    .collect()
+            };
+            if specs.is_empty()
+                || !specs
+                    .iter()
+                    .all(|(f, _, _)| mem_fts_scorable_text_field(cx.schema, f))
+            {
+                return None;
+            }
+            let subs: Vec<MemScorePlan<'a>> = specs
+                .into_iter()
+                .map(|(field, fb, spec)| {
+                    if phrase && tokens > 1 {
+                        let mut gate = q.clone();
+                        if let QueryNode::MultiMatch { fields, .. } = &mut gate {
+                            *fields = vec![spec.to_string()];
+                        }
+                        MemScorePlan::Phrase {
+                            field,
+                            query,
+                            boost: fb,
+                            gate,
+                        }
+                    } else {
+                        MemScorePlan::Text {
+                            field,
+                            query,
+                            boost: fb,
+                            need: if is_and {
+                                MemTokenNeed::All
+                            } else {
+                                MemTokenNeed::Any
+                            },
+                        }
+                    }
+                })
+                .collect();
+            Some(MemScorePlan::DisMax {
+                subs,
+                tie,
+                boost: boost.unwrap_or(1.0),
+            })
+        }
+        QueryNode::DisMax {
+            queries,
+            tie_breaker,
+        } if !queries.is_empty() => Some(MemScorePlan::DisMax {
+            subs: queries
+                .iter()
+                .map(|sub| mem_score_plan_node(sub, cx))
+                .collect::<Option<Vec<_>>>()?,
+            tie: *tie_breaker,
+            boost: 1.0,
+        }),
+        QueryNode::Constant { score, query } => Some(MemScorePlan::Constant {
+            inner: Box::new(mem_score_plan_node(query, cx)?),
+            score: *score,
+        }),
+        QueryNode::Bool {
+            must,
+            should,
+            must_not,
+            filter,
+            minimum_should_match,
+        } => {
+            // A `filter` as the only required clause makes every filtered
+            // doc a hit, which needs the whole memtable enumerated.
+            if must.is_empty() && !filter.is_empty() {
+                return None;
+            }
+            let msm = match minimum_should_match {
+                None => None,
+                Some(MinShouldMatch::Fixed(n)) => Some(*n),
+                Some(MinShouldMatch::Percentage(pct)) => {
+                    Some(((should.len() as f32 * (*pct as f32 / 100.0)).floor() as u32).max(1))
+                }
+                Some(_) => return None,
+            };
+            let must = must
+                .iter()
+                .map(|sub| mem_score_plan_node(sub, cx))
+                .collect::<Option<Vec<_>>>()?;
+            // A `should` leaf on a field no index maps matches nothing; the
+            // projection skips it (`should_leaf_targets_unmapped_field`).
+            let should = should
+                .iter()
+                .filter(|sub| {
+                    !should_leaf_targets_unmapped_field(sub, cx.text_fields, cx.exact_fields)
+                })
+                .map(|sub| mem_score_plan_node(sub, cx))
+                .collect::<Option<Vec<_>>>()?;
+            if must.is_empty() && should.is_empty() {
+                return None;
+            }
+            let min_should = msm.unwrap_or(if must.is_empty() && !should.is_empty() {
+                1
+            } else {
+                0
+            });
+            let gate = (!filter.is_empty() || !must_not.is_empty()).then(|| QueryNode::Bool {
+                must: Vec::new(),
+                should: Vec::new(),
+                must_not: must_not.clone(),
+                filter: filter.clone(),
+                minimum_should_match: None,
+            });
+            Some(MemScorePlan::Bool {
+                must,
+                should,
+                min_should,
+                gate,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Per-doc `(score, seq_no)` for one plan node's hits.
+type MemPlanHits = HashMap<String, (f32, u64)>;
+
+/// Execute a [`MemScorePlan`] against the memtable (#3349). `admit(gate,
+/// doc_id)` evaluates a stored-doc predicate (phrase gates, `filter` /
+/// `must_not`) on a buffered doc.
+fn exec_mem_score_plan(
+    plan: &MemScorePlan<'_>,
+    mem: &crate::memtable::ShardedFtsMemtable,
+    stats: Option<&xerj_fts::CollectionStats>,
+    admit: &dyn Fn(&QueryNode, &str) -> bool,
+) -> MemPlanHits {
+    match plan {
+        MemScorePlan::Text {
+            field,
+            query,
+            boost,
+            need,
+        } => {
+            let (hits, tokens) = mem.search_field_counted_using(query, field, *boost, stats);
+            let tokens = tokens as u32;
+            hits.into_iter()
+                .filter(|(_, matched)| match need {
+                    MemTokenNeed::Any => true,
+                    MemTokenNeed::All => *matched >= tokens,
+                    MemTokenNeed::AtLeast(n) => matched >= n,
+                })
+                .map(|(h, _)| (h.doc_id, (h.score, h.seq_no)))
+                .collect()
+        }
+        MemScorePlan::Phrase {
+            field,
+            query,
+            boost,
+            gate,
+        } => {
+            let (hits, _) = mem.search_field_counted_using(query, field, *boost, stats);
+            hits.into_iter()
+                .filter(|(h, _)| admit(gate, &h.doc_id))
+                .map(|(h, _)| (h.doc_id, (h.score, h.seq_no)))
+                .collect()
+        }
+        MemScorePlan::DisMax { subs, tie, boost } => {
+            let mut acc: HashMap<String, (f32, f32, u64)> = HashMap::new();
+            for sub in subs {
+                for (doc, (score, seq)) in exec_mem_score_plan(sub, mem, stats, admit) {
+                    let e = acc.entry(doc).or_insert((f32::NEG_INFINITY, 0.0, seq));
+                    if score > e.0 {
+                        e.0 = score;
+                    }
+                    e.1 += score;
+                }
+            }
+            acc.into_iter()
+                .map(|(doc, (max, sum, seq))| (doc, ((max + tie * (sum - max)) * boost, seq)))
+                .collect()
+        }
+        MemScorePlan::Constant { inner, score } => exec_mem_score_plan(inner, mem, stats, admit)
+            .into_iter()
+            .map(|(doc, (_, seq))| (doc, (*score, seq)))
+            .collect(),
+        MemScorePlan::Bool {
+            must,
+            should,
+            min_should,
+            gate,
+        } => {
+            // (score, matched should clauses, seq_no). Clause order is the
+            // segment's: `must` scores first, then `should`.
+            let mut candidates: Option<HashSet<String>> = None;
+            let mut acc: HashMap<String, (f32, u32, u64)> = HashMap::new();
+            for sub in must {
+                let hits = exec_mem_score_plan(sub, mem, stats, admit);
+                candidates = Some(match candidates {
+                    None => hits.keys().cloned().collect(),
+                    Some(prev) => prev.into_iter().filter(|d| hits.contains_key(d)).collect(),
+                });
+                for (doc, (score, seq)) in hits {
+                    acc.entry(doc).or_insert((0.0, 0, seq)).0 += score;
+                }
+            }
+            for sub in should {
+                for (doc, (score, seq)) in exec_mem_score_plan(sub, mem, stats, admit) {
+                    let e = acc.entry(doc).or_insert((0.0, 0, seq));
+                    e.0 += score;
+                    e.1 += 1;
+                }
+            }
+            acc.into_iter()
+                .filter(|(doc, (_, matched, _))| {
+                    candidates.as_ref().is_none_or(|c| c.contains(doc))
+                        && (candidates.is_some() || *matched > 0)
+                        && *matched >= *min_should
+                })
+                .filter(|(doc, _)| gate.as_ref().is_none_or(|g| admit(g, doc)))
+                .map(|(doc, (score, _, seq))| (doc, (score, seq)))
+                .collect()
+        }
     }
 }
 
@@ -50194,6 +59396,143 @@ fn geo_coord(v: &Value) -> Option<f64> {
         .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
 }
 
+thread_local! {
+    /// The index text analyzer a document-scan `match_phrase` must use
+    /// (#3285). Set only around synchronous scan loops by
+    /// [`ScanPhraseAnalyzer::enter`]; `None` (the default) keeps the
+    /// standard-analyzer walk every other caller has always had.
+    static SCAN_PHRASE_ANALYZER: std::cell::RefCell<Option<Arc<AnalyzerPipeline>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Scope guard for [`SCAN_PHRASE_ANALYZER`]. Not `Send`, so holding it
+/// across an `.await` in a spawned future is a compile error rather than a
+/// value leaking onto another task's thread.
+pub(crate) struct ScanPhraseAnalyzer {
+    previous: Option<Arc<AnalyzerPipeline>>,
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl ScanPhraseAnalyzer {
+    pub(crate) fn enter(analyzer: Option<Arc<AnalyzerPipeline>>) -> Self {
+        let previous = SCAN_PHRASE_ANALYZER.with(|cell| cell.replace(analyzer));
+        Self {
+            previous,
+            _not_send: std::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for ScanPhraseAnalyzer {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        SCAN_PHRASE_ANALYZER.with(|cell| *cell.borrow_mut() = previous);
+    }
+}
+
+fn scan_phrase_analyzer() -> Option<Arc<AnalyzerPipeline>> {
+    SCAN_PHRASE_ANALYZER.with(|cell| cell.borrow().clone())
+}
+
+/// `match_phrase` over one text value with the index's own text analyzer —
+/// the document-scan twin of the segment projection, which builds its
+/// `PhraseQuery` from [`phrase_terms_and_positions`] and matches indexed
+/// positions. Same terms, same positions, same matcher, so a buffered
+/// document answers as it will after `_flush` (#3285).
+fn analyzed_phrase_match(analyzer: &AnalyzerPipeline, text: &str, query: &str, slop: u32) -> bool {
+    let query_tokens = analyzer.analyze(query);
+    if query_tokens.is_empty() {
+        return true;
+    }
+    let (terms, positions) = phrase_terms_and_positions(&query_tokens);
+    let doc_tokens = analyzer.analyze(text);
+    let lists: Vec<Vec<u32>> = terms
+        .iter()
+        .enumerate()
+        .map(|(i, term)| {
+            let mut raw: Vec<u32> = doc_tokens
+                .iter()
+                .filter(|t| &t.text == term)
+                .map(|t| t.position)
+                .collect();
+            raw.sort_unstable();
+            raw.dedup();
+            if positions.is_empty() {
+                raw
+            } else {
+                xerj_fts::search::shift_to_slot(&raw, positions[i], i as u32)
+            }
+        })
+        .collect();
+    let refs: Vec<&[u32]> = lists.iter().map(Vec::as_slice).collect();
+    xerj_fts::search::phrase_positions_match(&refs, slop)
+}
+
+/// Phrase terms, plus their relative phrase positions when the analyzer
+/// stacked tokens on one position (#3285).
+///
+/// The `code` analyzer (`word_delimiter`) emits an identifier's sub-words at
+/// the identifier's own position: `request.client.host` indexes `request`,
+/// `client`, `host` and `request.client.host` all at one position. Flattening
+/// that stack into a four-term phrase asked for the four terms one after
+/// another, which no document holds, so `match_phrase` found nothing that
+/// `match` found. The stack is kept as one phrase position instead: every
+/// term in it must occur at the same document position.
+///
+/// Inside a stack, a delimiter compound (a token with a non-alphanumeric
+/// character whose alphanumeric runs are all in the stack too) is dropped:
+/// its parts carry it. That is what lets `client.host` match the indexed
+/// `request.client.host` — the document stack has `client` and `host`, but
+/// not the token `client.host`.
+///
+/// Positions a stop filter skipped are kept as holes, because the indexed
+/// document has the same holes: `quick the fox` under `english` is
+/// `quick@0 fox@2` on both sides, which a flattened `quick fox` never
+/// matched. A stream with neither stacks nor holes (the standard analyzer)
+/// is returned flat with no positions, so it builds exactly the phrase it
+/// built before.
+fn phrase_terms_and_positions(tokens: &[xerj_fts::analyzer::Token]) -> (Vec<String>, Vec<u32>) {
+    let mut seen = HashSet::new();
+    let stacked = tokens.iter().any(|t| !seen.insert(t.position));
+    let base = tokens.iter().map(|t| t.position).min().unwrap_or(0);
+    // A stop filter leaves holes (`quick the fox` → quick@0, fox@2); the
+    // indexed document has the same holes, so the phrase keeps them too.
+    let gapped = tokens
+        .iter()
+        .enumerate()
+        .any(|(i, t)| t.position - base != i as u32);
+    if !stacked && !gapped {
+        return (tokens.iter().map(|t| t.text.clone()).collect(), Vec::new());
+    }
+    let mut groups: std::collections::BTreeMap<u32, Vec<&str>> = std::collections::BTreeMap::new();
+    for t in tokens {
+        let group = groups.entry(t.position - base).or_default();
+        if !group.contains(&t.text.as_str()) {
+            group.push(t.text.as_str());
+        }
+    }
+    let mut terms = Vec::new();
+    let mut positions = Vec::new();
+    for (pos, group) in groups {
+        let is_compound = |tok: &str| {
+            group.len() > 1
+                && tok.chars().any(|c| !c.is_alphanumeric())
+                && tok
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|r| !r.is_empty())
+                    .all(|r| group.contains(&r))
+        };
+        let kept: Vec<&str> = group.iter().copied().filter(|t| !is_compound(t)).collect();
+        // A stack of nothing but compounds keeps them all.
+        let kept = if kept.is_empty() { group } else { kept };
+        for t in kept {
+            terms.push(t.to_string());
+            positions.push(pos);
+        }
+    }
+    (terms, positions)
+}
+
 /// The analyzed token stream the stored-doc evaluator treats as "positions".
 ///
 /// It runs the **standard analyzer** — the same pipeline the indexing path
@@ -50397,6 +59736,45 @@ fn multi_match_field_values_lc(source: &Value, field: &str) -> Option<Vec<String
     }
 }
 
+/// #3020: how the whole-response query cache served one request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RequestCacheOutcome {
+    /// Eligible, executed, and (unless timed out) stored for the next caller.
+    Miss,
+    /// Answered from the cache or from an identical in-flight request.
+    Hit,
+    /// Not eligible (`profile: true`, `search_after`,
+    /// `XERJ_DISABLE_QUERY_CACHE=1`). Every profile response reports this.
+    Bypass,
+}
+
+impl RequestCacheOutcome {
+    fn as_str(self) -> &'static str {
+        match self {
+            RequestCacheOutcome::Miss => "miss",
+            RequestCacheOutcome::Hit => "hit",
+            RequestCacheOutcome::Bypass => "bypass",
+        }
+    }
+}
+
+/// Record the cache outcome in a `profile: true` result's engine profile
+/// (`profile.request_cache`), which the `_search` handler copies into every
+/// shard of the ES profile. A request without `profile` is left untouched,
+/// so a non-profile response never grows a key.
+fn stamp_request_cache(r: &mut SearchResult, request: &SearchRequest, how: RequestCacheOutcome) {
+    if !request.profile {
+        return;
+    }
+    let v = Value::String(how.as_str().to_string());
+    match r.profile.as_mut().and_then(Value::as_object_mut) {
+        Some(obj) => {
+            obj.insert("request_cache".to_string(), v);
+        }
+        None => r.profile = Some(serde_json::json!({ "request_cache": v })),
+    }
+}
+
 /// Evaluate a query against a single stored document source value.
 ///
 /// Returns true if the document matches the query.
@@ -50428,12 +59806,134 @@ pub(crate) fn value_present(v: &Value) -> bool {
     }
 }
 
+/// One analysed token of `text` equals `target` under the token rule the
+/// stored scan uses for a `text` field (whitespace split, punctuation
+/// trimmed from the ends, case folded to match the `standard` analyzer).
+fn analyzed_token_matches(text: &str, target: &str) -> bool {
+    text.split_whitespace().any(|t| {
+        t.trim_matches(|c: char| !c.is_alphanumeric())
+            .eq_ignore_ascii_case(target)
+    })
+}
+
+/// Text-field token fallback shared by the stored-scan `term` and `terms`
+/// arms: if the doc value is a string with whitespace (it looks tokenised),
+/// each space-separated token is a candidate match. This mirrors ES running
+/// `term`/`terms` against the analysed token stream of a text field, case
+/// folded to match the `standard` analyzer.
+fn text_tokens_contain(doc_val: &Option<Value>, v: &Value) -> bool {
+    let target = match v {
+        Value::String(s) => s.to_lowercase(),
+        Value::Number(n) => n.to_string(),
+        _ => return false,
+    };
+    let dv = match doc_val {
+        Some(Value::String(s)) => s,
+        _ => return false,
+    };
+    if !dv.contains(char::is_whitespace) {
+        return false;
+    }
+    analyzed_token_matches(dv, &target)
+}
+
+/// #3259 remainder: on a mapped, indexed `text` field a `term`/`terms`
+/// value matches only an analysed token, never the whole raw value. ES does
+/// not analyse the term query, so a multi-token raw phrase is not a term of
+/// the field. Same token rule as `text_tokens_contain`, but without its
+/// whitespace precondition, so a single-token value still matches its own
+/// token. Multi-valued fields match when any element does.
+fn text_token_equals(doc_val: &Option<Value>, v: &Value) -> bool {
+    let target = match v {
+        Value::String(s) => s.to_lowercase(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        _ => return false,
+    };
+    match doc_val {
+        Some(Value::String(s)) => analyzed_token_matches(s, &target),
+        Some(Value::Number(n)) => n.to_string() == target,
+        Some(Value::Bool(b)) => b.to_string() == target,
+        Some(Value::Array(arr)) => arr.iter().any(|elem| match elem {
+            Value::String(s) => analyzed_token_matches(s, &target),
+            Value::Number(n) => n.to_string() == target,
+            Value::Bool(b) => b.to_string() == target,
+            _ => false,
+        }),
+        _ => false,
+    }
+}
+
+/// Does `schema` declare any keyword normalizer (#3513)? A walk without
+/// allocation, so the matcher's per-document cost is unchanged for the
+/// mappings that have none.
+fn schema_has_keyword_normalizer(schema: &Schema) -> bool {
+    fn any(fields: &[FieldConfig]) -> bool {
+        fields
+            .iter()
+            .any(|f| f.options.normalizer.is_some() || any(&f.fields))
+    }
+    any(&schema.fields)
+}
+
+/// [`get_field_value`] as a normalized keyword field indexes it (#3513): the
+/// stored `_source` keeps the original, but its terms, doc-values column and
+/// aggregation keys hold the normalized value, so the `_source` matcher must
+/// compare that value to agree with them.
+fn get_field_value_as_indexed(
+    source: &Value,
+    field: &str,
+    schema: &Schema,
+    has_normalizer: bool,
+) -> Option<Value> {
+    let value = get_field_value(source, field)?;
+    if !has_normalizer {
+        return Some(value);
+    }
+    match declared_field(schema, field) {
+        Some(FieldConfig {
+            field_type: FieldType::Keyword,
+            options:
+                xerj_common::types::FieldOptions {
+                    normalizer: Some(n),
+                    ..
+                },
+            ..
+        }) => Some(n.normalize_json(&value)),
+        _ => Some(value),
+    }
+}
+
+/// The `_source` matcher. Expects a query already resolved by
+/// [`check_buildable_query`] / [`resolve_keyword_query`]: in particular, values
+/// compared against a normalized keyword field are normalized there, and the
+/// document side is normalized here (#3513).
 pub(crate) fn doc_matches_query_typed(q: &QueryNode, source: &Value, schema: &Schema) -> bool {
+    let has_normalizer = schema_has_keyword_normalizer(schema);
+    // Shadows the free fn for every arm below.
+    let get_field_value = |source: &Value, field: &str| -> Option<Value> {
+        get_field_value_as_indexed(source, field, schema, has_normalizer)
+    };
     match q {
         QueryNode::MatchAll => true,
         QueryNode::MatchNone => false,
 
+        // #3533: a term-level leaf on an unmapped sub-field of a declared
+        // leaf (`title.raw` under a `text` field with only `.keyword`) names
+        // a field that does not exist, so it matches nothing, and the stored-doc
+        // scan must not strip the suffix and compare the parent value. The
+        // same guard sits on every term-level arm below, and on `exists`.
+        // A declared multi-field (`title.keyword`, explicit `title.raw`) is
+        // not unmapped and keeps matching. Note the schema here is the LIVE
+        // one: dynamic mapping registers inferred fields, so a schema-less
+        // index whose docs carry the parent field still counts as declared
+        // (this is why `fast_aggs_multifield_suffix`'s brute leg moved to 0
+        // for `term` on `<field>.raw` and its expectations were updated
+        // with the #3533 note there).
         QueryNode::Term { field, value, .. } => {
+            if is_unmapped_leaf_subfield(schema, field) {
+                return false;
+            }
             let doc_val = get_field_value(source, field);
             // Support CIDR notation for IP fields: {"term": {"ip": "192.168.1.0/24"}}
             if let Some(Value::String(query_str)) = value.as_str().map(|_| value) {
@@ -50445,11 +59945,33 @@ pub(crate) fn doc_matches_query_typed(q: &QueryNode, source: &Value, schema: &Sc
                     }
                 }
             }
-            json_values_equal(&doc_val, value)
+            // #3259 remainder: on a mapped, indexed `text` field the term
+            // query is answered from the analysed token stream only. The
+            // whole raw value is not a term (ES does not analyse the term
+            // query), so a multi-token raw phrase must not match. This
+            // check runs before the whole-value comparison below, which
+            // is what used to answer the phrase. The token-only answer
+            // is also what `terms` gives for the same value, so `term`
+            // stays `terms` with one value.
+            if field_is_analyzed_text(schema, field) {
+                return text_token_equals(&doc_val, value);
+            }
+            if json_values_equal(&doc_val, value) {
+                return true;
+            }
+            false
         }
 
         QueryNode::Terms { field, values, .. } => {
+            if is_unmapped_leaf_subfield(schema, field) {
+                return false;
+            }
             let doc_val = get_field_value(source, field);
+            // #3259 remainder: same token-only rule as the `term` arm
+            // above, so a raw phrase matches nothing on analysed text.
+            if field_is_analyzed_text(schema, field) {
+                return values.iter().any(|v| text_token_equals(&doc_val, v));
+            }
             if values.iter().any(|v| json_values_equal(&doc_val, v)) {
                 return true;
             }
@@ -50462,30 +59984,7 @@ pub(crate) fn doc_matches_query_typed(q: &QueryNode, source: &Value, schema: &Sc
             {
                 return false;
             }
-            // Text-field fallback: if the doc has a string with whitespace
-            // (i.e. looks tokenized), treat each space-separated token as a
-            // candidate match. This mirrors ES's behavior of running `terms`
-            // against the analyzed-token stream for text fields. Case folded
-            // to match ES's standard analyzer.
-            fn tokens_contain(doc_val: &Option<Value>, v: &Value) -> bool {
-                let target = match v {
-                    Value::String(s) => s.to_lowercase(),
-                    Value::Number(n) => n.to_string(),
-                    _ => return false,
-                };
-                let dv = match doc_val {
-                    Some(Value::String(s)) => s,
-                    _ => return false,
-                };
-                if !dv.contains(char::is_whitespace) {
-                    return false;
-                }
-                dv.split_whitespace().any(|t| {
-                    t.trim_matches(|c: char| !c.is_alphanumeric())
-                        .eq_ignore_ascii_case(&target)
-                })
-            }
-            values.iter().any(|v| tokens_contain(&doc_val, v))
+            values.iter().any(|v| text_tokens_contain(&doc_val, v))
         }
 
         QueryNode::Range {
@@ -50495,23 +59994,33 @@ pub(crate) fn doc_matches_query_typed(q: &QueryNode, source: &Value, schema: &Sc
             lte,
             lt,
             ..
-        } => match get_field_value(source, field) {
-            Some(dv) => {
-                range_value_matches(&dv, gte.as_ref(), gt.as_ref(), lte.as_ref(), lt.as_ref())
+        } => {
+            if is_unmapped_leaf_subfield(schema, field) {
+                return false;
             }
-            None => false,
-        },
+            match get_field_value(source, field) {
+                Some(dv) => {
+                    range_value_matches(&dv, gte.as_ref(), gt.as_ref(), lte.as_ref(), lt.as_ref())
+                }
+                None => false,
+            }
+        }
 
-        QueryNode::Exists { field } => match field.as_str() {
-            "_id" | "_index" | "_seq_no" | "_version" | "_primary_term" => true,
-            "_routing" => source.get("_routing").is_some(),
-            // ES `exists` matches a field iff it has at least one NON-NULL value.
-            // Plain key-presence wrongly matched an explicit `null`, an empty
-            // array `[]`, and an array of only nulls `[null]`. This aligns the
-            // schemaless source scan with the declared-field paths (a keyword /
-            // numeric dv column has no entry for a null doc).
-            _ => get_field_value(source, field).is_some_and(|v| value_present(&v)),
-        },
+        QueryNode::Exists { field } => {
+            if is_unmapped_leaf_subfield(schema, field) {
+                return false;
+            }
+            match field.as_str() {
+                "_id" | "_index" | "_seq_no" | "_version" | "_primary_term" => true,
+                "_routing" => source.get("_routing").is_some(),
+                // ES `exists` matches a field iff it has at least one NON-NULL value.
+                // Plain key-presence wrongly matched an explicit `null`, an empty
+                // array `[]`, and an array of only nulls `[null]`. This aligns the
+                // schemaless source scan with the declared-field paths (a keyword /
+                // numeric dv column has no entry for a null doc).
+                _ => get_field_value(source, field).is_some_and(|v| value_present(&v)),
+            }
+        }
 
         QueryNode::Prefix {
             field,
@@ -50519,6 +60028,9 @@ pub(crate) fn doc_matches_query_typed(q: &QueryNode, source: &Value, schema: &Sc
             case_insensitive,
             ..
         } => {
+            if is_unmapped_leaf_subfield(schema, field) {
+                return false;
+            }
             // #396: prefix semantics depend on the field's mapping, and ES never
             // analyses the prefix VALUE itself.
             //  - keyword: match the RAW stored value, case-SENSITIVE by default
@@ -50595,6 +60107,9 @@ pub(crate) fn doc_matches_query_typed(q: &QueryNode, source: &Value, schema: &Sc
             case_insensitive,
             ..
         } => {
+            if is_unmapped_leaf_subfield(schema, field) {
+                return false;
+            }
             // #396/#668: `wildcard` must mirror its segment path per field type
             // (ES never analyses the pattern):
             //  - analysed TEXT: the segment matches the RAW pattern against the
@@ -50855,6 +60370,9 @@ pub(crate) fn doc_matches_query_typed(q: &QueryNode, source: &Value, schema: &Sc
             if field == "_index" {
                 return true;
             }
+            if is_unmapped_leaf_subfield(schema, field) {
+                return false;
+            }
             // Analyzer-aware case handling: `whitespace` / `keyword`
             // analyzers don't lowercase, so a match query for "BROWN"
             // should compare case-sensitively against field tokens. The
@@ -50948,10 +60466,13 @@ pub(crate) fn doc_matches_query_typed(q: &QueryNode, source: &Value, schema: &Sc
             }
             // Tokenize both query and field — honor the operator: AND requires
             // every query token to be present in the field; OR requires any.
-            // Short single-character tokens are kept when numeric (to preserve
-            // `match: {field: 1}` against a numeric field doc value 1); only
-            // single-character alphabetic tokens (historic stopword noise) are
-            // dropped.
+            // #3507: every analysed token counts, one-letter ones included.
+            // The `standard` analyzer has no stop words, and the segment side
+            // (`query_node_to_fts_projected`) keeps `a` as a term. This used
+            // to drop one-letter alphabetic tokens, so a flushed
+            // `bool{must:[match t:"a"], filter:[range]}` (FTS superset, then
+            // this re-test in the `residual_gate` pass) found the query empty
+            // and kept 0 of 3 hits, and `must_not: match "a"` excluded nothing.
             let fold = |s: &str| -> String {
                 if preserve_case {
                     s.to_string()
@@ -50970,15 +60491,6 @@ pub(crate) fn doc_matches_query_typed(q: &QueryNode, source: &Value, schema: &Sc
                 // until `_refresh`; and it splits `foo_bar`, `don't` and
                 // `3.14`, so `foo` matched here and not after `_refresh`.
                 phrase_tokens(query)
-                    .into_iter()
-                    .filter(|w| {
-                        w.len() >= 2
-                            || w.chars()
-                                .next()
-                                .map(|c| c.is_ascii_digit())
-                                .unwrap_or(false)
-                    })
-                    .collect()
             };
             if q_tokens.is_empty() {
                 return false;
@@ -51141,6 +60653,9 @@ pub(crate) fn doc_matches_query_typed(q: &QueryNode, source: &Value, schema: &Sc
                 .iter()
                 .filter_map(|field_spec| {
                     let (field, _) = parse_field_boost(field_spec);
+                    if is_unmapped_leaf_subfield(schema, field) {
+                        return None;
+                    }
                     multi_match_field_values_lc(source, field)
                 })
                 .collect();
@@ -51251,6 +60766,9 @@ pub(crate) fn doc_matches_query_typed(q: &QueryNode, source: &Value, schema: &Sc
         QueryNode::MatchPhrase {
             field, query, slop, ..
         } => {
+            if is_unmapped_leaf_subfield(schema, field) {
+                return false;
+            }
             // The same analyzer as the field side below (#1280): a split here
             // made `报表` one query term against the field's `报`,`表`, and
             // `3.14` two terms against the field's one.
@@ -51283,6 +60801,29 @@ pub(crate) fn doc_matches_query_typed(q: &QueryNode, source: &Value, schema: &Sc
                     query_tokens,
                     slop,
                 ))
+            }
+            // #3285: a text field of an index whose declared default
+            // analyzer is not `standard` (the `code` analyzer autoindex
+            // puts on code datasets) is matched with that analyzer, the
+            // term space its segments hold.
+            let scoped = scan_phrase_analyzer().filter(|_| {
+                schema
+                    .field(field)
+                    .is_some_and(|f| matches!(f.field_type, FieldType::Text))
+            });
+            if let Some(analyzer) = scoped {
+                let one = |v: &Value| -> bool {
+                    let s = match v {
+                        Value::String(s) => s.clone(),
+                        Value::Bool(_) | Value::Number(_) => v.to_string(),
+                        _ => return false,
+                    };
+                    analyzed_phrase_match(&analyzer, &s, query, *slop)
+                };
+                return get_field_value(source, field).is_some_and(|v| match &v {
+                    Value::Array(arr) => arr.iter().any(&one),
+                    _ => one(&v),
+                });
             }
             get_field_value(source, field)
                 .and_then(|v| match &v {
@@ -51353,6 +60894,9 @@ pub(crate) fn doc_matches_query_typed(q: &QueryNode, source: &Value, schema: &Sc
             case_insensitive,
             prefix_length,
         } => {
+            if is_unmapped_leaf_subfield(schema, field) {
+                return false;
+            }
             let max_edits = match fuzziness {
                 Fuzziness::Auto => auto_fuzziness(query_value),
                 Fuzziness::Fixed(n) => *n as usize,
@@ -51412,6 +60956,9 @@ pub(crate) fn doc_matches_query_typed(q: &QueryNode, source: &Value, schema: &Sc
             pattern,
             case_insensitive,
         } => {
+            if is_unmapped_leaf_subfield(schema, field) {
+                return false;
+            }
             get_field_value(source, field)
                 .and_then(|v| match v {
                     Value::String(s) => {
@@ -51438,6 +60985,9 @@ pub(crate) fn doc_matches_query_typed(q: &QueryNode, source: &Value, schema: &Sc
         QueryNode::MatchPhrasePrefix {
             field, query, slop, ..
         } => {
+            if is_unmapped_leaf_subfield(schema, field) {
+                return false;
+            }
             // POSITIONAL, not substring (issue #230). Pre-fix this arm found
             // the head phrase as a raw substring (`s_lower.find(head)`) and
             // required the prefix to follow it in the raw text — so
@@ -51568,8 +61118,14 @@ pub(crate) fn doc_matches_query_typed(q: &QueryNode, source: &Value, schema: &Sc
             }
             let mut buf = String::new();
             match default_field.as_deref() {
-                Some(f) if f != "*" && !f.is_empty() => get_field_value(source, f)
-                    .is_some_and(|v| any_token_hit(&v, &terms, query.as_str(), &mut buf)),
+                Some(f) if f != "*" && !f.is_empty() => {
+                    let (field_name, _) = parse_field_boost(f);
+                    if is_unmapped_leaf_subfield(schema, field_name) {
+                        return false;
+                    }
+                    get_field_value(source, field_name)
+                        .is_some_and(|v| any_token_hit(&v, &terms, query.as_str(), &mut buf))
+                }
                 _ => match source {
                     Value::Object(obj) => obj
                         .iter()
@@ -51588,11 +61144,14 @@ pub(crate) fn doc_matches_query_typed(q: &QueryNode, source: &Value, schema: &Sc
         // though they resolve against the element — strip the prefix first.
         QueryNode::Nested { path, query, .. } => {
             let inner = strip_nested_path_in_query(query, path);
+            let inner_schema = nested_element_schema(schema, path);
             match get_field_value(source, path) {
                 Some(Value::Array(arr)) => arr
                     .iter()
-                    .any(|elem| doc_matches_query_typed(&inner, elem, schema)),
-                Some(elem @ Value::Object(_)) => doc_matches_query_typed(&inner, &elem, schema),
+                    .any(|elem| doc_matches_query_typed(&inner, elem, &inner_schema)),
+                Some(elem @ Value::Object(_)) => {
+                    doc_matches_query_typed(&inner, &elem, &inner_schema)
+                }
                 _ => false,
             }
         }
@@ -51628,6 +61187,9 @@ pub(crate) fn doc_matches_query_typed(q: &QueryNode, source: &Value, schema: &Sc
 
             // A document matches if any term appears in any of the check fields.
             check_fields.iter().any(|field| {
+                if is_unmapped_leaf_subfield(schema, field) {
+                    return false;
+                }
                 get_field_value(source, field)
                     .and_then(|v| match v {
                         Value::String(s) => {
@@ -51711,12 +61273,17 @@ pub(crate) fn doc_matches_query_typed(q: &QueryNode, source: &Value, schema: &Sc
         // ── Span queries ──────────────────────────────────────────────────────
 
         // SpanTerm: same as exact field match (Term query semantics).
-        QueryNode::SpanTerm { field, value } => get_field_value(source, field)
-            .map(|v| match v {
-                Value::String(s) => s.to_lowercase() == value.to_lowercase(),
-                _ => false,
-            })
-            .unwrap_or(false),
+        QueryNode::SpanTerm { field, value } => {
+            if is_unmapped_leaf_subfield(schema, field) {
+                return false;
+            }
+            get_field_value(source, field)
+                .map(|v| match v {
+                    Value::String(s) => s.to_lowercase() == value.to_lowercase(),
+                    _ => false,
+                })
+                .unwrap_or(false)
+        }
 
         // SpanNear: tokenize the field, check that each span_term clause appears
         // within `slop` positions.  Optionally enforces `in_order`.
@@ -51932,6 +61499,9 @@ pub(crate) fn doc_matches_query_typed(q: &QueryNode, source: &Value, schema: &Sc
         // the rule tree into a set of matching intervals, and report
         // `true` if at least one interval survives after filters.
         QueryNode::Intervals { field, rule } => {
+            if is_unmapped_leaf_subfield(schema, field) {
+                return false;
+            }
             let text = match get_field_value(source, field) {
                 Some(Value::String(s)) => s,
                 _ => return false,
@@ -52785,13 +62355,241 @@ fn query_tree_contains_ids(q: &QueryNode) -> bool {
     }
 }
 
+/// Whether `score_query_against_doc` gives every matching document the same
+/// score for `q`, so the stored-scan collector may keep the FIRST matches of a
+/// segment (positions are `seq_no` order, and ties go to the earlier arrival).
+/// `false` is always safe: the collector then keeps a segment's best hits by
+/// score instead (#3465). `Term` and `Match` score the query's token count
+/// across every array element (`match_term_frequency`), so they count as
+/// constant only when `leaf_const` says so (`leaf_scan_score_tied`: a full,
+/// null-free doc-values column in every segment, so no doc holds an array).
+///
+/// #3497: a `bool` scores the SUM of its `must` and `should` clause scores
+/// (filter / must_not add nothing), so it is constant when every `must` clause
+/// is and there is no `should` clause: an optional `should` adds its score to
+/// some matches and not to others (`bool{should:[term, range]}`: a doc
+/// matching both clauses outscores one matching a single clause).
+fn scan_score_is_constant(q: &QueryNode, leaf_const: &dyn Fn(&QueryNode) -> bool) -> bool {
+    match q {
+        QueryNode::MatchAll
+        | QueryNode::MatchNone
+        | QueryNode::Constant { .. }
+        | QueryNode::Boosted { .. }
+        | QueryNode::Terms { .. }
+        | QueryNode::Range { .. }
+        | QueryNode::Prefix { .. }
+        | QueryNode::Wildcard { .. } => true,
+        QueryNode::Named { query, .. } => scan_score_is_constant(query, leaf_const),
+        QueryNode::Bool { must, should, .. } => {
+            should.is_empty() && must.iter().all(|c| scan_score_is_constant(c, leaf_const))
+        }
+        QueryNode::Term { .. } | QueryNode::Match { .. } => leaf_const(q),
+        _ => false,
+    }
+}
+
+/// #3509: an upper bound on `score_query_against_doc(q, ..)` over every
+/// document that matches `q`, or `None` when this shape has none it can prove.
+/// WAND / MaxScore's per-clause "max score" (tantivy
+/// `query/boolean_query/block_wand_union.rs`, MIT; approach only, no code
+/// copied): once the stored-scan collector's worst kept score reaches the
+/// bound, no later match can enter the page.
+///
+/// Every clause bound is at least 0.0 and at least the clause's score on ANY
+/// document (an unmatched clause scores 0.0), so a `bool` adds them in the
+/// order its scorer does (`must`, then `should`; `filter` / `must_not` add
+/// nothing). Float addition is monotone, so the sum of the bounds is at least
+/// the sum of the scores. A `bool` whose clauses sum to 0.0 scores 1.0, hence
+/// the `max(1.0)`. `leaf_bound` answers `term` (see `leaf_score_bound`: its
+/// score depends on the matched value).
+fn scan_score_upper_bound(
+    q: &QueryNode,
+    leaf_bound: &dyn Fn(&QueryNode) -> Option<f32>,
+) -> Option<f32> {
+    let nonneg = |b: f32| b.is_finite().then_some(b.max(0.0));
+    match q {
+        QueryNode::MatchAll => Some(1.0),
+        QueryNode::MatchNone => Some(0.0),
+        QueryNode::Constant { score, .. } => nonneg(*score),
+        // #3524: the brute scorer multiplies a constant-scoring query's
+        // score by the boost (`bool{must:[range, range]}^2` is 4.0).
+        QueryNode::Boosted { boost, query } => {
+            nonneg(es_constant_score(query).map_or(*boost, |s| s * boost))
+        }
+        QueryNode::Terms { boost, .. }
+        | QueryNode::Range { boost, .. }
+        | QueryNode::Prefix { boost, .. }
+        | QueryNode::Wildcard { boost, .. } => nonneg(boost.unwrap_or(1.0)),
+        QueryNode::Named { query, .. } => scan_score_upper_bound(query, leaf_bound),
+        QueryNode::Term { .. } => leaf_bound(q),
+        QueryNode::Bool { must, should, .. } => {
+            let mut sum = 0.0f32;
+            for c in must.iter().chain(should) {
+                sum += scan_score_upper_bound(c, leaf_bound)?;
+            }
+            Some(sum.max(1.0))
+        }
+        _ => None,
+    }
+}
+
+/// #3509: per-document score bounds for the stored scan (WAND / MaxScore, see
+/// `scan_score_upper_bound`). Built per segment by `search_inner` only when
+/// the page may skip matches: the shortcut supplies `hits.total`, no field
+/// sort, no function_score, and scores can differ (else the tied early stop
+/// already applies).
+struct ScanScoreBound {
+    /// No match of the query scores above this.
+    ceiling: f32,
+    /// The worst score of a page already full before this segment (earlier
+    /// segments, the memtable). A match bounded strictly below it cannot get
+    /// in. Equal can: it may have arrived earlier than the worst kept hit.
+    page_floor: Option<f32>,
+    /// A top-level `bool`'s scoring clauses in scorer order (`must`, then
+    /// `should`): each clause's bound and, for a `should` leaf that resolves
+    /// to its COMPLETE doc-values match set in this segment, that set. A
+    /// position outside the set cannot match the clause, so the clause adds
+    /// 0.0 to that document. Empty: every document gets `ceiling`.
+    clauses: Vec<(f32, Option<Arc<PrefilterSet>>)>,
+}
+
+impl ScanScoreBound {
+    /// The bound for the document at `pos` (same order and arithmetic as
+    /// `scan_score_upper_bound`, with non-member clauses dropped).
+    fn doc_bound(&self, pos: u32) -> f32 {
+        if self.clauses.is_empty() {
+            return self.ceiling;
+        }
+        let mut sum = 0.0f32;
+        for (bound, set) in &self.clauses {
+            let member = match set {
+                Some(set) => set.set.contains(&pos),
+                None => true,
+            };
+            if member {
+                sum += *bound;
+            }
+        }
+        sum.max(1.0)
+    }
+
+    /// Whether the match at `pos` cannot enter the page. `segment_worst` is
+    /// the lowest score among this segment's kept hits once its share of the
+    /// collector is full: a later position loses a tie there (the segment is
+    /// walked in `seq_no` order), so equal is skipped too.
+    fn skips(&self, pos: u32, segment_worst: Option<f32>) -> bool {
+        let bound = self.doc_bound(pos);
+        self.page_floor.is_some_and(|f| bound < f) || segment_worst.is_some_and(|w| bound <= w)
+    }
+
+    /// Whether nothing left in this segment can enter the page: its share of
+    /// the collector is full and its worst kept score reaches the ceiling.
+    fn segment_done(&self, segment_worst: Option<f32>) -> bool {
+        segment_worst.is_some_and(|w| w >= self.ceiling)
+    }
+}
+
+/// #3509: how often a score bound skipped a match, ended a segment or
+/// skipped one (tests assert the bound actually prunes).
+#[cfg(test)]
+static SCORE_BOUND_PRUNES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+fn note_score_bound_prune() {
+    #[cfg(test)]
+    SCORE_BOUND_PRUNES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// #3509: the lowest score in a segment's share of the stored-scan collector,
+/// once that share is full (`None` before).
+fn segment_worst_score(all_hits: &[Hit], segment_floor: usize, limit: usize) -> Option<f32> {
+    if all_hits.len() < limit || all_hits.len() <= segment_floor {
+        return None;
+    }
+    all_hits[segment_floor..]
+        .iter()
+        .map(|h| h.score)
+        .reduce(f32::min)
+}
+
+/// The slot a new match takes in a full stored-scan collector, or `None` when
+/// it does not beat any of `segment_hits` (#3465).
+///
+/// `segment_hits` are this segment's admitted hits, and the new match arrived
+/// after all of them (a segment is walked in position = `seq_no` order). The
+/// worst hit is the lowest score, then the latest arrival. The new match must
+/// score strictly higher: on a tie the earlier arrival keeps its place, the
+/// page's `(score DESC, seq_no ASC)` order. Same rule as tantivy's
+/// `TopNComputer` (`collector/top_score_collector.rs:495-520`, MIT; approach
+/// only), which skips a doc scoring at or below the threshold because docs
+/// arrive in ascending doc id.
+fn stored_scan_displaced_slot(segment_hits: &[Hit], score: f32) -> Option<usize> {
+    let (at, worst) = segment_hits.iter().enumerate().min_by(|(_, a), (_, b)| {
+        a.score.total_cmp(&b.score).then_with(|| {
+            b.seq_no
+                .unwrap_or(u64::MAX)
+                .cmp(&a.seq_no.unwrap_or(u64::MAX))
+        })
+    })?;
+    (score.total_cmp(&worst.score) == std::cmp::Ordering::Greater).then_some(at)
+}
+
+/// Whether `q` is a `bool` with no `must` and no `should` (possibly under
+/// `_name`): every clause runs in filter context and ES scores each hit 0.0
+/// (#3508).
+fn is_filter_context_bool(q: &QueryNode) -> bool {
+    match q {
+        QueryNode::Bool {
+            must,
+            should,
+            filter,
+            must_not,
+            ..
+        } => must.is_empty() && should.is_empty() && !(filter.is_empty() && must_not.is_empty()),
+        QueryNode::Named { query, .. } => is_filter_context_bool(query),
+        _ => false,
+    }
+}
+
+/// #3524: the score ES gives EVERY hit of `q`, for the shapes where that is
+/// one constant; `None` when the score depends on the document (BM25 leaves)
+/// or the shape is not covered here.
+///
+/// Lucene composes these multiplicatively and additively without looking at
+/// the document: `BoostQuery` multiplies its query's score, `ConstantScore`
+/// replaces it, a `range` / `terms` leaf scores its `boost`, a filter-context
+/// `bool` scores 0.0 and a `bool` with no `should` sums its `must` clauses
+/// (`filter` / `must_not` add nothing). `bool{filter:[..], boost: 2}` is
+/// `2 × 0.0`, and `bool{must:[constant_score{.., boost: B}]}` is `B`.
+fn es_constant_score(q: &QueryNode) -> Option<f32> {
+    match q {
+        QueryNode::MatchAll => Some(1.0),
+        QueryNode::Constant { score, .. } => Some(*score),
+        QueryNode::Named { query, .. } => es_constant_score(query),
+        QueryNode::Boosted { boost, query } => es_constant_score(query).map(|s| s * boost),
+        QueryNode::Range { boost, .. } | QueryNode::Terms { boost, .. } => {
+            Some(boost.unwrap_or(1.0))
+        }
+        QueryNode::Bool { .. } if is_filter_context_bool(q) => Some(0.0),
+        QueryNode::Bool { must, should, .. } if should.is_empty() && !must.is_empty() => must
+            .iter()
+            .map(es_constant_score)
+            .try_fold(0.0f32, |acc, s| s.map(|s| acc + s)),
+        _ => None,
+    }
+}
+
 fn score_query_against_doc(q: &QueryNode, source: &Value, schema: &Schema) -> f32 {
     match q {
         QueryNode::MatchAll => 1.0,
         QueryNode::MatchNone => 0.0,
         QueryNode::Boosted { boost, query } => {
             if doc_matches_query_typed(query, source, schema) {
-                *boost
+                // #3524: a boost multiplies its query's score. For a
+                // constant-scoring query that is exact (`bool{filter,
+                // boost: 2}` is 2 × 0.0, not 2.0); other shapes keep the
+                // flat boost.
+                es_constant_score(query).map_or(*boost, |s| s * boost)
             } else {
                 0.0
             }
@@ -52864,6 +62662,17 @@ fn score_query_against_doc(q: &QueryNode, source: &Value, schema: &Schema) -> f3
             if !doc_matches_query_typed(q, source, schema) {
                 return 0.0;
             }
+            // #3508: with no `must` and no `should`, every clause is in
+            // filter context (`filter`, `must_not`), and ES scores the hit
+            // 0.0. A `must_not`-only bool gets a match-all FILTER clause
+            // (`Queries.fixNegativeQueryIfNeeded`), so it also scores 0.0.
+            // The segment executors already returned 0.0; this scorer (the
+            // memtable, and every doc once the memtable is non-empty) fell
+            // through to the 1.0 fallback below, so the score changed at
+            // `_flush`.
+            if is_filter_context_bool(q) {
+                return 0.0;
+            }
             // Sum all contributing sub-query scores. DON'T clamp to 1.0
             // minimum — the score gradient is what lets downstream
             // ranking distinguish "doc matches 1 clause" from "doc
@@ -52876,6 +62685,22 @@ fn score_query_against_doc(q: &QueryNode, source: &Value, schema: &Schema) -> f3
                 score += score_query_against_doc(sub, source, schema);
             }
             let _ = (must_not, minimum_should_match);
+            // #3524: a zero sum is the ES score when every `must` clause
+            // scores a constant 0.0 (none at all: `bool{filter, should}`
+            // where no `should` matched; or filter-context / boost-0
+            // children). ES adds nothing for an unmatched `should`, so
+            // `bool{filter:[range], should:[<no match>]}` scores 0.0, not the
+            // 1.0 floor below.
+            // A `should` that matched yet scored 0.0 here is an approximation
+            // gap of this scorer, not an ES zero, and keeps the floor.
+            if score == 0.0
+                && must.iter().all(|c| es_constant_score(c) == Some(0.0))
+                && should.iter().all(|c| {
+                    es_constant_score(c) == Some(0.0) || !doc_matches_query_typed(c, source, schema)
+                })
+            {
+                return 0.0;
+            }
             if score == 0.0 {
                 // ids clauses score their exact constant (`boost`,
                 // default 1.0; 0.0 in filter context) — live-verified on
@@ -52978,6 +62803,9 @@ fn score_query_against_doc(q: &QueryNode, source: &Value, schema: &Schema) -> f3
             let mut matched = false;
             for field_spec in fields {
                 let (field, field_boost) = parse_field_boost(field_spec);
+                if is_unmapped_leaf_subfield(schema, field) {
+                    continue;
+                }
                 // Same per-field value extraction as `doc_matches_query`:
                 // strings, arrays (one entry per element, #332), and other
                 // scalars — an array-valued field admitted by membership must
@@ -53011,6 +62839,9 @@ fn score_query_against_doc(q: &QueryNode, source: &Value, schema: &Schema) -> f3
                             .iter()
                             .filter_map(|fs| {
                                 let (f, _) = parse_field_boost(fs);
+                                if is_unmapped_leaf_subfield(schema, f) {
+                                    return None;
+                                }
                                 match get_field_value(source, f) {
                                     Some(Value::String(s)) => Some(s.to_lowercase()),
                                     Some(Value::Array(arr)) => Some(
@@ -53102,15 +62933,16 @@ fn score_query_against_doc(q: &QueryNode, source: &Value, schema: &Schema) -> f3
             score_mode,
         } => {
             let inner = strip_nested_path_in_query(query, path);
+            let inner_schema = nested_element_schema(schema, path);
             let child_scores: Vec<f32> = match get_field_value(source, path) {
                 Some(Value::Array(arr)) => arr
                     .iter()
-                    .filter(|elem| doc_matches_query_typed(&inner, elem, schema))
-                    .map(|elem| score_query_against_doc(&inner, elem, schema))
+                    .filter(|elem| doc_matches_query_typed(&inner, elem, &inner_schema))
+                    .map(|elem| score_query_against_doc(&inner, elem, &inner_schema))
                     .collect(),
                 Some(elem @ Value::Object(_)) => {
-                    if doc_matches_query_typed(&inner, &elem, schema) {
-                        vec![score_query_against_doc(&inner, &elem, schema)]
+                    if doc_matches_query_typed(&inner, &elem, &inner_schema) {
+                        vec![score_query_against_doc(&inner, &elem, &inner_schema)]
                     } else {
                         Vec::new()
                     }
@@ -53550,6 +63382,10 @@ struct PrefilterSet {
     sorted: Vec<u32>,
 }
 
+/// Cap on one `bool` leaf's range position set and on a pure-`should`
+/// union (`build_bool_prefilter_cached`, `bool_leaf_prefilter`).
+const BOOL_PREFILTER_CAP: usize = 65_536;
+
 impl PrefilterSet {
     /// Build from a position vector (any order; sorted + deduped here).
     fn from_vec(mut positions: Vec<u32>) -> Self {
@@ -53867,6 +63703,79 @@ fn build_sort_shadow(
     }
 }
 
+/// [`build_sort_shadow`]'s epoch keys for a date-string column with missing
+/// values (#3492): one `(key, pos)` per doc that has a value, sorted the
+/// same way. A doc without a value has no entry, so it matches no range,
+/// as in the stored-doc scan. `None` when the field has no keyword column,
+/// or when any term does not read as a date.
+fn build_sparse_date_shadow(
+    cols: &std::collections::BTreeMap<String, xerj_storage::doc_values::Column>,
+    field: &str,
+    scale: DateScale,
+) -> Option<Arc<Vec<(i64, u32)>>> {
+    use xerj_storage::doc_values::Column;
+    let Some(Column::Keyword(k)) = cols.get(field) else {
+        return None;
+    };
+    if k.ords.len() != k.doc_count as usize {
+        return None;
+    }
+    let mut keys: Vec<f64> = Vec::with_capacity(k.terms.len());
+    for t in &k.terms {
+        keys.push(sort_date_normalize(t, scale)?.as_f64()?);
+    }
+    let mut sorted: Vec<(i64, u32)> = k
+        .ords
+        .iter()
+        .enumerate()
+        .filter(|(pos, _)| !k.null_bitmap.contains(*pos as u32))
+        .filter_map(|(pos, ord)| Some((keys.get(*ord as usize)?.to_bits() as i64, pos as u32)))
+        .collect();
+    sorted.sort_unstable_by(|a, b| {
+        f64::from_bits(a.0 as u64)
+            .partial_cmp(&f64::from_bits(b.0 as u64))
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.1.cmp(&b.1))
+    });
+    Some(Arc::new(sorted))
+}
+
+/// The same shadow as [`build_sparse_date_shadow`], read from the stored
+/// docs of a segment whose doc values have no column for `field` (#3492).
+/// A number is epoch millis, a string goes through the sort shadow's date
+/// normalisation, and a doc without the field has no entry. `None` when a
+/// value is an array, an object, or a string that does not read as a date:
+/// the shadow could not answer a range for it the way the stored-doc scan
+/// does.
+fn build_stored_date_shadow(
+    slices: &StoredSlices,
+    field: &str,
+    scale: DateScale,
+) -> Option<Arc<Vec<(i64, u32)>>> {
+    let mut sorted: Vec<(i64, u32)> = Vec::new();
+    for (pos, &(start, end)) in slices.offsets.iter().enumerate() {
+        let slice = slices.bytes.get(start as usize..end as usize)?;
+        let doc = serde_json::from_slice::<Value>(slice).ok()?;
+        let Some(source) = doc.get("_source") else {
+            continue;
+        };
+        let key = match get_field_value(source, field) {
+            None | Some(Value::Null) => continue,
+            Some(Value::Number(n)) => epoch_ms_bound_on_scale(n.as_i64()? as f64, scale),
+            Some(Value::String(s)) => sort_date_normalize(&s, scale)?.as_f64()?,
+            Some(_) => return None,
+        };
+        sorted.push((key.to_bits() as i64, pos as u32));
+    }
+    sorted.sort_unstable_by(|a, b| {
+        f64::from_bits(a.0 as u64)
+            .partial_cmp(&f64::from_bits(b.0 as u64))
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.1.cmp(&b.1))
+    });
+    Some(Arc::new(sorted))
+}
+
 /// A NUMERIC range bound on a date field is epoch-MILLISECONDS — on a
 /// `date_nanos` field too — put onto the shadow's own scale (#889).
 ///
@@ -54119,6 +64028,82 @@ fn publish_prepublication<T>(
     }
 }
 
+/// Times in a row a `_forcemerge` retries a pass in which a batch stopped
+/// at the process memory limit and no batch merged, before it reports a
+/// 429 (#2917). A retry runs after the breaker's drain released caches,
+/// under the halved batch cap. A pass that merged any batch resets the
+/// count.
+pub const FORCE_MERGE_MEMORY_RETRIES: usize = 2;
+
+/// The `_forcemerge` memory-stop count after a pass in which a batch
+/// stopped at the process limit (#2917). A pass that merged `merged > 0`
+/// batches made progress, so the count restarts; only consecutive passes
+/// that merged nothing move it towards the 429.
+fn force_merge_memory_stops_after_pass(stops: usize, merged: usize) -> usize {
+    if merged > 0 {
+        0
+    } else {
+        stops + 1
+    }
+}
+
+/// Default bound on how long a `_forcemerge` pass waits for memory headroom
+/// without merging anything (#2917).
+pub const FORCE_MERGE_MEMORY_WAIT_DEFAULT: std::time::Duration =
+    std::time::Duration::from_secs(300);
+
+/// [`FORCE_MERGE_MEMORY_WAIT_DEFAULT`], or `XERJ_FORCEMERGE_MEMORY_WAIT_SECS`.
+fn force_merge_memory_wait() -> std::time::Duration {
+    std::env::var("XERJ_FORCEMERGE_MEMORY_WAIT_SECS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .map(std::time::Duration::from_secs)
+        .unwrap_or(FORCE_MERGE_MEMORY_WAIT_DEFAULT)
+}
+
+/// Wait, at most `bound`, for the parent memory breaker to release.
+async fn wait_for_breaker_release(bound: std::time::Duration) {
+    let started = std::time::Instant::now();
+    loop {
+        let engaged = crate::governor::global().is_some_and(|g| g.memory_breaker_engaged());
+        if !engaged || started.elapsed() >= bound {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+}
+
+/// The 429 a `_forcemerge` returns when the memory budget refused it
+/// (#2917). The reason reads like the parent breaker's, with the numbers.
+fn force_merge_memory_refusal(
+    index: &str,
+    segments: usize,
+    target: usize,
+    what: &str,
+    stops: usize,
+) -> EngineError {
+    const MIB: u64 = 1024 * 1024;
+    let (rss, limit, watermark) = crate::governor::global()
+        .map(|g| {
+            (
+                g.observed_rss_bytes(),
+                g.process_memory_limit_bytes(),
+                g.memory_watermark_bytes(),
+            )
+        })
+        .unwrap_or((0, 0, 0));
+    EngineError::Common(xerj_common::XerjError::circuit_breaking(format!(
+        "[parent] forcemerge of [{index}] refused to protect the memory limit: {what} \
+         (batches stopped: {stops}); rss={}MB, watermark={}MB, limit={}MB; the index keeps \
+         {segments} segments (target {target}) and no document was changed; retry when \
+         the node has more headroom, or raise limits.max_process_memory_mb / \
+         XERJ_MAX_PROCESS_MEMORY_MB",
+        rss / MIB,
+        watermark / MIB,
+        limit / MIB,
+    )))
+}
+
 /// Warm one just-written segment's read-path caches OUTSIDE the query
 /// path, BEFORE the segment becomes visible:
 ///  1. `StoredSlices` (decompressed stored section + per-doc offsets) —
@@ -54168,7 +64153,10 @@ fn warm_segment_at_publish(
     // the worst moment (the breaker only rejects; it cannot reclaim what
     // warming keeps re-adding). Skip when engaged — the next read
     // re-hydrates on demand, and warming resumes once memory frees up.
-    if crate::governor::global().is_some_and(|g| g.memory_breaker_engaged()) {
+    // #2427: also skip above the breaker's release level, so warming does
+    // not push a still-ingesting node back over the watermark
+    // (`ResourceGovernor::publish_warm_allowed`).
+    if crate::governor::global().is_some_and(|g| !g.publish_warm_allowed()) {
         return;
     }
     // 1. Stored slices.
@@ -54176,6 +64164,25 @@ fn warm_segment_at_publish(
         let built: Option<StoredSlices> = (|| {
             let reader = store.open_segment_arc(seg_id).ok()?;
             let raw = reader.section(SectionType::Stored).ok()??;
+            // #2427: size the warm BEFORE decompressing. A merged segment's
+            // stored section decodes to hundreds of MB (332 MB live in one
+            // late-ingest heap profile of the 1 GB gate) plus the column
+            // materialisation on top while it runs. When the hydration cache
+            // has no room the result is refused right after it is built, so
+            // the whole decode was a pure transient spike; and when the node
+            // is already within that many bytes of the RSS watermark, keeping
+            // it trips the parent breaker on the next sample. Either way the
+            // first query re-hydrates on demand (the pre-warm status quo).
+            let bound = stored_slices_bound(raw, expect_docs);
+            let rss_room = crate::governor::global().and_then(|g| {
+                let watermark = g.memory_watermark_bytes();
+                (watermark > 0).then(|| watermark.saturating_sub(g.observed_rss_bytes()))
+            });
+            if !publish_stored_warm_fits(&caches.budget, bound, rss_room) {
+                return None;
+            }
+            #[cfg(test)]
+            PUBLISH_STORED_WARM_DECODES.with(|n| n.set(n.get() + 1));
             let bytes = xerj_storage::stored_codec::decode_stored(raw).ok()?;
             if bytes.len() > u32::MAX as usize {
                 return None;
@@ -55174,6 +65181,17 @@ fn json_scalar_equal(dv: &Value, query_val: &Value) -> bool {
     }
     // Cross-type: number stored as string or vice versa.
     match (dv, query_val) {
+        // Two JSON numbers compare by value: serde_json's `Number` equality
+        // is representational, so a stored `10.0` was not equal to a queried
+        // `10`. Integers compare exactly (above 2^53 an f64 round-trip would
+        // merge neighbours); anything else compares as f64.
+        (Value::Number(a), Value::Number(b)) => match (a.as_i64(), b.as_i64()) {
+            (Some(x), Some(y)) => x == y,
+            _ => match (a.as_u64(), b.as_u64()) {
+                (Some(x), Some(y)) => x == y,
+                _ => a.as_f64() == b.as_f64(),
+            },
+        },
         (Value::String(s), Value::Number(n)) => s.parse::<f64>().ok() == n.as_f64(),
         (Value::Number(n), Value::String(s)) => n.as_f64() == s.parse::<f64>().ok(),
         // Cross-type: a boolean and its string spelling name the same
@@ -55468,12 +65486,13 @@ fn prune_missing_should_fields(q: &FtsQuery, has_field: &dyn Fn(&str) -> bool) -
 ///
 ///   * a schema field itself (`text_fields` ∪ `exact_fields` is exactly the
 ///     flat schema field list — see the construction in `search`), or
-///   * a dotted path whose prefix is a schema field.  Sub-fields carry no
-///     top-level FTS side-car of their own (`build_fts_field_configs` and
-///     the memtable indexer both key on top-level `_source` keys), so both
-///     multi-fields (`title.keyword` — shares the parent's source value)
-///     and object sub-paths (`user.name`) are served by the stored-doc
-///     scan's `get_field_value` fallback today.  Keeping their clause in
+///   * a dotted path whose prefix is a schema field.  Multi-fields
+///     (`title.keyword`, which shares the parent's source value) carry no
+///     FTS side-car of their own and are served by the stored-doc scan's
+///     `get_field_value` fallback. Object leaves (`user.name`) have had their
+///     own side-car since #3464, but a segment built before that does not,
+///     and the memtable indexer still keys on top-level `_source` keys.
+///     Keeping their clause in
 ///     the projection is what routes the query onto that scan (the
 ///     per-segment `fts_has_field` gate fails), so dropping them here would
 ///     change matching for MAPPED data — they must survive the filter.
@@ -55597,6 +65616,7 @@ fn collect_fts_query_fields(q: &FtsQuery, out: &mut Vec<String>) {
         // queried field" gate to check.
         FtsQuery::DocScores(_) => {}
         FtsQuery::MatchAll => {}
+        FtsQuery::ConstantScore(c) => collect_fts_query_fields(&c.query, out),
     }
 }
 
@@ -55658,6 +65678,9 @@ fn collect_fts_query_terms(q: &FtsQuery, out: &mut Vec<(String, String)>) {
                 collect_fts_query_terms(sub, out);
             }
         }
+        // Non-scoring like `filter`, but still executed: collected for the
+        // same reason.
+        FtsQuery::ConstantScore(c) => collect_fts_query_terms(&c.query, out),
     }
 }
 
@@ -55796,6 +65819,7 @@ fn query_node_to_fts(
         exact_fields,
         SegmentAnalyzerBinding::Standard,
         None,
+        DateDocs::Decline,
     )
 }
 
@@ -55827,6 +65851,229 @@ impl PinnedIds<'_> {
             PinnedIds::Probe => None,
             PinnedIds::Positions(map) => map.get(id).copied(),
         }
+    }
+}
+
+/// How the projection treats a `constant_score` over a date `range` with
+/// both bounds inclusive (#3492): the leaf a `*` field pattern adds for a
+/// `date` field. A `range` has no postings, so before this the leaf declined
+/// the projection and the whole query took the stored-doc scan, which scores
+/// one point per matched clause. With a date field in the mapping, every
+/// number in a field-less `query_string` (`hello 7`) would then lose BM25 for
+/// its words. The segment's doc-values range match set
+/// (`build_range_prefilter_cached`, built uncapped) becomes a
+/// [`FtsQuery::DocScores`] leaf scored as the constant, the same way #892
+/// projects the pinned kNN ids.
+#[derive(Clone, Copy)]
+enum DateDocs<'a> {
+    /// The leaf does not project (every caller outside the segment search).
+    Decline,
+    /// Shape probe for these fields: an empty leaf, so "does this project at
+    /// all?" answers yes, as [`PinnedIds::Probe`] does.
+    Probe(&'a DocSetFields),
+    /// One segment's match sets for these fields, by [`date_docs_key`] /
+    /// [`range_docs_key`]. The segment search builds a set for every leaf the
+    /// probe covers, or skips the projection for the segment.
+    Segment(&'a DocSetFields, &'a HashMap<String, Arc<PrefilterSet>>),
+}
+
+/// The fields whose `range` leaves [`DateDocs`] may resolve to a doc-values
+/// match set.
+struct DocSetFields {
+    /// Date fields with doc values: `constant_score` over a date range
+    /// (#3492).
+    dates: HashSet<String>,
+    /// Long / double fields with doc values: a `range` FILTER of a `bool`
+    /// with no `must` and at least one `should` (#3518, see
+    /// [`filter_ranges_as_doc_sets`]). Date fields are left out: their
+    /// string bounds round (`lte: "2020-01-01"` is the end of that day), and
+    /// the stored-doc scan stays the reference for them.
+    ranges: HashSet<String>,
+}
+
+impl DateDocs<'_> {
+    fn fields(&self) -> Option<&DocSetFields> {
+        match self {
+            DateDocs::Decline => None,
+            DateDocs::Probe(fields) | DateDocs::Segment(fields, _) => Some(fields),
+        }
+    }
+
+    fn covers(&self, q: &QueryNode) -> bool {
+        match (self.fields(), date_docs_key(q)) {
+            (Some(fields), Some((field, _))) => fields.dates.contains(field),
+            _ => false,
+        }
+    }
+
+    fn resolve(&self, q: &QueryNode, score: f32) -> Option<FtsQuery> {
+        let (_, key) = date_docs_key(q)?;
+        self.resolve_key(&key, score)
+    }
+
+    /// #3518: whether `q` is a `range` filter leaf [`Self::resolve_range`]
+    /// answers.
+    fn covers_range(&self, q: &QueryNode) -> bool {
+        match (self.fields(), range_docs_key(q)) {
+            (Some(fields), Some((field, _))) => fields.ranges.contains(field),
+            _ => false,
+        }
+    }
+
+    /// #3518: the segment's exact match set of the `range` leaf `q`, as a
+    /// filter (the score is unused). `None` in a segment with no set for it:
+    /// the caller then declines the whole projection, because the probe
+    /// already counted the leaf as projected and a dropped filter would
+    /// widen the match set.
+    fn resolve_range(&self, q: &QueryNode) -> Option<FtsQuery> {
+        let (_, key) = range_docs_key(q)?;
+        self.resolve_key(&key, 0.0)
+    }
+
+    fn resolve_key(&self, key: &str, score: f32) -> Option<FtsQuery> {
+        let docs: Vec<(u32, f32)> = match self {
+            DateDocs::Decline => return None,
+            DateDocs::Probe(_) => Vec::new(),
+            DateDocs::Segment(_, sets) => sets
+                .get(key)?
+                .sorted
+                .iter()
+                .map(|&pos| (pos, score))
+                .collect(),
+        };
+        Some(FtsQuery::DocScores(xerj_fts::search::DocScoresQuery::new(
+            docs,
+        )))
+    }
+}
+
+/// #3518: whether a `bool`'s `range` filters project as doc-values match
+/// sets ([`DateDocs::resolve_range`]): no `must` and at least one `should`.
+///
+/// A `range` has no postings, so such a filter used to be skipped and
+/// re-applied by the residual gate. With no `must`, that left the FTS bool
+/// with only its `should` clauses, which then became REQUIRED (#3507), so the
+/// projection was declined and the whole bool took the stored-doc scan. The
+/// range's exact match set keeps the filter in the FTS bool: it narrows the
+/// hits, and the `should` clauses stay optional (or follow
+/// `minimum_should_match`) and add their BM25, as ES scores them.
+fn filter_ranges_as_doc_sets(must: &[QueryNode], should: &[QueryNode]) -> bool {
+    must.is_empty() && !should.is_empty()
+}
+
+/// The field and cache key of a `range` leaf [`DateDocs::resolve_range`] can
+/// resolve: at least one bound, not lenient (a lenient range lowered from a
+/// `query_string` keeps the existing paths).
+fn range_docs_key(q: &QueryNode) -> Option<(&str, String)> {
+    match q {
+        QueryNode::Range {
+            field,
+            gte,
+            gt,
+            lte,
+            lt,
+            lenient: false,
+            ..
+        } if gte.is_some() || gt.is_some() || lte.is_some() || lt.is_some() => {
+            let b = |v: &Option<Value>| v.as_ref().map(Value::to_string).unwrap_or_default();
+            Some((
+                field.as_str(),
+                format!(
+                    "{field}\u{2}{}\u{1}{}\u{1}{}\u{1}{}",
+                    b(gte),
+                    b(gt),
+                    b(lte),
+                    b(lt)
+                ),
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// The field and cache key of a date leaf [`DateDocs`] can resolve: a
+/// `range` with resolved string bounds `gte` and `lte`, nothing else.
+fn date_docs_key(q: &QueryNode) -> Option<(&str, String)> {
+    match q {
+        QueryNode::Range {
+            field,
+            gte: Some(Value::String(lo)),
+            gt: None,
+            lte: Some(Value::String(hi)),
+            lt: None,
+            boost: None,
+            ..
+        } => Some((field.as_str(), format!("{field}\u{1}{lo}\u{1}{hi}"))),
+        _ => None,
+    }
+}
+
+/// The fields (object leaves by dotted path) with doc values whose `range`
+/// leaves [`DateDocs`] may resolve.
+fn date_doc_field_names(schema: &Schema) -> DocSetFields {
+    let mut out = DocSetFields {
+        dates: HashSet::new(),
+        ranges: HashSet::new(),
+    };
+    for (path, f) in pattern_field_paths(schema) {
+        if !f.options.doc_values {
+            continue;
+        }
+        match f.field_type {
+            FieldType::Date => {
+                out.dates.insert(path);
+            }
+            FieldType::Long | FieldType::Double => {
+                out.ranges.insert(path);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The leaves in `q` [`DateDocs`] resolves: `constant_score` date leaves
+/// (#3492) and the #3518 `range` filters, through `bool`, `dis_max`,
+/// `constant_score`, `boost` and `_name`, the shapes the projection walks.
+fn collect_date_docs_leaves<'q>(
+    q: &'q QueryNode,
+    fields: &DocSetFields,
+    out: &mut Vec<(&'q QueryNode, bool)>,
+) {
+    match q {
+        QueryNode::Constant { query, .. } => match date_docs_key(query) {
+            Some((field, _)) if fields.dates.contains(field) => out.push((query, false)),
+            _ => collect_date_docs_leaves(query, fields, out),
+        },
+        QueryNode::Boosted { query, .. } | QueryNode::Named { query, .. } => {
+            collect_date_docs_leaves(query, fields, out)
+        }
+        QueryNode::Bool {
+            must,
+            should,
+            must_not,
+            filter,
+            ..
+        } => {
+            let ranges = filter_ranges_as_doc_sets(must, should);
+            for c in filter {
+                match range_docs_key(c) {
+                    Some((field, _)) if ranges && fields.ranges.contains(field) => {
+                        out.push((c, true))
+                    }
+                    _ => collect_date_docs_leaves(c, fields, out),
+                }
+            }
+            for c in must.iter().chain(should).chain(must_not) {
+                collect_date_docs_leaves(c, fields, out);
+            }
+        }
+        QueryNode::DisMax { queries, .. } => {
+            for c in queries {
+                collect_date_docs_leaves(c, fields, out);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -55949,6 +66196,7 @@ fn query_node_to_fts_projected(
     keyword_fields: &std::collections::HashSet<String>,
     binding: SegmentAnalyzerBinding<'_>,
     pinned: Option<PinnedIds<'_>>,
+    date_docs: DateDocs<'_>,
 ) -> Option<FtsQuery> {
     // #892: the pinned kNN disjunct, resolved to this segment's positions.
     // Checked before the `match` because the sub-tree IS a `Bool` and would
@@ -55972,18 +66220,34 @@ fn query_node_to_fts_projected(
         }
         QueryNode::MatchNone => None,
         // `constant_score`: MATCHING is the inner query's (so text filters
-        // keep the inverted-index path); the wrapper's constant score is
-        // applied post-hoc by the top-level override in `search` (the
-        // keyword-schema shape is served bit-exactly by `scored_columnar`
-        // before this projection is ever consulted).
-        QueryNode::Constant { query, .. } => query_node_to_fts_projected(
+        // keep the inverted-index path), and every match scores exactly the
+        // wrapper's boost. #2654: this used to return the inner projection
+        // bare and rely on the top-level override in `search`, which only
+        // sees a top-level `constant_score`; nested in a `bool` on flushed
+        // segments, the clause added the inner BM25 instead of the boost.
+        // (The keyword-schema shape is served bit-exactly by
+        // `scored_columnar` before this projection is ever consulted.)
+        // #3492: a `constant_score` date `range` (the `*` pattern's date
+        // leaf) becomes this segment's doc-values match set, scored as the
+        // constant, so a query mixing words and a date keeps its postings.
+        QueryNode::Constant { query, score } if date_docs.covers(query) => {
+            date_docs.resolve(query, *score)
+        }
+        QueryNode::Constant { query, score } => query_node_to_fts_projected(
             query,
             text_fields,
             exact_fields,
             keyword_fields,
             binding,
             pinned,
-        ),
+            date_docs,
+        )
+        .map(|inner| {
+            FtsQuery::ConstantScore(Box::new(xerj_fts::search::ConstantScoreQuery {
+                query: inner,
+                score: *score,
+            }))
+        }),
         QueryNode::Match {
             field,
             query,
@@ -56197,6 +66461,7 @@ fn query_node_to_fts_projected(
                             terms: terms.clone(),
                             slop: *slop,
                             boost: *fb,
+                            positions: Vec::new(),
                         })
                     });
                 }
@@ -56344,6 +66609,7 @@ fn query_node_to_fts_projected(
                         keyword_fields,
                         binding,
                         pinned,
+                        date_docs,
                     )
                 })
                 .collect();
@@ -56420,6 +66686,9 @@ fn query_node_to_fts_projected(
             // scan (whose base is all docs) answers, exactly as a `must_not`-
             // only keyword `term` (which never projects) already does.
             let mut projected_positive = false;
+            // #3507: which clause kinds actually reached the FTS bool.
+            let mut projected_filter = false;
+            let mut projected_should = false;
             // CRITICAL: if a `must` child can't be projected to FTS we
             // CANNOT lift just the projectable subset — the bool would
             // become more permissive than the original query.  Return
@@ -56433,6 +66702,7 @@ fn query_node_to_fts_projected(
                     keyword_fields,
                     binding,
                     pinned,
+                    date_docs,
                 )?;
                 bool_q = bool_q.must(fq);
                 projected_positive = true;
@@ -56450,7 +66720,19 @@ fn query_node_to_fts_projected(
             // #361: these used to be projected as `must`, which made
             // `bool{must:[text], filter:[term]}` score the filter's BM25 on
             // top of the text clause and reorder the page.
+            let ranges_as_doc_sets = filter_ranges_as_doc_sets(must, should);
             for sub in filter {
+                // #3518: a numeric `range` filter beside `should` clauses and
+                // no `must` projects as its exact doc-values match set. A
+                // segment without that set declines the whole projection
+                // (`?`): the probe counted the filter as projected, so the
+                // residual gate is off and skipping it would widen the hits.
+                if ranges_as_doc_sets && date_docs.covers_range(sub) {
+                    bool_q = bool_q.filter(date_docs.resolve_range(sub)?);
+                    projected_filter = true;
+                    projected_positive = true;
+                    continue;
+                }
                 // #361: a non-projecting filter child (e.g. `exists`,
                 // non-numeric `range`) is a NON-SCORING residual — skip it
                 // (instead of `?`-aborting the whole projection) so the scoring
@@ -56466,8 +66748,10 @@ fn query_node_to_fts_projected(
                     keyword_fields,
                     binding,
                     pinned,
+                    date_docs,
                 ) {
                     bool_q = bool_q.filter(fq);
+                    projected_filter = true;
                     projected_positive = true;
                 }
             }
@@ -56499,8 +66783,10 @@ fn query_node_to_fts_projected(
                     keyword_fields,
                     binding,
                     pinned,
+                    date_docs,
                 )?;
                 bool_q = bool_q.should(fq);
+                projected_should = true;
                 projected_positive = true;
             }
             // `must_not` children that don't project are similar: dropping
@@ -56510,6 +66796,26 @@ fn query_node_to_fts_projected(
                 // non-scoring residual — skip it (don't `?`-abort); the
                 // `residual_gate` pass in `search` re-excludes it via
                 // `doc_matches_query` over the original query.
+                //
+                // #3507: a child that projects but NOT exactly — a nested
+                // `bool` that skipped its own residual `filter`/`must_not` —
+                // projects a SUPERSET of its matches. Negating a superset
+                // excludes true hits, and the residual gate can only remove
+                // docs, never restore them (`bool{must:[match t:b],
+                // must_not:[bool{must:[match t:x], filter:[range n<=5]}]}`
+                // lost every `b x` doc with n > 5 after `_flush`). Leave such
+                // a child to the gate as a whole.
+                if bool_has_nonprojectable_nonscoring(
+                    sub,
+                    text_fields,
+                    exact_fields,
+                    keyword_fields,
+                    binding,
+                    pinned,
+                    date_docs,
+                ) {
+                    continue;
+                }
                 if let Some(fq) = query_node_to_fts_projected(
                     sub,
                     text_fields,
@@ -56517,9 +66823,31 @@ fn query_node_to_fts_projected(
                     keyword_fields,
                     binding,
                     pinned,
+                    date_docs,
                 ) {
                     bool_q = bool_q.must_not(fq);
                 }
+            }
+            // #3507: a skipped residual `filter` can leave the FTS bool with
+            // only `should` clauses, and a should-only bool REQUIRES one of
+            // them — while in the original, the `filter` makes every `should`
+            // optional (default `minimum_should_match` 0). The projection is
+            // then a SUBSET (`bool{filter:[range], should:[match cat],
+            // must_not:[match dog]}` kept only the `cat` docs after `_flush`),
+            // which no residual pass can widen. FTS cannot enumerate "all
+            // docs" for the optional clauses, so decline: the stored scan
+            // answers the whole bool.
+            //
+            // #3518: an explicit `minimum_should_match: 0` is the same shape
+            // (the FTS bool applied 0 but still enumerated only the `should`
+            // docs, so `filter`-only matches were lost).
+            if must.is_empty()
+                && !filter.is_empty()
+                && !projected_filter
+                && projected_should
+                && matches!(minimum_should_match, None | Some(MinShouldMatch::Fixed(0)))
+            {
+                return None;
             }
             if !projected_positive {
                 return None;
@@ -56669,11 +66997,13 @@ fn query_node_to_fts_projected(
                         b,
                     )));
                 }
+                let (terms, positions) = phrase_terms_and_positions(&tokens);
                 return Some(FtsQuery::Phrase(xerj_fts::search::PhraseQuery {
                     field: field.clone(),
-                    terms: tokens.iter().map(|t| t.text.clone()).collect(),
+                    terms,
                     slop: 0,
                     boost: b,
+                    positions,
                 }));
             }
             None
@@ -56922,6 +67252,7 @@ fn bool_has_nonprojectable_nonscoring(
     keyword_fields: &std::collections::HashSet<String>,
     binding: SegmentAnalyzerBinding<'_>,
     pinned: Option<PinnedIds<'_>>,
+    date_docs: DateDocs<'_>,
 ) -> bool {
     // #892: the #825 pinned sub-tree projects WHOLE (to a `DocScores` leaf),
     // so its internal `filter: [Ids{…}]` accelerator is never consulted by the
@@ -56940,7 +67271,13 @@ fn bool_has_nonprojectable_nonscoring(
             filter,
             ..
         } => {
-            for sub in filter.iter().chain(must_not.iter()) {
+            // #3518: these `range` filters project as exact doc-values sets
+            // (the `Bool` arm of `query_node_to_fts_projected`): no gate.
+            let ranges_as_doc_sets = filter_ranges_as_doc_sets(must, should);
+            let gated_filters = filter
+                .iter()
+                .filter(|sub| !(ranges_as_doc_sets && date_docs.covers_range(sub)));
+            for sub in gated_filters.chain(must_not.iter()) {
                 if query_node_to_fts_projected(
                     sub,
                     text_fields,
@@ -56948,6 +67285,7 @@ fn bool_has_nonprojectable_nonscoring(
                     keyword_fields,
                     binding,
                     pinned,
+                    date_docs,
                 )
                 .is_none()
                 {
@@ -56966,6 +67304,7 @@ fn bool_has_nonprojectable_nonscoring(
                         keyword_fields,
                         binding,
                         pinned,
+                        date_docs,
                     )
                 })
         }
@@ -56976,6 +67315,7 @@ fn bool_has_nonprojectable_nonscoring(
             keyword_fields,
             binding,
             pinned,
+            date_docs,
         ),
         _ => false,
     }
@@ -57048,6 +67388,48 @@ fn compute_field_value_factor(fvf: &FieldValueFactor, source: &Value) -> f32 {
         _ => None,
     });
     fvf_score_from_raw(fvf, raw)
+}
+
+/// The ES error a `field_value_factor` with no `missing` raises on a scored
+/// doc that has no value for its field (#3512): an
+/// `illegal_argument_exception`, 400. Read for semantics only, no code copied:
+/// ES `FieldValueFactorFunction` throws when the doc has no doc value and
+/// `missing` is unset, and an unmapped field reads as no value. XERJ scored
+/// the doc as 0.0.
+fn fvf_missing_value_reason(field: &str) -> String {
+    format!("Missing value for field [{field}]")
+}
+
+/// Whether `source` has no value for `field`: absent, `null`, or an array of
+/// only `null`s.
+fn fvf_value_absent(field: &str, source: &Value) -> bool {
+    match get_field_value(source, field) {
+        None | Some(Value::Null) => true,
+        Some(Value::Array(values)) => values.iter().all(Value::is_null),
+        Some(_) => false,
+    }
+}
+
+/// The field of the first `field_value_factor` with no `missing` that applies
+/// to `source` (no `filter`, or a `filter` the doc matches) while the doc has
+/// no value for its field ([`fvf_value_absent`]).
+fn fvf_field_without_value<'f>(
+    functions: &'f [ScoreFunction],
+    source: &Value,
+    schema: &Schema,
+) -> Option<&'f str> {
+    functions.iter().find_map(|func| {
+        let fvf = func.field_value_factor.as_ref()?;
+        if fvf.missing.is_some() || !fvf_value_absent(&fvf.field, source) {
+            return None;
+        }
+        if let Some(filter) = &func.filter {
+            if !doc_matches_query_typed(filter, source, schema) {
+                return None;
+            }
+        }
+        Some(fvf.field.as_str())
+    })
 }
 
 /// Gate + extractor for the columnar `function_score` fast path.
@@ -58388,6 +68770,32 @@ fn scored_fast_plan(
                 must_not: Vec::new(),
                 score: *score,
             })
+        }
+        // #3524: a boosted filter-only `bool` (`bool{filter, boost: 2}`) is
+        // the same Filtered plan; its score is `boost × 0.0`.
+        QueryNode::Boosted {
+            boost,
+            query: inner,
+        } if boost.is_finite() && *boost >= 0.0 && is_filter_context_bool(inner) => {
+            match scored_fast_plan(
+                inner,
+                request,
+                _size,
+                keyword_fields,
+                numeric_fields,
+                boolean_fields,
+            )? {
+                ScoredPlan::Filtered {
+                    filter,
+                    must_not,
+                    score,
+                } => Some(ScoredPlan::Filtered {
+                    filter,
+                    must_not,
+                    score: score * *boost,
+                }),
+                _ => None,
+            }
         }
         // Scoring bool / dis_max tree, possibly `Boosted`-wrapped, or a
         // bare scoring leaf (wrapped as a single-must bool — Σ over one
@@ -61330,6 +71738,118 @@ mod highlight_multibyte_tests {
         assert_eq!(next_term_match("rewild", "wild*", 0), None);
     }
 
+    fn hl_terms(query: serde_json::Value) -> Vec<String> {
+        extract_highlight_terms(&xerj_query::parse_query(&query).expect("query parses"))
+    }
+
+    #[test]
+    fn cjk_match_phrase_highlights_inside_an_unspaced_run() {
+        let text = "我喜欢北京的天气 and the weather in Beijing";
+        let (lower, map) = build_lower_offset_map(text);
+        let terms = hl_terms(serde_json::json!({"match_phrase": {"body": "北京"}}));
+        assert_eq!(terms, vec!["北京".to_string()]);
+        let frags = build_highlight_fragments(text, &lower, &map, &terms, "<em>", "</em>", 150, 3);
+        assert_eq!(
+            frags,
+            vec![format!(
+                "我喜欢<em>北京</em>的天气 and the weather in Beijing"
+            )]
+        );
+        let full = highlight_full_text(text, &lower, &map, &terms, "<em>", "</em>");
+        assert_eq!(full, "我喜欢<em>北京</em>的天气 and the weather in Beijing");
+
+        for (text, term) in [
+            ("東京都に住んでいます", "東京"),
+            ("東京都に住んでいます", "住んで"),
+            ("서울에서 만나요", "서울"),
+        ] {
+            let (lower, map) = build_lower_offset_map(text);
+            let full = highlight_full_text(text, &lower, &map, &[term.to_string()], "[", "]");
+            assert!(
+                full.contains(&format!("[{term}]")),
+                "{text} / {term}: {full}"
+            );
+        }
+    }
+
+    #[test]
+    fn cjk_match_tags_the_query_pairs_the_document_holds() {
+        let terms = hl_terms(serde_json::json!({"match": {"body": "北京天气"}}));
+        for t in ["北京", "京天", "天气", "北京天气"] {
+            assert!(terms.contains(&t.to_string()), "{t} in {terms:?}");
+        }
+        let text = "我喜欢北京的天气";
+        let (lower, map) = build_lower_offset_map(text);
+        let full = highlight_full_text(text, &lower, &map, &terms, "<em>", "</em>");
+        assert_eq!(full, "我喜欢<em>北京</em>的<em>天气</em>");
+        let text = "北京天气很好";
+        let (lower, map) = build_lower_offset_map(text);
+        let full = highlight_full_text(text, &lower, &map, &terms, "<em>", "</em>");
+        assert_eq!(
+            full, "<em>北京天气</em>很好",
+            "adjacent pairs merge into one tag"
+        );
+
+        // A phrase keeps the whole run; mixed tokens split at the script edge.
+        let phrase = hl_terms(serde_json::json!({"multi_match": {
+            "query": "北京天气", "fields": ["body"], "type": "phrase"}}));
+        assert_eq!(phrase, vec!["北京天气".to_string()]);
+        let mixed = hl_terms(serde_json::json!({"match": {"body": "iPhone手机"}}));
+        assert!(mixed.contains(&"iphone".to_string()), "{mixed:?}");
+        assert!(mixed.contains(&"手机".to_string()), "{mixed:?}");
+        let single = hl_terms(serde_json::json!({"match": {"body": "京"}}));
+        assert_eq!(single, vec!["京".to_string()]);
+    }
+
+    #[test]
+    fn every_cjk_match_hit_gets_a_highlight() {
+        let hit = |id: &str, body: &str| -> Hit {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "score": 1.0, "_source": {"body": body},
+                "sort": [], "matched_queries": [],
+            }))
+            .expect("hit")
+        };
+        let hl: HighlightRequest =
+            serde_json::from_value(serde_json::json!({"fields": {"body": {}}})).expect("hl");
+        let query = xerj_query::parse_query(&serde_json::json!({"match": {"body": "北京天气"}}))
+            .expect("query");
+        let hits = apply_highlight(
+            vec![
+                hit("pair", "我喜欢北京的天气"),
+                hit("char", "東京都に住んでいます"),
+                hit("none", "nothing here"),
+            ],
+            &hl,
+            &query,
+        );
+        let body = |h: &Hit| h.highlight.as_ref().map(|m| m["body"].clone());
+        assert_eq!(
+            body(&hits[0]),
+            Some(vec!["我喜欢<em>北京</em>的<em>天气</em>".to_string()]),
+            "pairs win where they occur: no lone 北 or 天 tags"
+        );
+        assert_eq!(
+            body(&hits[1]),
+            Some(vec!["東<em>京</em>都に住んでいます".to_string()]),
+            "a hit that matched on one character still shows it"
+        );
+        assert_eq!(body(&hits[2]), None);
+    }
+
+    #[test]
+    fn cjk_boundaries_leave_latin_whole_word_rules_alone() {
+        assert!(next_term_match("北京abc", "abc", 0).is_some());
+        assert!(next_term_match("abc北京", "abc", 0).is_some());
+        assert_eq!(next_term_match("xabc北京", "abc", 0), None);
+        assert_eq!(next_term_match("for", "or", 0), None);
+        assert_eq!(next_term_match("sector", "or", 0), None);
+        let text = "a wildcard北京 and wild cats";
+        let (lower, map) = build_lower_offset_map(text);
+        let full = highlight_full_text(text, &lower, &map, &["wild*".to_string()], "[", "]");
+        assert_eq!(full, "a [wildcard]北京 and [wild] cats");
+    }
+
     #[test]
     fn fragment_highlight_after_multibyte_does_not_panic() {
         let text = "İstanbul cafe";
@@ -63639,6 +74159,7 @@ mod flush_memory_integration_tests {
             warm_caches,
             idx.name.as_str().to_string(),
             std::time::Duration::from_secs(30),
+            Arc::clone(&idx.finalize_gate),
             Some(hook),
         )
         .await;
@@ -63846,11 +74367,43 @@ mod unwrap_single_clause_643_wrapper_tests {
     }
 }
 
+/// #2431: in-segment cooperative deadline poll. The segment walk checks the
+/// request deadline between segments, but one large segment is otherwise an
+/// uninterruptible unit, so every per-segment hydration / collection loop
+/// polls this on its first item and every 256 after (the same cadence as
+/// `scan_stored_section_into` and the memtable scan).
+#[inline]
+fn segment_deadline_hit(scanned: usize, deadline: Option<std::time::Instant>) -> bool {
+    scanned & 0xFF == 0 && deadline.is_some_and(|dl| std::time::Instant::now() >= dl)
+}
+
+/// Whether the between-segment deadline gate (and the FTS searcher's own
+/// deadline) are armed. Always true outside tests; the #2431 tests switch it
+/// off with `INNER_DEADLINE_ONLY` so an expired request reaches the
+/// in-segment loops and the test proves THOSE polls stop it.
+#[inline]
+fn fanout_deadline_armed() -> bool {
+    #[cfg(test)]
+    {
+        !INNER_DEADLINE_ONLY.with(|c| c.get())
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
+}
+
 #[cfg(test)]
 thread_local! {
+    /// #2431 test hook: see [`fanout_deadline_armed`].
+    pub(crate) static INNER_DEADLINE_ONLY: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
     /// #577 fail-before instrument: the high-water mark of `all_hits.len()`
     /// reached inside the `residual_gate` per-segment loop.
     pub(crate) static RESIDUAL_HITS_PEAK: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    /// How many segment hits the `residual_gate` loop decoded and re-tested.
+    pub(crate) static RESIDUAL_HITS_DECODED: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
     /// #892 fail-before instrument: how many segments the search answered
     /// from the inverted index (`fts_handled`) and how many it answered by
@@ -63861,6 +74414,109 @@ thread_local! {
         const { std::cell::Cell::new(0) };
     pub(crate) static SEG_STORED_SCANS: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+mod segment_inner_deadline_2431_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Disarms the between-segment gate and the FTS searcher deadline for the
+    /// guard's lifetime, so only the in-segment loop polls can stop a search.
+    struct InnerDeadlineOnly;
+    impl InnerDeadlineOnly {
+        fn arm() -> Self {
+            INNER_DEADLINE_ONLY.with(|c| c.set(true));
+            InnerDeadlineOnly
+        }
+    }
+    impl Drop for InnerDeadlineOnly {
+        fn drop(&mut self) {
+            INNER_DEADLINE_ONLY.with(|c| c.set(false));
+        }
+    }
+
+    async fn flushed_index(name: &str, n: usize) -> (tempfile::TempDir, crate::Engine) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.server.data_dir = dir.path().to_string_lossy().into_owned();
+        let engine = crate::Engine::new(config).unwrap();
+        engine.create_index(name, Schema::empty()).unwrap();
+        let idx = engine.get_index(name).unwrap();
+        for i in 0..n {
+            idx.index_document(Some(format!("d{i}")), json!({"body": "alpha beta", "n": i}))
+                .await
+                .unwrap();
+        }
+        idx.flush().await.unwrap();
+        (dir, engine)
+    }
+
+    /// #2431: an expired request that gets past the segment fan-out must be
+    /// stopped by the residual-gate loop itself (per-hit source read + query
+    /// re-test), not walk every match. Fail-before: with the hook on, the loop
+    /// had no poll, so the search ran to completion with `timed_out: false`.
+    #[tokio::test]
+    async fn residual_gate_loop_stops_at_the_search_deadline() {
+        let (_dir, engine) = flushed_index("deadline-2431-residual", 2000).await;
+        let idx = engine.get_index("deadline-2431-residual").unwrap();
+        let body = json!({
+            "size": 10,
+            "query": {"bool": {
+                "must": [{"match": {"body": "alpha"}}],
+                "filter": [{"range": {"n": {"gte": 0}}}]
+            }}
+        });
+        let _hook = InnerDeadlineOnly::arm();
+
+        RESIDUAL_HITS_PEAK.with(|c| c.set(0));
+        let mut expired = xerj_query::parse_request(&body).unwrap();
+        expired.timeout_ms = Some(0);
+        let partial = idx.search(&expired).await.unwrap();
+        assert!(
+            partial.timed_out,
+            "an expired deadline must stop the residual-gate loop and report timed_out"
+        );
+        assert_eq!(
+            RESIDUAL_HITS_PEAK.with(|c| c.get()),
+            0,
+            "the loop must stop before admitting any hit"
+        );
+
+        let mut live = xerj_query::parse_request(&body).unwrap();
+        live.timeout_ms = Some(60_000);
+        let full = idx.search(&live).await.unwrap();
+        assert!(!full.timed_out, "a live deadline must not trip");
+        assert_eq!(full.total.value, 2000);
+        assert_eq!(full.hits.len(), 10);
+    }
+
+    /// #2431: the same for the sorted paths (dv-sorted candidate hydration /
+    /// FTS hit hydration under a sort), which walk every match of a segment.
+    #[tokio::test]
+    async fn sorted_segment_paths_stop_at_the_search_deadline() {
+        let (_dir, engine) = flushed_index("deadline-2431-sorted", 2000).await;
+        let idx = engine.get_index("deadline-2431-sorted").unwrap();
+        let _hook = InnerDeadlineOnly::arm();
+        for body in [
+            json!({"size": 10, "query": {"range": {"n": {"gte": 0}}}, "sort": [{"n": "asc"}]}),
+            json!({"size": 10, "query": {"match": {"body": "alpha"}}, "sort": [{"n": "desc"}]}),
+        ] {
+            let mut expired = xerj_query::parse_request(&body).unwrap();
+            expired.timeout_ms = Some(0);
+            let partial = idx.search(&expired).await.unwrap();
+            assert!(
+                partial.timed_out,
+                "expired deadline must report timed_out for {body}"
+            );
+
+            let mut live = xerj_query::parse_request(&body).unwrap();
+            live.timeout_ms = Some(60_000);
+            let full = idx.search(&live).await.unwrap();
+            assert!(!full.timed_out, "a live deadline must not trip for {body}");
+            assert_eq!(full.hits.len(), 10, "full page for {body}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -63923,6 +74579,102 @@ mod residual_gate_trim_577_tests {
             peak <= 513,
             "residual survivors must stay O(page cap), not O(matches): peak={peak} (N={N})"
         );
+    }
+
+    /// Read-under-write bool collapse: with ONE document in the memtable,
+    /// `bool{must:[keyword match], filter:[range]}` loses the columnar scored
+    /// path and takes the residual pass, which decoded and re-tested every
+    /// match of every segment to tally `hits.total` (6.6 s at 1.4M matches
+    /// under a bulk writer). With the doc-values shortcut holding the exact
+    /// total, each segment now stops after its own best page. Fail-before:
+    /// the residual pass decoded every `ok` hit (2,000 here). Page and total
+    /// must equal the same query with `min_score: 0`, which stays unbounded.
+    #[tokio::test]
+    async fn residual_gate_stops_counting_when_the_shortcut_is_exact() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.server.data_dir = dir.path().to_string_lossy().into_owned();
+        // One segment per flush, so each segment holds more matches than
+        // the page cap and the per-segment stop can fire.
+        config.engine.ingest_shards = 1;
+        let engine = crate::Engine::new(config).unwrap();
+        let mut schema = Schema::empty();
+        schema
+            .add_field(FieldConfig::new("status", FieldType::Keyword))
+            .unwrap();
+        schema
+            .add_field(FieldConfig::new("n", FieldType::Long))
+            .unwrap();
+        engine.create_index("residual-ruw", schema).unwrap();
+        let idx = engine.get_index("residual-ruw").unwrap();
+        idx.abort_background_tasks();
+
+        // Two flushed segments of 2,000 docs; half `ok`, n = 0..3999.
+        for batch in 0..2u64 {
+            for i in batch * 2000..(batch + 1) * 2000 {
+                let status = if i % 2 == 0 { "ok" } else { "err" };
+                idx.index_document(Some(format!("d{i}")), json!({"status": status, "n": i}))
+                    .await
+                    .unwrap();
+            }
+            idx.flush().await.unwrap();
+        }
+        // One unflushed doc: the memtable is no longer empty.
+        idx.index_document(Some("m0".into()), json!({"status": "ok", "n": 9000}))
+            .await
+            .unwrap();
+        assert_eq!(idx.memtable.doc_count(), 1);
+        assert_eq!(idx.store.snapshot().segments.len(), 2);
+
+        // ok docs with n >= 200: 1,900 in segments + the memtable doc.
+        let expected_total = 1901u64;
+        for size in [10usize, 300] {
+            let body = json!({
+                "size": size,
+                "track_total_hits": true,
+                "query": {"bool": {
+                    "must": [{"match": {"status": "ok"}}],
+                    "filter": [{"range": {"n": {"gte": 200}}}]
+                }}
+            });
+            let mut reference_body = body.clone();
+            reference_body["min_score"] = json!(0.0);
+
+            RESIDUAL_HITS_DECODED.with(|c| c.set(0));
+            let bounded = idx
+                .search(&xerj_query::parse_request(&body).unwrap())
+                .await
+                .unwrap();
+            let bounded_decoded = RESIDUAL_HITS_DECODED.with(|c| c.get());
+
+            // `min_score` keeps the bounded stop off (and takes another
+            // route), so it is an independent answer to compare against.
+            let reference = idx
+                .search(&xerj_query::parse_request(&reference_body).unwrap())
+                .await
+                .unwrap();
+
+            assert_eq!(reference.total.value, expected_total, "size {size}");
+            assert_eq!(bounded.total.value, expected_total, "size {size}");
+            let ids = |r: &SearchResult| r.hits.iter().map(|h| h.id.clone()).collect::<Vec<_>>();
+            assert_eq!(
+                ids(&bounded),
+                ids(&reference),
+                "page must not change (size {size})"
+            );
+            assert_eq!(bounded.hits.len(), size);
+            // 2,000 `ok` hits sit in the two segments; the old pass decoded
+            // every one of them.
+            assert!(
+                bounded_decoded > 0,
+                "the residual pass must have run for this query (size {size})"
+            );
+            assert!(
+                bounded_decoded < 2000,
+                "the residual pass must stop once each segment holds its page: \
+                 decoded {bounded_decoded} of 2000 ok hits (size {size})"
+            );
+        }
     }
 }
 
@@ -64085,6 +74837,7 @@ mod pinned_knn_fts_892_tests {
                 &empty,
                 SegmentAnalyzerBinding::Standard,
                 None,
+                DateDocs::Decline,
             )
             .is_none(),
             "no resolver ⇒ the pinned sub-tree must still decline"
@@ -64100,6 +74853,7 @@ mod pinned_knn_fts_892_tests {
             &empty,
             SegmentAnalyzerBinding::Standard,
             Some(PinnedIds::Positions(&positions)),
+            DateDocs::Decline,
         )
         .expect("a resolvable pinned sub-tree must project");
         match projected {
@@ -64177,6 +74931,207 @@ mod pinned_knn_fts_892_tests {
     }
 }
 
+/// #3018 — a hybrid leg leaves `_source` unread (`defer_source`), and the
+/// hybrid executor reads the fused page alone, as the version the leg scored.
+#[cfg(test)]
+mod hybrid_deferred_source_tests {
+    use super::*;
+    use serde_json::json;
+    use xerj_common::config::Config;
+    use xerj_common::types::{FieldConfig, FieldType, Schema};
+
+    const DIMS: usize = 8;
+
+    fn vector(i: usize) -> Vec<f32> {
+        (0..DIMS)
+            .map(|d| (((i * 31 + d * 17) % 97) as f32 / 97.0) - 0.5)
+            .collect()
+    }
+
+    fn body(i: usize) -> String {
+        let words = ["alpha", "beta", "gamma", "delta"];
+        let mut tokens: Vec<&str> = Vec::new();
+        for (w, word) in words.iter().enumerate() {
+            for _ in 0..((i + w * 3) % 4) {
+                tokens.push(word);
+            }
+        }
+        tokens.resize(10, "filler");
+        tokens.join(" ")
+    }
+
+    async fn index_with(docs: usize) -> (tempfile::TempDir, crate::Engine, Arc<Index>) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.server.data_dir = dir.path().to_string_lossy().into_owned();
+        let engine = crate::Engine::new(config).unwrap();
+        let mut schema = Schema::empty();
+        schema
+            .add_field(FieldConfig::new("body", FieldType::Text))
+            .unwrap();
+        let mut v = FieldConfig::new("vec", FieldType::Vector);
+        v.options.dimensions = Some(DIMS);
+        schema.add_field(v).unwrap();
+        engine.create_index("defer3018", schema).unwrap();
+        let idx = engine.get_index("defer3018").unwrap();
+        idx.abort_background_tasks();
+        for i in 0..docs {
+            idx.index_document(
+                Some(format!("d{i:04}")),
+                json!({"body": body(i), "vec": vector(i), "n": i}),
+            )
+            .await
+            .unwrap();
+        }
+        idx.flush().await.unwrap();
+        (dir, engine, idx)
+    }
+
+    fn leg(query: Value, size: usize, defer: bool) -> SearchRequest {
+        let mut request =
+            xerj_query::parse_request(&json!({"query": query, "size": size})).unwrap();
+        request.defer_source = defer;
+        request
+    }
+
+    async fn run(idx: &Arc<Index>, request: &SearchRequest) -> SearchResult {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        idx.search_inner(request, deadline).await.unwrap()
+    }
+
+    fn key(result: &SearchResult) -> Vec<(String, u32, Option<u64>)> {
+        result
+            .hits
+            .iter()
+            .map(|h| (h.id.clone(), h.score.to_bits(), h.seq_no))
+            .collect()
+    }
+
+    /// The BM25 walk and the kNN exact scan answer a deferred leg with the
+    /// same ids, scores and `seq_no`s, and without a decoded `_source`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn deferred_legs_rank_identically_and_leave_sources_unread() {
+        let (_dir, _engine, idx) = index_with(600).await;
+        for query in [
+            json!({"match": {"body": "alpha gamma"}}),
+            json!({"knn": {"field": "vec", "query_vector": vector(7), "k": 50}}),
+        ] {
+            let full = run(&idx, &leg(query.clone(), 50, false)).await;
+            let deferred = run(&idx, &leg(query.clone(), 50, true)).await;
+            assert_eq!(full.hits.len(), 50, "{query}");
+            assert_eq!(key(&deferred), key(&full), "{query}: ranking moved");
+            assert!(full.hits.iter().all(|h| h.source.is_object()), "{query}");
+            assert!(
+                deferred.hits.iter().all(|h| h.source.is_null()),
+                "{query}: a deferred leg decoded a segment source"
+            );
+            assert!(deferred.hits.iter().all(|h| h.seq_no.is_some()), "{query}");
+        }
+        // A `_name`d clause is matched against each hit's source after the
+        // walk, so that leg keeps hydrating.
+        let named = json!({"bool": {"must": [
+            {"match": {"body": {"query": "alpha", "_name": "a"}}}
+        ]}});
+        let deferred = run(&idx, &leg(named, 20, true)).await;
+        assert!(!deferred.hits.is_empty());
+        assert!(deferred.hits.iter().all(|h| h.source.is_object()));
+        assert!(deferred
+            .hits
+            .iter()
+            .all(|h| h.matched_queries == vec!["a".to_string()]));
+    }
+
+    /// The page hydrator reads each deferred hit as the version the leg
+    /// scored, and hands the request back when that version is gone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn page_hydration_reads_the_scored_version_or_hands_back() {
+        let (_dir, _engine, idx) = index_with(600).await;
+        let query = json!({"match": {"body": "alpha gamma"}});
+        let deferred = run(&idx, &leg(query.clone(), 10, true)).await;
+        assert_eq!(deferred.hits.len(), 10);
+        let page = idx
+            .hydrate_deferred_hybrid_page(deferred.hits.clone())
+            .expect("an unchanged page hydrates");
+        for hit in &page {
+            let stored = idx.get_document_uncounted(&hit.id).await.unwrap().unwrap();
+            assert_eq!(hit.source, stored, "{}", hit.id);
+        }
+
+        // A hit without a `seq_no` cannot be tied to a version.
+        let mut unknown = deferred.hits.clone();
+        unknown[3].seq_no = None;
+        assert!(idx.hydrate_deferred_hybrid_page(unknown).is_none());
+
+        // A document rewritten after it was scored is not the scored copy,
+        // in the memtable or flushed.
+        let rewritten = deferred.hits[4].id.clone();
+        idx.index_document(
+            Some(rewritten),
+            json!({"body": "rewritten", "vec": vector(1)}),
+        )
+        .await
+        .unwrap();
+        assert!(idx
+            .hydrate_deferred_hybrid_page(deferred.hits.clone())
+            .is_none());
+        idx.flush().await.unwrap();
+        assert!(idx
+            .hydrate_deferred_hybrid_page(deferred.hits.clone())
+            .is_none());
+
+        // And one deleted since.
+        let fresh = run(&idx, &leg(query, 10, true)).await;
+        assert!(idx
+            .hydrate_deferred_hybrid_page(fresh.hits.clone())
+            .is_some());
+        idx.delete_document(&fresh.hits[0].id).await.unwrap();
+        assert!(idx.hydrate_deferred_hybrid_page(fresh.hits).is_none());
+    }
+
+    /// End to end: the hybrid page carries the stored documents, filtered by
+    /// the request's `_source`, over a flushed segment plus memtable writes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hybrid_page_sources_match_the_stored_documents() {
+        let (_dir, _engine, idx) = index_with(600).await;
+        for i in 600..640 {
+            idx.index_document(
+                Some(format!("d{i:04}")),
+                json!({"body": body(i), "vec": vector(i), "n": i}),
+            )
+            .await
+            .unwrap();
+        }
+        for source in [json!(true), json!({"excludes": ["vec"]}), json!(["n"])] {
+            let request = xerj_query::parse_request(&json!({
+                "size": 10,
+                "_source": source,
+                "query": {"hybrid": {"queries": [
+                    {"query": {"match": {"body": "beta delta"}}},
+                    {"query": {"knn": {"field": "vec", "query_vector": vector(605), "k": 50}}}
+                ]}}
+            }))
+            .unwrap();
+            idx.query_cache.clear();
+            let result = idx.search(&request).await.unwrap();
+            assert_eq!(result.hits.len(), 10);
+            for hit in &result.hits {
+                let mut stored = idx.get_document(&hit.id).await.unwrap().unwrap();
+                match &source {
+                    Value::Bool(true) => {}
+                    Value::Array(_) => stored = json!({"n": stored["n"].clone()}),
+                    _ => {
+                        stored.as_object_mut().unwrap().remove("vec");
+                    }
+                }
+                let mut got = hit.source.clone();
+                xerj_common::packed_f32::expand_packed_f32_values(&mut got);
+                assert_eq!(got, stored, "{} with _source {source}", hit.id);
+            }
+        }
+        assert_eq!(idx.hybrid_deferred_hand_backs.load(Ordering::Relaxed), 0);
+    }
+}
+
 /// #940 — the fused order is total, and a function of the leg lists and the
 /// documents' arrival order alone.
 ///
@@ -64239,7 +75194,7 @@ mod hybrid_fused_order_tests {
         // doc-10 ahead of doc-2.
         let expected: Vec<String> = (0..24).map(|n| format!("doc-{n}")).collect();
         for call in 0..64 {
-            let fused = fuse_rrf(&legs, 60, &arrival);
+            let fused = fuse_rrf(legs.clone(), 60, &arrival);
             assert_eq!(
                 ids(&fused),
                 expected.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -64267,7 +75222,7 @@ mod hybrid_fused_order_tests {
             (vec![hit("doc-4", 0.9), hit("doc-7", 0.8)], 1.0),
         ];
         for _ in 0..64 {
-            let fused = fuse_rrf(&legs, 60, &arrival);
+            let fused = fuse_rrf(legs.clone(), 60, &arrival);
             assert_eq!(fused[0].score.to_bits(), fused[1].score.to_bits());
             assert_eq!(ids(&fused), ["doc-4", "doc-7"]);
         }
@@ -64282,8 +75237,8 @@ mod hybrid_fused_order_tests {
         let mut swapped = legs.clone();
         swapped.reverse();
         assert_eq!(
-            ids(&fuse_rrf(&legs, 60, &arrival)),
-            ids(&fuse_rrf(&swapped, 60, &arrival))
+            ids(&fuse_rrf(legs.clone(), 60, &arrival)),
+            ids(&fuse_rrf(swapped.clone(), 60, &arrival))
         );
     }
 
@@ -64296,7 +75251,7 @@ mod hybrid_fused_order_tests {
             (vec![hit("alpha", 1.0)], 1.0),
         ];
         for _ in 0..64 {
-            let fused = fuse_rrf(&legs, 60, &|_| u64::MAX);
+            let fused = fuse_rrf(legs.clone(), 60, &|_| u64::MAX);
             assert_eq!(ids(&fused), ["alpha", "zeta"]);
         }
     }
@@ -64312,7 +75267,7 @@ mod hybrid_fused_order_tests {
             .collect();
         let legs = vec![(constant, 1.0)];
         for call in 0..64 {
-            let fused = fuse_linear(&legs, &arrival);
+            let fused = fuse_linear(legs.clone(), &arrival);
             assert!(fused.iter().all(|h| h.score == 0.0));
             assert_eq!(
                 ids(&fused),
@@ -64330,7 +75285,7 @@ mod hybrid_fused_order_tests {
             vec![hit("doc-1", 4.0), hit("doc-2", f32::NAN), hit("doc-3", 1.0)],
             1.0,
         )];
-        let fused = fuse_linear(&legs, &arrival);
+        let fused = fuse_linear(legs.clone(), &arrival);
         assert_eq!(ids(&fused), ["doc-1", "doc-3", "doc-2"]);
         assert!(fused[2].score.is_nan());
     }
@@ -64343,7 +75298,7 @@ mod hybrid_fused_order_tests {
             (vec![hit("doc-9", 3.0), hit("doc-1", 2.0)], 1.0),
             (vec![hit("doc-9", 0.9), hit("doc-2", 0.8)], 1.0),
         ];
-        let fused = fuse_rrf(&legs, 60, &arrival);
+        let fused = fuse_rrf(legs.clone(), 60, &arrival);
         assert_eq!(ids(&fused), ["doc-9", "doc-1", "doc-2"]);
         assert!(fused[0].score > fused[1].score);
         assert_eq!(fused[1].score.to_bits(), fused[2].score.to_bits());
@@ -64582,6 +75537,14 @@ mod exact_scan_hydration_tests {
         }
         scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         scored.truncate(k.max(1));
+        // #3017: the capped page is in score DESC, seq_no ASC, _id ASC order.
+        let seq_of = |id: &str| idx.lookup_seq_no(id).unwrap_or(u64::MAX);
+        scored.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| seq_of(&a.0).cmp(&seq_of(&b.0)))
+                .then_with(|| a.0.cmp(&b.0))
+        });
         scored
             .into_iter()
             .map(|(id, score, src, ordinal)| (id, score.to_bits(), ordinal, src))
@@ -64661,6 +75624,17 @@ mod exact_scan_hydration_tests {
     /// plus a live memtable, with every awkward document shape the scan has a
     /// rule for.
     async fn seed(idx: &Arc<Index>) {
+        // Hand-driven: every flush and merge below is explicit, so no
+        // background merge may publish under a test. The oracles read the
+        // memtable and then the segments with no publication bracket around
+        // the pair, and the cache test reads a segment snapshot after its
+        // scan; a merge landing in either window shows a segment the other
+        // read never saw. With 60 flush + force_merge rounds running beside
+        // `legacy_scan`, 164 of 10,760 oracle scans came back 1-5
+        // documents short of 282; `run_knn_brute_force`, which validates its
+        // capture against the publication, answered 282 in all 3,621. The
+        // oracle tears; the engine does not.
+        idx.abort_background_tasks();
         let mut rng = Lcg(0x939);
         let shared = rng.vector();
         for id in 0..150 {
@@ -64908,6 +75882,67 @@ mod exact_scan_hydration_tests {
             "columns were never published"
         );
         assert_scan_matches_legacy(&idx, "body_vector", false).await;
+    }
+
+    /// #2473: the exact scan answered a straddling publication with the typed
+    /// recapture signal, which only `search()`'s admission loop knows how to
+    /// consume — the signal and its predicate are private to this module, so a
+    /// caller of `run_knn_brute_force` could not recognise it and retry. A
+    /// background flush that straddled the capture therefore failed the run
+    /// with `Fts(collection capture crossed a publication)`, which is exactly
+    /// how `exact_scan_is_bit_identical_to_the_clone_everything_scan` failed 7
+    /// runs in 10 inside its group while passing alone.
+    #[tokio::test]
+    async fn an_exact_scan_waits_out_a_publication_bracket_instead_of_failing() {
+        let dir = TempDir::new().unwrap();
+        let engine = engine(&dir);
+        engine
+            .create_index("scan-crossed", vector_schema(None))
+            .unwrap();
+        let idx = engine.get_index("scan-crossed").unwrap();
+        idx.schema.write().await.dynamic = xerj_common::schema::DynamicMapping::Runtime;
+        seed(&idx).await;
+        let query = Lcg(7).vector();
+        let request = SearchRequest {
+            size: 10,
+            ..SearchRequest::default()
+        };
+
+        // A writer bracket open across the scan's capture: the generation it
+        // reads before the memtable capture cannot be the one it validates
+        // after the segment snapshot. `cancel` (not a bare drop) keeps the
+        // index unpoisoned.
+        let mut bracket = idx.collection_publication.begin().unwrap();
+        let scan = {
+            let idx = Arc::clone(&idx);
+            tokio::spawn(async move {
+                idx.run_knn_brute_force(
+                    &request,
+                    "body_vector",
+                    &query,
+                    10,
+                    None,
+                    "cosine",
+                    None,
+                    None,
+                )
+                .await
+            })
+        };
+        // Long enough for the scan to reach the capture check and lose it.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        bracket.cancel();
+        drop(bracket);
+
+        let hits = scan
+            .await
+            .unwrap()
+            .expect("a bracket that closed inside the deadline is recaptured, not surfaced");
+        assert_eq!(
+            hits.hits.len(),
+            10,
+            "the retried scan answers the same page it would have without the bracket"
+        );
     }
 
     #[tokio::test]
@@ -65391,6 +76426,68 @@ mod exact_scan_hydration_tests {
         assert!(doc_matches_query_typed(&query, &source, &Schema::empty()));
     }
 
+    /// #3259: on a mapped, indexed `text` field `term` answers exactly like
+    /// `terms` with one value, from the analysed tokens only. A multi-token
+    /// raw phrase is not a term, so it matches nothing, while a single-token
+    /// value still matches its own token. Keyword and undeclared fields keep
+    /// whole-value `term` matching.
+    #[test]
+    fn term_on_indexed_text_matches_tokens_like_terms() {
+        let mut schema = Schema::empty();
+        schema
+            .add_field(FieldConfig::new("body", FieldType::Text))
+            .unwrap();
+        schema
+            .add_field(FieldConfig::new("tag", FieldType::Keyword))
+            .unwrap();
+        let term = |f: &str, v: &str| QueryNode::Term {
+            field: f.into(),
+            value: Value::from(v),
+            boost: None,
+        };
+        let terms = |f: &str, v: &str| QueryNode::Terms {
+            field: f.into(),
+            values: vec![Value::from(v)],
+            boost: None,
+        };
+        let docs = [
+            serde_json::json!({ "body": "the quick brown fox", "tag": "a b" }),
+            serde_json::json!({ "body": "quick start", "tag": "quick" }),
+            serde_json::json!({ "body": "lazy dog", "tag": "c" }),
+            serde_json::json!({ "body": "fox", "tag": "d" }),
+        ];
+        for v in ["quick", "fox", "the quick brown fox", "slow"] {
+            for d in &docs {
+                assert_eq!(
+                    doc_matches_query_typed(&term("body", v), d, &schema),
+                    doc_matches_query_typed(&terms("body", v), d, &schema),
+                    "term vs terms on body={v:?} doc={d}"
+                );
+            }
+        }
+        let hits = |q: &QueryNode| {
+            docs.iter()
+                .filter(|d| doc_matches_query_typed(q, d, &schema))
+                .count()
+        };
+        assert_eq!(hits(&term("body", "quick")), 2);
+        // #3259 remainder: the whole raw phrase is not an analysed token.
+        assert_eq!(hits(&term("body", "the quick brown fox")), 0);
+        assert_eq!(hits(&terms("body", "the quick brown fox")), 0);
+        // A single-token value still matches its own token.
+        assert_eq!(hits(&term("body", "fox")), 2);
+        assert_eq!(hits(&terms("body", "fox")), 2);
+        // Keyword: whole value only, no token fallback for `term`.
+        assert_eq!(hits(&term("tag", "a")), 0);
+        assert_eq!(hits(&term("tag", "quick")), 1);
+        // Undeclared field: whole value only, as before.
+        assert!(!doc_matches_query_typed(
+            &term("text", "brown"),
+            &serde_json::json!({ "text": "quick brown fox" }),
+            &Schema::empty()
+        ));
+    }
+
     /// The full-source plan IS the old behaviour: the whole source with `_id`
     /// inserted over whatever the document carried under that key.
     #[test]
@@ -65411,15 +76508,14 @@ mod exact_scan_hydration_tests {
         // task spawned for a non-empty shard can find it drained by a
         // concurrent flush by the time it holds its `flush_sema` permit, and
         // the ingest-triggered flush paths call `do_flush_shard` directly.
-        // Those calls must not queue on the process-global
+        // Those calls must not queue on the data-dir
         // `flush_finalize_gate` just to discover there is nothing to drain.
         //
         // Exhaust the global gate, then flush an empty shard directly: it
         // must return at once and still fire `on_drained` (callers use it to
         // release their `flush_sema` permit). Without the pre-gate check the
-        // call blocks on `acquire()` and the timeout fires. The permits are
-        // held only for the duration of one no-op call, so concurrent tests
-        // that flush are delayed by microseconds, not stalled.
+        // call blocks on `acquire()` and the timeout fires. The gate is this
+        // engine's own (#3324), so holding all of it stalls no other test.
         let dir = tempfile::tempdir().unwrap();
         let eng = engine(&dir);
         let idx = eng.get_or_create_index("empty-shard-skip").unwrap();
@@ -65429,11 +76525,8 @@ mod exact_scan_hydration_tests {
         let drained = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let drained_flag = Arc::clone(&drained);
         let permits_n = crate::pools::sizing().flush_finalize as u32;
-        let held = crate::flush_finalize_gate()
-            .acquire_many(permits_n)
-            .await
-            .unwrap();
-        assert_eq!(crate::flush_finalize_gate().available_permits(), 0);
+        let held = idx.finalize_gate.acquire_many(permits_n).await.unwrap();
+        assert_eq!(idx.finalize_gate.available_permits(), 0);
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(2),
             do_flush_shard(
@@ -65450,6 +76543,7 @@ mod exact_scan_hydration_tests {
                 idx.publish_warm_caches(),
                 idx.name.as_str().to_string(),
                 std::time::Duration::from_secs(30),
+                Arc::clone(&idx.finalize_gate),
                 None,
             ),
         )
@@ -65650,3 +76744,1503 @@ mod log_match_operator_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod sqs_wildcard_fields_2427_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// #2427 (raw-surface p95 ≈ 30 s on the 1 GB gate):
+    /// `simple_query_string {"fields": ["*"]}` must be answered from the
+    /// inverted index, exactly like the same query with no `fields` at all.
+    ///
+    /// FAIL-BEFORE (watched): on `main` the parser lowered `["*"]` to
+    /// `Match { field: "*" }`, which has no FTS projection, so every flushed
+    /// segment was answered by parsing its stored section — this test saw
+    /// `fts=0 stored_scans=8` (same 200 hits) — and on the gate corpus that walk is what ran
+    /// into the 30 s request deadline. The hit set is asserted too, so the
+    /// faster route cannot quietly change the answer.
+    #[tokio::test]
+    async fn wildcard_fields_simple_query_string_uses_the_inverted_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.server.data_dir = dir.path().to_string_lossy().into_owned();
+        let engine = crate::Engine::new(config).unwrap();
+        let mut schema = Schema::empty();
+        schema
+            .add_field(FieldConfig::new("title", FieldType::Text))
+            .unwrap();
+        schema
+            .add_field(FieldConfig::new("body", FieldType::Text))
+            .unwrap();
+        engine.create_index("sqs2427", schema).unwrap();
+        let idx = engine.get_index("sqs2427").unwrap();
+
+        // Two segments: the term lives in `title` in one and in `body` in the
+        // other, so a projection onto a single field would under-match.
+        for i in 0..300 {
+            let (title, body) = match i % 3 {
+                0 => ("raft leader", "nothing here"),
+                1 => ("unrelated", "the raft election timed out"),
+                _ => ("unrelated", "nothing here"),
+            };
+            idx.index_document(
+                Some(format!("a{i}")),
+                json!({ "title": title, "body": body }),
+            )
+            .await
+            .unwrap();
+            if i == 149 {
+                idx.flush().await.unwrap();
+            }
+        }
+        idx.flush().await.unwrap();
+
+        let run = |q: serde_json::Value| {
+            let idx = idx.clone();
+            async move {
+                SEG_FTS_HANDLED.with(|c| c.set(0));
+                SEG_STORED_SCANS.with(|c| c.set(0));
+                let req = xerj_query::parse_request(&json!({
+                    "size": 5, "track_total_hits": true, "query": q
+                }))
+                .unwrap();
+                let res = idx.search(&req).await.unwrap();
+                let fts = SEG_FTS_HANDLED.with(|c| c.get());
+                let scans = SEG_STORED_SCANS.with(|c| c.get());
+                (res.total.value, fts, scans)
+            }
+        };
+
+        let (total_star, fts, scans) = run(json!({"simple_query_string": {
+            "query": "raft", "fields": ["*"], "lenient": true
+        }}))
+        .await;
+        assert_eq!(
+            total_star, 200,
+            "every document with `raft` in title OR body must match"
+        );
+        assert!(
+            fts > 0 && scans == 0,
+            "#2427: `fields: [\"*\"]` must be served by the FTS path on every \
+             segment, not by the stored-section scan: fts={fts} stored_scans={scans}"
+        );
+
+        // Same answer as the field-less spelling ES treats it as.
+        let (total_none, _, _) = run(json!({"simple_query_string": {"query": "raft"}})).await;
+        assert_eq!(total_star, total_none);
+
+        // Multi-token, the gate's raw-surface shape.
+        let (total_multi, fts, scans) = run(json!({"simple_query_string": {
+            "query": "leader election", "fields": ["*"], "lenient": true
+        }}))
+        .await;
+        assert_eq!(total_multi, 200);
+        assert!(fts > 0 && scans == 0, "fts={fts} stored_scans={scans}");
+    }
+}
+
+#[cfg(test)]
+mod multi_valued_keyword_term_3412_tests {
+    use super::*;
+    use serde_json::json;
+
+    const HEADS: [&str; 6] = [
+        "Install",
+        "Usage notes",
+        "raft leader election",
+        "FAQ",
+        "Install guide",
+        "true",
+    ];
+
+    /// Doc `i`'s `headings`: an array of 1-3 headings (so every segment
+    /// ships NO doc-values column for the field), absent on every 7th doc.
+    fn headings_for(i: usize) -> Option<Vec<&'static str>> {
+        if i.is_multiple_of(7) {
+            return None;
+        }
+        let n = 1 + i % 3;
+        let mut out: Vec<&'static str> = Vec::new();
+        for k in 0..n {
+            let h = HEADS[(i + 2 * k) % HEADS.len()];
+            if !out.contains(&h) {
+                out.push(h);
+            }
+        }
+        Some(out)
+    }
+
+    async fn multi_segment_index(
+        name: &str,
+    ) -> (tempfile::TempDir, crate::Engine, Arc<Index>, usize) {
+        let dir = tempfile::tempdir().unwrap();
+        // #3455 tests fill and re-target this index's hydration budget; on
+        // the shared one that races every test running beside them.
+        isolate_test_hydration_budget(dir.path());
+        let mut config = Config::default();
+        config.server.data_dir = dir.path().to_string_lossy().into_owned();
+        let engine = crate::Engine::new(config).unwrap();
+        let mut schema = Schema::empty();
+        schema
+            .add_field(FieldConfig::new("headings", FieldType::Keyword))
+            .unwrap();
+        schema
+            .add_field(FieldConfig::new("body", FieldType::Text))
+            .unwrap();
+        engine.create_index(name, schema).unwrap();
+        let idx = engine.get_index(name).unwrap();
+        let mut n = 0usize;
+        for _round in 0..4 {
+            for _ in 0..60 {
+                let mut doc = json!({ "body": format!("section body {n}") });
+                if let Some(h) = headings_for(n) {
+                    doc["headings"] = json!(h);
+                }
+                idx.index_document(Some(format!("d{n:04}")), doc)
+                    .await
+                    .unwrap();
+                n += 1;
+            }
+            idx.flush().await.unwrap();
+        }
+        (dir, engine, idx, n)
+    }
+
+    fn expected_ids(n: usize, term: &str) -> Vec<String> {
+        (0..n)
+            .filter(|&i| headings_for(i).is_some_and(|h| h.contains(&term)))
+            .map(|i| format!("d{i:04}"))
+            .collect()
+    }
+
+    /// The page the stored scan returns: `(score DESC, seq ASC)`, where the
+    /// scan's `term` score grows with how many of the query's tokens appear
+    /// across ALL array elements (`match_term_frequency`) — "Install" scores
+    /// higher on `["Install", "Install guide"]` than on `["Install"]`.
+    fn expected_page(n: usize, term: &str) -> Vec<String> {
+        let q: Vec<String> = term.split_whitespace().map(str::to_lowercase).collect();
+        let tf = |h: &[&str]| -> usize {
+            h.iter()
+                .map(|e| {
+                    let lc = e.to_lowercase();
+                    let toks: Vec<&str> = lc.split(|c: char| !c.is_alphanumeric()).collect();
+                    q.iter()
+                        .map(|t| toks.iter().filter(|x| **x == t.as_str()).count())
+                        .sum::<usize>()
+                })
+                .sum()
+        };
+        let mut hits: Vec<(usize, usize)> = (0..n)
+            .filter_map(|i| {
+                let h = headings_for(i)?;
+                h.contains(&term).then(|| (tf(&h), i))
+            })
+            .collect();
+        hits.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        hits.into_iter().map(|(_, i)| format!("d{i:04}")).collect()
+    }
+
+    /// The segment dictionary answers exactly what the stored scan answers:
+    /// an absent term is `Some(∅)` (segment skipped, nothing decoded) and a
+    /// present term is the complete set of matching stored positions.
+    #[tokio::test]
+    async fn fts_dictionary_prefilter_is_exact_per_segment() {
+        let (_dir, _engine, idx, n) = multi_segment_index("mvk3412a").await;
+        let snap = idx.store.snapshot();
+        assert!(snap.segments.len() > 1, "{} segments", snap.segments.len());
+        let segments_dir = idx.data_dir.join("segments");
+        let mut present_total = 0usize;
+        for meta in snap.segments.iter() {
+            let has_column = idx
+                .dv_columns_for(&segments_dir, &meta.id)
+                .is_some_and(|c| c.get("headings").is_some());
+            assert!(!has_column, "a multi-valued keyword field ships no column");
+            let miss = idx
+                .build_keyword_term_fts_prefilter(&segments_dir, &meta.id, "headings", "nope")
+                .expect("dictionary answers an absent term");
+            assert!(miss.is_empty());
+            let hit = idx
+                .build_keyword_term_fts_prefilter(&segments_dir, &meta.id, "headings", "FAQ")
+                .expect("dictionary answers a present term");
+            present_total += hit.set.len();
+        }
+        assert_eq!(present_total, expected_ids(n, "FAQ").len());
+    }
+
+    /// `_search` totals and pages (`size` 0 / 5 / 1000) are what the stored
+    /// scan produced before — hits, misses, a boolean-spelled value, and a
+    /// case variant — and the count shortcut now resolves the shape instead
+    /// of abandoning to the counting scan.
+    #[tokio::test]
+    async fn term_on_multi_valued_keyword_matches_the_scan() {
+        let (_dir, _engine, idx, n) = multi_segment_index("mvk3412b").await;
+        for term in [
+            "Install",
+            "raft leader election",
+            "FAQ",
+            "true",
+            "nope",
+            "install",
+        ] {
+            let want = expected_ids(n, term);
+            for size in [0usize, 5, 1000] {
+                let req = xerj_query::parse_request(&json!({
+                    "size": size,
+                    "track_total_hits": true,
+                    "query": {"term": {"headings": term}}
+                }))
+                .unwrap();
+                let res = idx.search(&req).await.unwrap();
+                assert_eq!(
+                    res.total.value as usize,
+                    want.len(),
+                    "term={term:?} size={size}"
+                );
+                let got: Vec<&str> = res.hits.iter().map(|h| h.id.as_str()).collect();
+                let page = expected_page(n, term);
+                let want_page: Vec<&str> = page.iter().take(size).map(|s| s.as_str()).collect();
+                assert_eq!(got, want_page, "term={term:?} size={size}");
+
+                // `constant_score` wrapping the same term: same match set,
+                // every score the constant, so the page is arrival order.
+                let req = xerj_query::parse_request(&json!({
+                    "size": size,
+                    "track_total_hits": true,
+                    "query": {"constant_score": {"filter": {"term": {"headings": term}}}}
+                }))
+                .unwrap();
+                let res = idx.search(&req).await.unwrap();
+                assert_eq!(
+                    res.total.value as usize,
+                    want.len(),
+                    "constant_score term={term:?} size={size}"
+                );
+                let got: Vec<&str> = res.hits.iter().map(|h| h.id.as_str()).collect();
+                let want_page: Vec<&str> = want.iter().take(size).map(|s| s.as_str()).collect();
+                assert_eq!(got, want_page, "constant_score term={term:?} size={size}");
+            }
+            let schema = idx.schema().await;
+            let q = QueryNode::Term {
+                field: "headings".into(),
+                value: json!(term),
+                boost: None,
+            };
+            let snap = idx.store.snapshot();
+            let count = idx
+                .try_shortcut_count(&q, &snap, false, None, &schema, true)
+                .await;
+            assert_eq!(count, Some(want.len() as u64), "term={term:?}");
+            // A page request must not get it: F1 would bound the scan, and
+            // array scores are not tied (see `fts_keyword_oracle`).
+            let page_count = idx
+                .try_shortcut_count(&q, &snap, false, None, &schema, false)
+                .await;
+            assert_eq!(page_count, None, "term={term:?}");
+        }
+    }
+
+    /// #3465: one merged segment holds every doc, so its first five
+    /// "Install" matches (d0002 d0004 d0006 d0008 d0010) include d0006, which
+    /// scores lower (one element) than d0016 (two elements) further on. The
+    /// page is the segment's best five, not its first five. Each query runs
+    /// twice: the first walks the stored section and caches its offsets, so
+    /// the repeat can take the warm-slices arm (`hydrate_prefiltered_unsorted`).
+    #[tokio::test]
+    async fn a_merged_segment_pages_its_best_matches_not_its_first() {
+        let (_dir, _engine, idx, n) = multi_segment_index("mvk3465").await;
+        idx.force_merge(1).await.unwrap();
+        assert_eq!(idx.store.snapshot().segments.len(), 1);
+        for term in ["Install", "FAQ", "raft leader election"] {
+            let page = expected_page(n, term);
+            for size in [1usize, 5, 12] {
+                let want: Vec<&str> = page.iter().take(size).map(|s| s.as_str()).collect();
+                for pass in ["cold", "warm"] {
+                    let req = xerj_query::parse_request(&json!({
+                        "size": size,
+                        "query": {"term": {"headings": term}}
+                    }))
+                    .unwrap();
+                    let res = idx.search(&req).await.unwrap();
+                    let got: Vec<&str> = res.hits.iter().map(|h| h.id.as_str()).collect();
+                    assert_eq!(got, want, "term={term:?} size={size} {pass}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn oracle_declines_shapes_the_dictionary_cannot_answer() {
+        let mut schema = Schema::empty();
+        schema
+            .add_field(FieldConfig::new("tags", FieldType::Keyword))
+            .unwrap();
+        schema
+            .add_field(FieldConfig::new("body", FieldType::Text))
+            .unwrap();
+        schema
+            .add_field(FieldConfig::new("n", FieldType::Long))
+            .unwrap();
+        let ok = json!("red");
+        assert_eq!(keyword_fts_term_oracle(&schema, "tags", &ok), Some("red"));
+        // #3456: a path is a literal to the scan as well; only a value the
+        // scan could read as a CIDR declines.
+        let path = json!("copy11/crates/xerj-fts/src/search.rs");
+        assert_eq!(
+            keyword_fts_term_oracle(&schema, "tags", &path),
+            Some("copy11/crates/xerj-fts/src/search.rs")
+        );
+        assert!(keyword_fts_term_oracle(&schema, "tags", &json!("docs/12")).is_none());
+        assert!(keyword_fts_term_oracle(&schema, "tags", &json!("fe80::/10")).is_none());
+        for (field, value) in [
+            ("tags", json!("42")),
+            ("tags", json!("4.5e3")),
+            ("tags", json!("10.0.0.0/8")),
+            ("tags", json!("")),
+            ("tags", json!(42)),
+            ("tags", json!(true)),
+            ("body", json!("red")),
+            ("n", json!("red")),
+            ("tags.keyword", json!("red")),
+            ("unmapped", json!("red")),
+        ] {
+            assert_eq!(
+                keyword_fts_term_oracle(&schema, field, &value),
+                None,
+                "{field}={value}"
+            );
+        }
+    }
+
+    /// A numeric-looking value stays on the stored scan, which matches `"42"`
+    /// against a stored number as well as the literal string.
+    #[tokio::test]
+    async fn numeric_string_term_keeps_the_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.server.data_dir = dir.path().to_string_lossy().into_owned();
+        let engine = crate::Engine::new(config).unwrap();
+        let mut schema = Schema::empty();
+        schema
+            .add_field(FieldConfig::new("tags", FieldType::Keyword))
+            .unwrap();
+        engine.create_index("mvk3412c", schema).unwrap();
+        let idx = engine.get_index("mvk3412c").unwrap();
+        idx.index_document(Some("a".into()), json!({"tags": ["x", "y"]}))
+            .await
+            .unwrap();
+        idx.index_document(Some("b".into()), json!({"tags": ["42", "z"]}))
+            .await
+            .unwrap();
+        idx.flush().await.unwrap();
+        let req = xerj_query::parse_request(&json!({
+            "size": 10,
+            "track_total_hits": true,
+            "query": {"term": {"tags": "42"}}
+        }))
+        .unwrap();
+        let res = idx.search(&req).await.unwrap();
+        let ids: Vec<&str> = res.hits.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(ids, vec!["b"]);
+        assert_eq!(res.total.value, 1);
+        let schema = idx.schema().await;
+        assert!(keyword_fts_term_oracle(&schema, "tags", &json!("42")).is_none());
+    }
+
+    fn expected_and(n: usize, all: &[&str], none: &[&str]) -> Vec<String> {
+        (0..n)
+            .filter(|&i| {
+                headings_for(i).is_some_and(|h| {
+                    all.iter().all(|t| h.contains(t)) && !none.iter().any(|t| h.contains(t))
+                })
+            })
+            .map(|i| format!("d{i:04}"))
+            .collect()
+    }
+
+    /// #3455: with the hydration budget full of decoded stored sections (a
+    /// top-level `term` that falls to the stored scan: a numeric-looking
+    /// value keeps the scan, see `numeric_string_term_keeps_the_scan`), an
+    /// FTS reader still
+    /// gets admitted, by evicting decoded sections, instead of being
+    /// reopened by every FTS-routed query.
+    #[tokio::test]
+    async fn fts_reader_displaces_decoded_sections_when_the_budget_is_full() {
+        let (_dir, _engine, idx, _n) = multi_segment_index("mvk3455a").await;
+        let req = xerj_query::parse_request(&json!({
+            "size": 10, "track_total_hits": true,
+            "query": {"term": {"headings": "42"}}
+        }))
+        .unwrap();
+        idx.search(&req).await.unwrap();
+        idx.fts_reader_cache.clear();
+        let stored = |idx: &Index| idx.decoded_stored_cache.len() + idx.stored_slices_cache.len();
+        let decoded_before = stored(&idx);
+        assert!(
+            decoded_before > 0,
+            "the stored scan cached its decoded sections"
+        );
+        let budget = &idx.segment_hydration_budget;
+        budget.set_target(budget.used());
+        assert!(!budget.has_headroom(1));
+        let segments_dir = idx.data_dir.join("segments");
+        let seg = idx.store.snapshot().segments[0].id.clone();
+        let reader = idx
+            .fts_reader_for(&segments_dir, &seg, &["headings"])
+            .expect("reader opens");
+        drop(reader);
+        assert_eq!(idx.fts_reader_cache.len(), 1, "the reader was admitted");
+        assert!(stored(&idx) < decoded_before);
+        // Served from the cache now: no second open.
+        assert!(idx
+            .fts_reader_for(&segments_dir, &seg, &["headings"])
+            .is_some());
+        assert_eq!(idx.fts_reader_cache.len(), 1);
+    }
+
+    /// `_search` and `_count` over bool conjunctions of array-keyword terms
+    /// give the exact match set, whatever the clause kind or order.
+    #[tokio::test]
+    async fn bool_conjunction_on_multi_valued_keyword_matches_the_scan() {
+        let (_dir, _engine, idx, n) = multi_segment_index("mvk3455b").await;
+        let t = |v: &str| json!({"term": {"headings": v}});
+        let cases: Vec<(serde_json::Value, Vec<String>)> = vec![
+            (
+                json!({"bool": {"must": [t("Install"), t("raft leader election")]}}),
+                expected_and(n, &["Install", "raft leader election"], &[]),
+            ),
+            (
+                json!({"bool": {"filter": [t("raft leader election"), t("Install")]}}),
+                expected_and(n, &["Install", "raft leader election"], &[]),
+            ),
+            (
+                json!({"bool": {"must": [t("FAQ")], "filter": [t("Install guide")]}}),
+                expected_and(n, &["FAQ", "Install guide"], &[]),
+            ),
+            (
+                json!({"bool": {"must": [t("Install"), t("raft leader election")],
+                                 "must_not": [t("Install guide")]}}),
+                expected_and(n, &["Install", "raft leader election"], &["Install guide"]),
+            ),
+            (
+                json!({"bool": {"must": [t("Install"), t("raft leader election")],
+                                 "should": [t("Install guide")]}}),
+                expected_and(n, &["Install", "raft leader election"], &[]),
+            ),
+            (json!({"bool": {"must": [t("Install"), t("nope")]}}), vec![]),
+            (
+                json!({"bool": {"must": [t("Usage notes"), t("true"), t("FAQ")]}}),
+                expected_and(n, &["Usage notes", "true", "FAQ"], &[]),
+            ),
+        ];
+        for (query, want) in cases {
+            let req = xerj_query::parse_request(&json!({
+                "size": 1000,
+                "track_total_hits": true,
+                "query": query
+            }))
+            .unwrap();
+            let res = idx.search(&req).await.unwrap();
+            assert_eq!(res.total.value as usize, want.len(), "{query}");
+            let mut got: Vec<String> = res.hits.iter().map(|h| h.id.clone()).collect();
+            let full_page = got.clone();
+            got.sort();
+            assert_eq!(got, want, "{query}");
+            let req = xerj_query::parse_request(&json!({
+                "size": 5,
+                "track_total_hits": true,
+                "query": query
+            }))
+            .unwrap();
+            let res = idx.search(&req).await.unwrap();
+            let page: Vec<String> = res.hits.iter().map(|h| h.id.clone()).collect();
+            assert_eq!(
+                page,
+                full_page.into_iter().take(5).collect::<Vec<_>>(),
+                "{query}"
+            );
+        }
+    }
+
+    /// #3456: path values (`/` but not CIDR-shaped) on an array keyword
+    /// (dictionary oracle) and on a single-valued keyword (doc-values column)
+    /// give the scan's totals, for `_search`, `_count` and a bool conjunction;
+    /// a CIDR-shaped value on a keyword still matches only its literal.
+    #[tokio::test]
+    async fn path_values_on_keyword_fields_match_the_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.server.data_dir = dir.path().to_string_lossy().into_owned();
+        let engine = crate::Engine::new(config).unwrap();
+        let mut schema = Schema::empty();
+        schema
+            .add_field(FieldConfig::new("paths", FieldType::Keyword))
+            .unwrap();
+        schema
+            .add_field(FieldConfig::new("path", FieldType::Keyword))
+            .unwrap();
+        engine.create_index("mvk3456", schema).unwrap();
+        let idx = engine.get_index("mvk3456").unwrap();
+        let dirs = ["src", "docs/guide", "crates/a/src", "10.0.0.0"];
+        let mut n = 0usize;
+        for _round in 0..3 {
+            for _ in 0..40 {
+                let d = dirs[n % dirs.len()];
+                let p = format!("{d}/f{}.rs", n % 5);
+                let alias = format!("{d}/alias{}.rs", n % 3);
+                idx.index_document(
+                    Some(format!("d{n:04}")),
+                    json!({"paths": [p.clone(), alias], "path": p}),
+                )
+                .await
+                .unwrap();
+                n += 1;
+            }
+            idx.flush().await.unwrap();
+        }
+        let expect = |field: &str, v: &str| -> usize {
+            (0..n)
+                .filter(|&i| {
+                    let d = dirs[i % dirs.len()];
+                    let p = format!("{d}/f{}.rs", i % 5);
+                    let alias = format!("{d}/alias{}.rs", i % 3);
+                    if field == "path" {
+                        p == v
+                    } else {
+                        p == v || alias == v
+                    }
+                })
+                .count()
+        };
+        for (field, v) in [
+            ("paths", "src/f0.rs"),
+            ("paths", "docs/guide/alias1.rs"),
+            ("paths", "crates/a/src/f3.rs"),
+            ("paths", "nope/none.rs"),
+            ("path", "docs/guide/f2.rs"),
+            ("path", "nope/none.rs"),
+            ("paths", "10.0.0.0/8"),
+            ("path", "10.0.0.0/8"),
+        ] {
+            let want = expect(field, v);
+            let q = json!({"term": {field: v}});
+            for size in [0usize, 5, 1000] {
+                let req = xerj_query::parse_request(&json!({
+                    "size": size, "track_total_hits": true, "query": q
+                }))
+                .unwrap();
+                let res = idx.search(&req).await.unwrap();
+                assert_eq!(res.total.value as usize, want, "{field}={v} size={size}");
+            }
+            let req = xerj_query::parse_request(&json!({
+                "size": 1000, "track_total_hits": true,
+                "query": {"bool": {"must": [q, {"term": {field: v}}]}}
+            }))
+            .unwrap();
+            let res = idx.search(&req).await.unwrap();
+            assert_eq!(res.total.value as usize, want, "bool {field}={v}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod field_pattern_expansion_3413_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn issue_schema() -> Schema {
+        let mut schema = Schema::empty();
+        schema
+            .add_field(FieldConfig::new("title", FieldType::Text))
+            .unwrap();
+        schema
+            .add_field(FieldConfig::new("body", FieldType::Text))
+            .unwrap();
+        schema
+            .add_field(FieldConfig::new("cat", FieldType::Keyword))
+            .unwrap();
+        schema
+    }
+
+    const DOCS: [(&str, &str, &str); 6] = [
+        (
+            "Vitamin D and bone density",
+            "a trial in older adults",
+            "trial",
+        ),
+        ("Bone health", "vitamin intake and bone mass", "review"),
+        ("Calcium", "bone density after vitamin supplements", "trial"),
+        ("Vitamin K", "clotting factors", "review"),
+        ("Exercise", "bone loading and density", "cohort"),
+        ("Unrelated", "nothing to see", "electronics"),
+    ];
+
+    async fn index_with_docs(flush: bool) -> (tempfile::TempDir, Arc<Index>) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.server.data_dir = dir.path().to_string_lossy().into_owned();
+        let engine = crate::Engine::new(config).unwrap();
+        engine.create_index("kb3413", issue_schema()).unwrap();
+        let idx = engine.get_index("kb3413").unwrap();
+        for (i, (title, body, cat)) in DOCS.iter().enumerate() {
+            idx.index_document(
+                Some(format!("d{i}")),
+                json!({ "title": title, "body": body, "cat": cat }),
+            )
+            .await
+            .unwrap();
+        }
+        if flush {
+            idx.flush().await.unwrap();
+        }
+        (dir, idx)
+    }
+
+    async fn run(idx: &Index, q: serde_json::Value) -> (Vec<(String, f32)>, usize, usize) {
+        SEG_FTS_HANDLED.with(|c| c.set(0));
+        SEG_STORED_SCANS.with(|c| c.set(0));
+        let req = xerj_query::parse_request(&json!({
+            "size": 20, "track_total_hits": true, "query": q
+        }))
+        .unwrap();
+        let res = idx.search(&req).await.unwrap();
+        let fts = SEG_FTS_HANDLED.with(|c| c.get());
+        let scans = SEG_STORED_SCANS.with(|c| c.get());
+        let mut hits: Vec<(String, f32)> = res.hits.into_iter().map(|h| (h.id, h.score)).collect();
+        hits.sort_by(|a, b| a.0.cmp(&b.0));
+        (hits, fts, scans)
+    }
+
+    fn assert_same_scores(a: &[(String, f32)], b: &[(String, f32)], what: &str) {
+        assert_eq!(
+            a.iter().map(|h| &h.0).collect::<Vec<_>>(),
+            b.iter().map(|h| &h.0).collect::<Vec<_>>(),
+            "{what}: hit sets differ"
+        );
+        for (x, y) in a.iter().zip(b) {
+            assert!(
+                (x.1 - y.1).abs() < 1e-4,
+                "{what}: {} scored {} vs {}",
+                x.0,
+                x.1,
+                y.1
+            );
+        }
+    }
+
+    /// FAIL-BEFORE: `multi_match` with `fields: ["*"]` (what native `q`
+    /// sends) returned 0 hits in the memtable and after `_flush`.
+    #[tokio::test]
+    async fn multi_match_star_matches_like_the_explicit_field_list() {
+        for flush in [false, true] {
+            let (_dir, idx) = index_with_docs(flush).await;
+            let star = run(
+                &idx,
+                json!({"multi_match": {"query": "vitamin bone density", "fields": ["*"]}}),
+            )
+            .await;
+            let named = run(
+                &idx,
+                json!({"multi_match": {
+                    "query": "vitamin bone density", "fields": ["title", "body", "cat"]
+                }}),
+            )
+            .await;
+            assert_eq!(star.0.len(), 5, "flush={flush}: {:?}", star.0);
+            assert_same_scores(&star.0, &named.0, &format!("flush={flush}"));
+            if flush {
+                assert!(
+                    star.1 > 0 && star.2 == 0,
+                    "`*` must be served by the inverted index: fts={} stored_scans={}",
+                    star.1,
+                    star.2
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn multi_match_prefix_pattern_and_keyword_target() {
+        let (_dir, idx) = index_with_docs(true).await;
+        let (hits, _, _) = run(
+            &idx,
+            json!({"multi_match": {"query": "vitamin", "fields": ["tit*"]}}),
+        )
+        .await;
+        let ids: Vec<&str> = hits.iter().map(|h| h.0.as_str()).collect();
+        assert_eq!(ids, vec!["d0", "d3"], "only `title` holds `vitamin` here");
+
+        // `*` reaches the keyword field, by whole value, as ES does.
+        let (hits, _, _) = run(
+            &idx,
+            json!({"multi_match": {"query": "electronics", "fields": ["*"]}}),
+        )
+        .await;
+        let ids: Vec<&str> = hits.iter().map(|h| h.0.as_str()).collect();
+        assert_eq!(ids, vec!["d5"]);
+
+        // A pattern that names no field still matches nothing.
+        let (hits, _, _) = run(
+            &idx,
+            json!({"multi_match": {"query": "vitamin", "fields": ["nope*"]}}),
+        )
+        .await;
+        assert!(hits.is_empty());
+    }
+
+    /// FAIL-BEFORE: a field-less `query_string` scored 3.0 / 2.0 / 1.0 (one
+    /// point per matched term) on both the memtable and flushed segments.
+    /// It must now score exactly like the same string over the explicit
+    /// field list, which is what ES treats it as (a per-term `dis_max`).
+    #[tokio::test]
+    async fn field_less_query_string_scores_bm25() {
+        let (_dir, idx) = index_with_docs(true).await;
+        let bare = run(
+            &idx,
+            json!({"query_string": {"query": "vitamin bone density"}}),
+        )
+        .await;
+        let named = run(
+            &idx,
+            json!({"query_string": {
+                "query": "vitamin bone density", "fields": ["title", "body", "cat"]
+            }}),
+        )
+        .await;
+        assert_eq!(bare.0.len(), 5);
+        assert_same_scores(&bare.0, &named.0, "flushed");
+        assert!(
+            bare.0.iter().any(|(_, s)| s.fract().abs() > 1e-3),
+            "scores look like match counts: {:?}",
+            bare.0
+        );
+        assert!(bare.1 > 0 && bare.2 == 0, "fts={} scans={}", bare.1, bare.2);
+    }
+
+    /// `field_explain` reports an opaque field-less `query_string` as
+    /// additive: its score must be the sum of the same clause run with each
+    /// text field as `default_field`, in the memtable and after `_flush`.
+    #[tokio::test]
+    async fn opaque_field_less_query_string_sums_its_fields() {
+        for flush in [false, true] {
+            let (_dir, idx) = index_with_docs(flush).await;
+            let run_node = |default_field: Option<&str>| {
+                let idx = idx.clone();
+                let node = QueryNode::QueryString {
+                    query: "vitamin bone density".into(),
+                    default_field: default_field.map(str::to_string),
+                    default_operator: None,
+                    boost: None,
+                };
+                async move {
+                    let mut req = xerj_query::parse_request(&json!({"size": 20})).unwrap();
+                    req.query = node;
+                    let res = idx.search(&req).await.unwrap();
+                    res.hits
+                        .into_iter()
+                        .map(|h| (h.id, h.score))
+                        .collect::<HashMap<String, f32>>()
+                }
+            };
+            let total = run_node(None).await;
+            let title = run_node(Some("title")).await;
+            let body = run_node(Some("body")).await;
+            assert_eq!(total.len(), 5, "flush={flush}: {total:?}");
+            // FAIL-BEFORE (memtable): a bare `default_field: title` searched
+            // every field and returned all 5 documents.
+            let mut title_ids: Vec<&String> = title.keys().collect();
+            title_ids.sort();
+            assert_eq!(title_ids, vec!["d0", "d1", "d3"], "flush={flush}");
+            for (id, score) in &total {
+                let sum =
+                    title.get(id).copied().unwrap_or(0.0) + body.get(id).copied().unwrap_or(0.0);
+                assert!(
+                    (score - sum).abs() < 1e-3,
+                    "flush={flush}: {id} scored {score}, per-field sum {sum}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn expand_field_specs_follows_the_mapping() {
+        let mut schema = issue_schema();
+        let mut hidden = FieldConfig::new("secret", FieldType::Text);
+        hidden.options.indexed = false;
+        hidden.options.doc_values = false;
+        schema.add_field(hidden).unwrap();
+        schema
+            .add_field(FieldConfig::new("count", FieldType::Long))
+            .unwrap();
+        let mut obj = FieldConfig::new("obj", FieldType::Object);
+        obj.fields.push(FieldConfig::new("inner", FieldType::Text));
+        schema.add_field(obj).unwrap();
+        let mut nested = FieldConfig::new("nest", FieldType::Nested);
+        nested
+            .fields
+            .push(FieldConfig::new("deep", FieldType::Text));
+        schema.add_field(nested).unwrap();
+        let star = expand_field_specs(&["*".to_string()], &schema).unwrap();
+        assert_eq!(star, vec!["title", "body", "cat", "obj.inner"]);
+        assert_eq!(
+            expand_field_specs(&["obj.*".to_string()], &schema).unwrap(),
+            vec!["obj.inner"]
+        );
+        // Boosts multiply when a field is reached twice; order is first seen.
+        let boosted =
+            expand_field_specs(&["title^2".to_string(), "*^3".to_string()], &schema).unwrap();
+        assert_eq!(boosted, vec!["title^6", "body^3", "cat^3", "obj.inner^3"]);
+        assert_eq!(expand_field_specs(&["zz*".to_string()], &schema), None);
+    }
+
+    fn typed_schema() -> Schema {
+        let mut schema = issue_schema();
+        for (name, ty) in [
+            ("n", FieldType::Long),
+            ("x", FieldType::Double),
+            ("ok", FieldType::Boolean),
+            ("ts", FieldType::Date),
+            ("addr", FieldType::Ip),
+        ] {
+            schema.add_field(FieldConfig::new(name, ty)).unwrap();
+        }
+        schema
+    }
+
+    /// The typed leaves a pattern clause carries, as (field, kind) pairs.
+    fn typed_leaves_of(q: &QueryNode) -> Vec<(String, &'static str)> {
+        let children: Vec<&QueryNode> = match q {
+            QueryNode::DisMax { queries, .. } => queries.iter().collect(),
+            QueryNode::Bool { should, .. } => should.iter().collect(),
+            other => vec![other],
+        };
+        children
+            .into_iter()
+            .filter_map(|c| match c {
+                QueryNode::Term { field, .. } => Some((field.clone(), "term")),
+                QueryNode::Range { field, .. } => Some((field.clone(), "range")),
+                QueryNode::Constant { query, .. } => match query.as_ref() {
+                    QueryNode::Range { field, .. } => Some((field.clone(), "range")),
+                    QueryNode::Match { field, .. } => Some((field.clone(), "const")),
+                    QueryNode::Bool { should, .. } => match should.first() {
+                        Some(QueryNode::Match { field, .. }) => Some((field.clone(), "const")),
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// #3463: a pattern reaches number, boolean, date and ip fields with one
+    /// exact leaf per field the text parses for, and skips the others.
+    #[test]
+    fn field_patterns_add_lenient_typed_leaves() {
+        let schema = typed_schema();
+        let leaf = |q: &str| QueryNode::Match {
+            field: "*".into(),
+            query: q.into(),
+            operator: Default::default(),
+            analyzer: None,
+            boost: None,
+            minimum_should_match: None,
+            lenient: true,
+        };
+        let typed =
+            |q: &str| typed_leaves_of(&expand_field_pattern_clause(&leaf(q), &schema).unwrap());
+        let pairs = |v: &[(&str, &'static str)]| -> Vec<(String, &'static str)> {
+            v.iter().map(|(f, k)| (f.to_string(), *k)).collect()
+        };
+        // FAIL-BEFORE: every one of these produced no typed leaf at all.
+        // #3492: a bare integer is epoch millis on the date field (default
+        // format `strict_date_optional_time||epoch_millis`), and four digits
+        // are a year.
+        assert_eq!(
+            typed("42"),
+            pairs(&[("n", "const"), ("x", "const"), ("ts", "range")])
+        );
+        assert_eq!(
+            typed("2024"),
+            pairs(&[("n", "const"), ("x", "const"), ("ts", "range")])
+        );
+        assert_eq!(typed("now"), pairs(&[]));
+        assert_eq!(typed("2024-01-15||+1d"), pairs(&[]));
+        assert_eq!(typed("42.5"), pairs(&[("x", "const")]));
+        assert_eq!(typed("42.0"), pairs(&[("n", "const"), ("x", "const")]));
+        assert_eq!(typed("true"), pairs(&[("ok", "term")]));
+        assert_eq!(typed("10.0.0.1"), pairs(&[("addr", "const")]));
+        assert_eq!(typed("::1"), pairs(&[("addr", "term")]));
+        assert_eq!(typed("10.0.0.0/8"), pairs(&[("addr", "term")]));
+        assert_eq!(typed("10.0.0.0/33"), pairs(&[]));
+        assert_eq!(typed("2024-01-15"), pairs(&[("ts", "range")]));
+        assert_eq!(typed("hello"), pairs(&[]));
+        assert_eq!(typed("NaN"), pairs(&[]));
+        assert!(matches!(
+            expand_field_pattern_clause(&leaf("hello"), &schema),
+            Some(QueryNode::MultiMatch { .. })
+        ));
+        // Each spelling the side-car can hold: `42` for the long, `42.0`
+        // and `42` for the double.
+        let Some(QueryNode::DisMax { queries, .. }) =
+            expand_field_pattern_clause(&leaf("42"), &schema)
+        else {
+            panic!("dis_max expected");
+        };
+        let spellings = |field: &str| -> Vec<String> {
+            for q in &queries {
+                let QueryNode::Constant { query, .. } = q else {
+                    continue;
+                };
+                let leaves: Vec<&QueryNode> = match query.as_ref() {
+                    QueryNode::Bool { should, .. } => should.iter().collect(),
+                    m => vec![m],
+                };
+                let found: Vec<String> = leaves
+                    .iter()
+                    .filter_map(|m| match m {
+                        QueryNode::Match {
+                            field: f, query, ..
+                        } if f == field => Some(query.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                if !found.is_empty() {
+                    return found;
+                }
+            }
+            Vec::new()
+        };
+        // #3492: the long also spells `42.0`, the side-car text of an
+        // integral float that ingest keeps as sent.
+        assert_eq!(spellings("n"), vec!["42", "42.0"]);
+        assert_eq!(spellings("x"), vec!["42.0", "42"]);
+    }
+
+    /// The bounds of the `ts` date leaf a `*` pattern adds for `q`, under
+    /// the mapping `format` (`None` is the default).
+    fn date_leaf_bounds(format: Option<&str>, q: &str) -> Option<(String, String)> {
+        let mut ts = FieldConfig::new("ts", FieldType::Date);
+        ts.options.date_format = format.map(str::to_string);
+        match lenient_typed_leaf("ts", &ts, q, None)? {
+            QueryNode::Constant { query, .. } => match *query {
+                QueryNode::Range {
+                    gte: Some(Value::String(lo)),
+                    lte: Some(Value::String(hi)),
+                    ..
+                } => Some((lo, hi)),
+                other => panic!("range expected: {other:?}"),
+            },
+            other => panic!("constant_score expected: {other:?}"),
+        }
+    }
+
+    /// #3492: the date leaf parses with the field's format, as ES
+    /// `DateFieldType.termQuery` does.
+    #[test]
+    fn date_leaf_reads_numbers_through_the_field_format() {
+        let b = |lo: &str, hi: &str| Some((lo.to_string(), hi.to_string()));
+        // Default: epoch millis, one instant.
+        assert_eq!(
+            date_leaf_bounds(None, "1705312800000"),
+            b("2024-01-15T10:00:00.000Z", "2024-01-15T10:00:00.000Z")
+        );
+        assert_eq!(
+            date_leaf_bounds(None, "-5"),
+            b("1969-12-31T23:59:59.995Z", "1969-12-31T23:59:59.995Z")
+        );
+        // A strict ISO year is exactly four digits. ES rounds a partial
+        // date up by its time fields only, so the year is 1 January (the
+        // `range` resolver's rule, checked against ES 8.13.4).
+        assert_eq!(
+            date_leaf_bounds(None, "2024"),
+            b("2024-01-01T00:00:00.000Z", "2024-01-01T23:59:59.999Z")
+        );
+        assert_eq!(
+            date_leaf_bounds(None, "2024-01-15"),
+            b("2024-01-15T00:00:00.000Z", "2024-01-15T23:59:59.999Z")
+        );
+        assert_eq!(date_leaf_bounds(None, "42.5"), None);
+        assert_eq!(date_leaf_bounds(None, "hello"), None);
+        // A format without `epoch_millis` does not read numbers.
+        assert_eq!(date_leaf_bounds(Some("yyyy-MM-dd"), "1705312800000"), None);
+        assert_eq!(
+            date_leaf_bounds(Some("yyyy-MM-dd||epoch_millis"), "1705312800000"),
+            b("2024-01-15T10:00:00.000Z", "2024-01-15T10:00:00.000Z")
+        );
+        assert_eq!(
+            date_leaf_bounds(Some("epoch_second"), "1705312800"),
+            b("2024-01-15T10:00:00.000Z", "2024-01-15T10:00:00.000Z")
+        );
+        assert_eq!(
+            date_leaf_bounds(Some("dd/MM/yyyy"), "15/01/2024"),
+            b("2024-01-15T00:00:00.000Z", "2024-01-15T23:59:59.999Z")
+        );
+        assert_eq!(date_leaf_bounds(Some("epoch_millis"), "2024-01-15"), None);
+    }
+
+    /// `most_fields` sums, so its typed leaves join as a `should`. A field
+    /// named outright keeps its old route. A pattern that reaches only typed
+    /// fields the text does not parse for leaves the clause alone.
+    #[test]
+    fn typed_leaves_follow_the_multi_match_shape() {
+        let schema = typed_schema();
+        let mm =
+            |fields: &[&str], q: &str, t: xerj_query::ast::MultiMatchType| QueryNode::MultiMatch {
+                fields: fields.iter().map(|f| f.to_string()).collect(),
+                query: q.into(),
+                match_type: t,
+                operator: None,
+                analyzer: None,
+                boost: Some(2.0),
+                slop: 0,
+                max_expansions: 50,
+                lenient: false,
+            };
+        use xerj_query::ast::MultiMatchType::{BestFields, MostFields};
+        let most = expand_field_pattern_clause(&mm(&["*"], "true", MostFields), &schema).unwrap();
+        assert!(matches!(&most, QueryNode::Bool { should, .. } if should.len() == 2));
+        let best = expand_field_pattern_clause(&mm(&["*"], "true", BestFields), &schema).unwrap();
+        let QueryNode::DisMax { queries, .. } = &best else {
+            panic!("dis_max expected: {best:?}");
+        };
+        // The clause boost reaches the typed leaf, times the field boost.
+        assert!(queries.iter().any(|q| matches!(q,
+            QueryNode::Term { field, boost: Some(b), .. } if field == "ok" && (*b - 2.0).abs() < 1e-6)));
+        let boosted =
+            expand_field_pattern_clause(&mm(&["o*^3"], "true", BestFields), &schema).unwrap();
+        assert!(matches!(&boosted,
+            QueryNode::Term { field, boost: Some(b), .. } if field == "ok" && (*b - 6.0).abs() < 1e-6));
+        let spelled =
+            expand_field_pattern_clause(&mm(&["n*^3"], "42", BestFields), &schema).unwrap();
+        assert!(matches!(&spelled,
+            QueryNode::Constant { score, .. } if (*score - 6.0).abs() < 1e-6));
+        let named =
+            expand_field_pattern_clause(&mm(&["n", "*"], "42", BestFields), &schema).unwrap();
+        assert!(
+            !typed_leaves_of(&named).iter().any(|(f, _)| f == "n"),
+            "{named:?}"
+        );
+        assert!(expand_field_pattern_clause(&mm(&["n*"], "abc", BestFields), &schema).is_none());
+    }
+
+    /// End to end on both storage paths: `q: "42"` style queries hit typed
+    /// fields, the same hits in the memtable and after `_flush`.
+    #[tokio::test]
+    async fn star_queries_hit_typed_fields_in_memtable_and_segments() {
+        for flush in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = Config::default();
+            config.server.data_dir = dir.path().to_string_lossy().into_owned();
+            let engine = crate::Engine::new(config).unwrap();
+            engine.create_index("typed3463", typed_schema()).unwrap();
+            let idx = engine.get_index("typed3463").unwrap();
+            let docs = [
+                json!({"title": "hello world", "n": 42, "x": 2.5, "ok": true,
+                       "ts": "2024-01-15T10:00:00Z", "addr": "10.0.0.1"}),
+                json!({"title": "forty two", "n": 7, "x": 42.0, "ok": false,
+                       "ts": "2023-06-01", "addr": "192.168.1.9"}),
+                json!({"title": "story 42", "n": 1, "x": 1.0, "ok": false,
+                       "ts": "2020-01-01", "addr": "::1"}),
+                // #3492: an integral float on the long, an epoch-millis date.
+                json!({"title": "plain", "n": 42.0, "x": 9.5, "ok": false,
+                       "ts": 1_600_000_000_000i64, "addr": "172.16.0.9"}),
+            ];
+            for (i, d) in docs.into_iter().enumerate() {
+                idx.index_document(Some(format!("d{i}")), d).await.unwrap();
+            }
+            if flush {
+                idx.flush().await.unwrap();
+            }
+            let ids = |q: serde_json::Value| {
+                let idx = idx.clone();
+                async move {
+                    let (hits, _, _) = run(&idx, q).await;
+                    hits.into_iter().map(|h| h.0).collect::<Vec<_>>()
+                }
+            };
+            if flush {
+                // Words plus a number stay on the postings path, with BM25
+                // for the words and a constant 1.0 for the typed field.
+                let (hits, fts, scans) =
+                    run(&idx, json!({"query_string": {"query": "hello 7"}})).await;
+                assert!(fts > 0 && scans == 0, "fts={fts} scans={scans}");
+                let d1 = hits.iter().find(|h| h.0 == "d1").map(|h| h.1);
+                assert_eq!(d1, Some(1.0), "{hits:?}");
+                let d0 = hits.iter().find(|h| h.0 == "d0").map(|h| h.1).unwrap();
+                assert!(d0 != 1.0 && d0 > 0.0, "{hits:?}");
+                // #3492: the date leaves ("7" as epoch millis, a date) keep
+                // the postings path: they become doc-values match sets.
+                for q in ["1705312800000", "2024-01-15", "2020"] {
+                    let (hits, fts, scans) =
+                        run(&idx, json!({"multi_match": {"query": q, "fields": ["*"]}})).await;
+                    assert!(fts > 0 && scans == 0, "{q}: fts={fts} scans={scans}");
+                    assert_eq!(hits.iter().map(|h| h.1).collect::<Vec<_>>(), vec![1.0]);
+                }
+            }
+            let mm = |q: &str| json!({"multi_match": {"query": q, "fields": ["*"]}});
+            // FAIL-BEFORE: "42" found d2 only (its title), "true" nothing typed.
+            // #3492: d3 holds the long as 42.0.
+            assert_eq!(
+                ids(mm("42")).await,
+                vec!["d0", "d1", "d2", "d3"],
+                "flush={flush}"
+            );
+            // #3492: epoch millis and a bare year on the date field.
+            assert_eq!(ids(mm("1705312800000")).await, vec!["d0"], "flush={flush}");
+            assert_eq!(ids(mm("1600000000000")).await, vec!["d3"], "flush={flush}");
+            assert_eq!(ids(mm("2020")).await, vec!["d2"], "flush={flush}");
+            assert_eq!(ids(mm("true")).await, vec!["d0"], "flush={flush}");
+            assert_eq!(ids(mm("10.0.0.0/8")).await, vec!["d0"], "flush={flush}");
+            assert_eq!(ids(mm("2024-01-15")).await, vec!["d0"], "flush={flush}");
+            assert_eq!(ids(mm("2.5")).await, vec!["d0"], "flush={flush}");
+            assert_eq!(ids(mm("hello")).await, vec!["d0"], "flush={flush}");
+            assert_eq!(
+                ids(json!({"query_string": {"query": "true OR 7"}})).await,
+                vec!["d0", "d1"],
+                "flush={flush}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod date_docs_3492_tests {
+    use super::*;
+    use serde_json::json;
+
+    async fn flushed(docs: Vec<serde_json::Value>) -> (tempfile::TempDir, Arc<Index>) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.server.data_dir = dir.path().to_string_lossy().into_owned();
+        let engine = crate::Engine::new(config).unwrap();
+        let mut schema = Schema::empty();
+        schema
+            .add_field(FieldConfig::new("title", FieldType::Text))
+            .unwrap();
+        schema
+            .add_field(FieldConfig::new("ts", FieldType::Date))
+            .unwrap();
+        engine.create_index("dd3492", schema).unwrap();
+        let idx = engine.get_index("dd3492").unwrap();
+        for (i, d) in docs.into_iter().enumerate() {
+            idx.index_document(Some(format!("d{i}")), d).await.unwrap();
+        }
+        idx.flush().await.unwrap();
+        // One segment holds every doc, so its columns see all of them.
+        idx.force_merge(1).await.unwrap();
+        (dir, idx)
+    }
+
+    async fn run(idx: &Index, q: serde_json::Value) -> (Vec<String>, usize, usize) {
+        SEG_FTS_HANDLED.with(|c| c.set(0));
+        SEG_STORED_SCANS.with(|c| c.set(0));
+        let req = xerj_query::parse_request(&json!({
+            "size": 20, "track_total_hits": true, "query": q
+        }))
+        .unwrap();
+        let res = idx.search(&req).await.unwrap();
+        let fts = SEG_FTS_HANDLED.with(|c| c.get());
+        let scans = SEG_STORED_SCANS.with(|c| c.get());
+        let mut ids: Vec<String> = res.hits.into_iter().map(|h| h.id).collect();
+        ids.sort();
+        (ids, fts, scans)
+    }
+
+    fn filtered() -> serde_json::Value {
+        json!({"bool": {
+            "must": {"match": {"title": "apple"}},
+            "filter": {"constant_score": {"filter": {"range": {"ts": {
+                "gte": "2024-01-15", "lte": "2024-01-15"}}}}}
+        }})
+    }
+
+    /// A `constant_score` date range in a `filter` keeps the postings path
+    /// on a segment with a usable date column.
+    #[tokio::test]
+    async fn a_date_filter_projects_onto_doc_values() {
+        let (_dir, idx) = flushed(vec![
+            json!({"title": "apple pie", "ts": "2024-01-15T10:00:00Z"}),
+            json!({"title": "apple", "ts": "2024-01-15T23:00:00Z"}),
+            json!({"title": "apple", "ts": "2020-01-01"}),
+            json!({"title": "c", "ts": "2024-01-15T01:00:00Z"}),
+        ])
+        .await;
+        let (ids, fts, scans) = run(&idx, filtered()).await;
+        assert_eq!(ids, vec!["d0", "d1"]);
+        assert!(fts > 0 && scans == 0, "fts={fts} scans={scans}");
+    }
+
+    /// An optional date field: docs without a value match no range, and the
+    /// rest still come from doc values (the sparse epoch shadow).
+    #[tokio::test]
+    async fn a_date_filter_on_a_sparse_column_projects_onto_doc_values() {
+        let (_dir, idx) = flushed(vec![
+            json!({"title": "apple pie", "ts": "2024-01-15T10:00:00Z"}),
+            json!({"title": "apple", "ts": "2024-01-15T23:00:00Z"}),
+            json!({"title": "apple"}),
+            json!({"title": "apple", "ts": "2020-01-01"}),
+        ])
+        .await;
+        let (ids, fts, scans) = run(&idx, filtered()).await;
+        assert_eq!(ids, vec!["d0", "d1"]);
+        assert!(fts > 0 && scans == 0, "fts={fts} scans={scans}");
+    }
+
+    /// Numbers and strings in one date field ship no doc-values column. The
+    /// match set then comes from a shadow read once from the stored docs.
+    #[tokio::test]
+    async fn a_date_filter_on_numbers_and_strings_projects() {
+        let (_dir, idx) = flushed(vec![
+            json!({"title": "apple pie", "ts": "2024-01-15T10:00:00Z"}),
+            json!({"title": "apple", "ts": 1_705_359_600_000i64}),
+            json!({"title": "apple", "ts": 1_577_836_800_000i64}),
+            json!({"title": "apple", "ts": "2020-01-01"}),
+        ])
+        .await;
+        let (ids, fts, scans) = run(&idx, filtered()).await;
+        assert_eq!(ids, vec!["d0", "d1"]);
+        assert!(fts > 0 && scans == 0, "fts={fts} scans={scans}");
+    }
+
+    /// A multi-valued date field has no column and no shadow. The probe
+    /// still counts the leaf as projectable, so the segment must take the
+    /// stored-doc scan rather than drop the `filter`.
+    #[tokio::test]
+    async fn a_date_filter_without_a_match_set_takes_the_scan() {
+        let (_dir, idx) = flushed(vec![
+            json!({"title": "apple pie", "ts": "2024-01-15T10:00:00Z"}),
+            json!({"title": "apple", "ts": "2024-01-15T23:00:00Z"}),
+            json!({"title": "apple", "ts": ["2020-01-01", "2021-01-01"]}),
+        ])
+        .await;
+        let (ids, _, scans) = run(&idx, filtered()).await;
+        assert_eq!(ids, vec!["d0", "d1"]);
+        assert!(scans > 0, "scans={scans}");
+    }
+}
+
+#[cfg(test)]
+mod object_leaf_fts_3464_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn schema() -> Schema {
+        let mut schema = Schema::empty();
+        schema
+            .add_field(FieldConfig::new("title", FieldType::Text))
+            .unwrap();
+        let mut meta = FieldConfig::new("meta", FieldType::Object);
+        meta.fields.push(FieldConfig::new("note", FieldType::Text));
+        meta.fields
+            .push(FieldConfig::new("tag", FieldType::Keyword));
+        schema.add_field(meta).unwrap();
+        schema
+    }
+
+    fn docs() -> Vec<serde_json::Value> {
+        vec![
+            json!({"title": "pear", "meta": {"note": "apple pie", "tag": "Fruit"}}),
+            json!({"title": "apple", "meta": {"note": "banana", "tag": "x"}}),
+            json!({"title": "kiwi", "meta": [{"note": "plum"}, {"note": "apple tart", "tag": "Fruit"}]}),
+            json!({"title": "fig", "meta.note": "dotted apple key"}),
+            json!({"title": "lime"}),
+        ]
+    }
+
+    async fn index(flush: bool) -> (tempfile::TempDir, Arc<Index>) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.server.data_dir = dir.path().to_string_lossy().into_owned();
+        let engine = crate::Engine::new(config).unwrap();
+        engine.create_index("obj3464", schema()).unwrap();
+        let idx = engine.get_index("obj3464").unwrap();
+        for (i, d) in docs().into_iter().enumerate() {
+            idx.index_document(Some(format!("d{i}")), d).await.unwrap();
+        }
+        if flush {
+            idx.flush().await.unwrap();
+        }
+        (dir, idx)
+    }
+
+    async fn run(idx: &Index, q: serde_json::Value) -> (Vec<(String, f32)>, usize, usize) {
+        SEG_FTS_HANDLED.with(|c| c.set(0));
+        SEG_STORED_SCANS.with(|c| c.set(0));
+        let req = xerj_query::parse_request(&json!({
+            "size": 20, "track_total_hits": true, "query": q
+        }))
+        .unwrap();
+        let res = idx.search(&req).await.unwrap();
+        let fts = SEG_FTS_HANDLED.with(|c| c.get());
+        let scans = SEG_STORED_SCANS.with(|c| c.get());
+        let mut hits: Vec<(String, f32)> = res.hits.into_iter().map(|h| (h.id, h.score)).collect();
+        hits.sort_by(|a, b| a.0.cmp(&b.0));
+        (hits, fts, scans)
+    }
+
+    fn ids(hits: &[(String, f32)]) -> Vec<&str> {
+        hits.iter().map(|h| h.0.as_str()).collect()
+    }
+
+    #[test]
+    fn object_paths_collect_like_the_stored_scan() {
+        let paths = crate::memtable::fts_object_leaf_paths(&schema());
+        assert_eq!(
+            paths,
+            vec![
+                ("meta.note".to_string(), FieldType::Text),
+                ("meta.tag".to_string(), FieldType::Keyword)
+            ]
+        );
+        let keys: Vec<String> = paths.into_iter().map(|(p, _)| p).collect();
+        let values = |doc: serde_json::Value| {
+            let mut out = crate::memtable::extract_field_values_excluding(
+                &doc,
+                &std::collections::HashSet::new(),
+            );
+            crate::memtable::add_object_path_values(&doc, &keys, &mut out);
+            let mut v: Vec<(String, Vec<String>)> = out
+                .into_iter()
+                .filter(|(k, _)| k.starts_with("meta."))
+                .map(|(k, v)| (k, v.iter().map(str::to_string).collect()))
+                .collect();
+            v.sort();
+            v
+        };
+        let docs = docs();
+        assert_eq!(
+            values(docs[2].clone()),
+            vec![
+                ("meta.note".into(), vec!["plum".into(), "apple tart".into()]),
+                ("meta.tag".into(), vec!["Fruit".into()]),
+            ]
+        );
+        // A literal dotted key is the same path; both spellings add up.
+        assert_eq!(
+            values(json!({"meta.note": "a", "meta": {"note": "b"}})),
+            vec![("meta.note".into(), vec!["a".into(), "b".into()])]
+        );
+        assert_eq!(values(docs[4].clone()), vec![]);
+    }
+
+    /// FAIL-BEFORE: every flushed segment took the stored-doc scan and the
+    /// pattern query ranked by match count (1.0 each).
+    #[tokio::test]
+    async fn pattern_queries_on_object_leaves_use_the_postings() {
+        let (_dir, idx) = index(true).await;
+        let (hits, fts, scans) = run(
+            &idx,
+            json!({"multi_match": {"query": "apple", "fields": ["*"]}}),
+        )
+        .await;
+        assert_eq!(ids(&hits), vec!["d0", "d1", "d2", "d3"]);
+        assert!(fts > 0 && scans == 0, "fts={fts} scans={scans}");
+        assert!(
+            hits.iter().any(|h| h.1 != 1.0),
+            "BM25, not counts: {hits:?}"
+        );
+        let (named, _, _) = run(
+            &idx,
+            json!({"multi_match": {"query": "apple", "fields": ["title", "meta.note", "meta.tag"]}}),
+        )
+        .await;
+        assert_eq!(ids(&hits), ids(&named));
+        for (a, b) in hits.iter().zip(&named) {
+            assert!((a.1 - b.1).abs() < 1e-5, "{hits:?} vs {named:?}");
+        }
+        let (qs, fts, scans) = run(&idx, json!({"query_string": {"query": "apple"}})).await;
+        assert_eq!(ids(&qs), vec!["d0", "d1", "d2", "d3"]);
+        assert!(fts > 0 && scans == 0, "fts={fts} scans={scans}");
+    }
+
+    /// Same hits in the memtable and after `_flush`, keyword leaves by whole
+    /// value on both sides.
+    #[tokio::test]
+    async fn object_leaf_hits_do_not_change_at_flush() {
+        let queries = [
+            json!({"multi_match": {"query": "apple", "fields": ["*"]}}),
+            json!({"multi_match": {"query": "Fruit", "fields": ["*"]}}),
+            json!({"multi_match": {"query": "fruit", "fields": ["*"]}}),
+            json!({"match": {"meta.note": "plum"}}),
+            json!({"match": {"meta.tag": "Fruit"}}),
+            json!({"bool": {"should": [
+                {"match": {"meta.note": "apple"}}, {"match": {"title": "zzz"}}
+            ]}}),
+        ];
+        // FAIL-BEFORE (memtable): `meta.note` inside an array of objects
+        // matched nothing until a flush.
+        let expect: [Vec<&str>; 6] = [
+            vec!["d0", "d1", "d2", "d3"],
+            vec!["d0", "d2"],
+            vec![],
+            vec!["d2"],
+            vec!["d0", "d2"],
+            vec!["d0", "d2", "d3"],
+        ];
+        for flush in [false, true] {
+            let (_dir, idx) = index(flush).await;
+            for (q, want) in queries.iter().zip(&expect) {
+                let (hits, _, _) = run(&idx, q.clone()).await;
+                assert_eq!(&ids(&hits), want, "flush={flush} {q}");
+            }
+        }
+    }
+
+    /// A segment with no side-car for an object leaf (built before #3464)
+    /// still answers from its stored documents, including a `should` clause
+    /// on that leaf alone, and the next merge re-analyses it so the merged
+    /// segment carries the side-car.
+    #[tokio::test]
+    async fn a_segment_without_object_side_cars_is_scanned_then_rebuilt() {
+        let (_dir, idx) = index(true).await;
+        let seg_dir = idx.data_dir().join("segments");
+        let mut removed = 0;
+        for entry in std::fs::read_dir(&seg_dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if name.contains(".meta.note.") || name.contains(".meta.tag.") {
+                std::fs::remove_file(&path).unwrap();
+                removed += 1;
+            }
+        }
+        assert!(removed > 0, "no object side-cars were written");
+        idx.fts_reader_cache.clear();
+        let should = json!({"bool": {"should": [
+            {"match": {"meta.note": "apple"}}, {"match": {"title": "zzz"}}
+        ]}});
+        // FAIL-BEFORE (main): the meta.note clause was pruned as a field this
+        // segment "never indexed", and the query found nothing.
+        let (hits, _, scans) = run(&idx, should.clone()).await;
+        assert_eq!(ids(&hits), vec!["d0", "d2", "d3"]);
+        assert!(scans > 0);
+        // A second segment so the merge has two inputs.
+        idx.index_document(
+            Some("d9".into()),
+            json!({"title": "apple", "meta": {"note": "apple"}}),
+        )
+        .await
+        .unwrap();
+        idx.flush().await.unwrap();
+        idx.force_merge(1).await.unwrap();
+        let (hits, fts, scans) = run(&idx, should).await;
+        assert_eq!(ids(&hits), vec!["d0", "d2", "d3", "d9"]);
+        assert!(fts > 0 && scans == 0, "fts={fts} scans={scans}");
+    }
+}
+
+#[cfg(test)]
+#[path = "stored_scan_topk_tests.rs"]
+mod stored_scan_topk_tests;
+
+#[cfg(test)]
+#[path = "get_row_decode_tests.rs"]
+mod get_row_decode_tests;
+
+#[cfg(test)]
+#[path = "bool_flush_parity_tests.rs"]
+mod bool_flush_parity_tests;
+
+#[cfg(test)]
+#[path = "filter_should_fast_path_tests.rs"]
+mod filter_should_fast_path_tests;

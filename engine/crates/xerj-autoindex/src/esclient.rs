@@ -64,6 +64,78 @@ pub struct Es {
     notices: Arc<Mutex<Vec<String>>>,
 }
 
+/// Set once this process has printed the `?savings` fallback warning (#3273).
+static SAVINGS_FALLBACK_WARNED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a 400 body is the server refusing the `savings` query parameter,
+/// not the search body.
+fn refuses_savings_param(body: &Value) -> bool {
+    let text = body.to_string().to_ascii_lowercase();
+    text.contains("savings")
+        && (text.contains("unrecognized parameter")
+            || text.contains("unknown parameter")
+            || text.contains("illegal_argument"))
+}
+
+/// What the `?savings` fallback prints, from `GET /` and `GET /v1/health`.
+///
+/// `GET /` reports the Elasticsearch-compatible version, not XERJ's, so a
+/// XERJ node is recognised by its `xerj-cluster-` uuid and its own version is
+/// read from `/v1/health` when that endpoint answers.
+pub(crate) fn savings_fallback_text(
+    url: &str,
+    banner: Option<&Value>,
+    health: Option<&Value>,
+) -> String {
+    let client = env!("CARGO_PKG_VERSION");
+    let compat = banner
+        .and_then(|b| b.pointer("/version/number"))
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let is_xerj = banner
+        .and_then(|b| b.get("cluster_uuid"))
+        .and_then(Value::as_str)
+        .is_some_and(|uuid| uuid.starts_with("xerj-cluster-"));
+    let xerj_version = health
+        .and_then(|h| h.pointer("/data/version"))
+        .and_then(Value::as_str);
+    if is_xerj || xerj_version.is_some() {
+        let version = xerj_version.unwrap_or("an older release");
+        format!(
+            "warning: the XERJ node at {url} reports version {version} (GET / version {compat}; \
+             this CLI is {client}). It does not accept ?savings=false, so this search ran \
+             without it. Upgrade the node to {client}."
+        )
+    } else {
+        let product = banner
+            .and_then(|b| b.pointer("/version/distribution"))
+            .and_then(Value::as_str)
+            .unwrap_or("an Elasticsearch-compatible server");
+        format!(
+            "warning: the server at {url} is not a XERJ node (GET / reports {product} version \
+             {compat}; this CLI is {client}). This search ran without ?savings=false; \
+             XERJ-only commands such as `xerj def` and the autoindex catalog need a XERJ node."
+        )
+    }
+}
+
+/// A service answered the readiness request without identifying as XERJ.
+#[derive(Debug)]
+pub(crate) struct UnexpectedNode(reqwest::StatusCode);
+
+impl std::fmt::Display for UnexpectedNode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "GET / returned HTTP {} without a XERJ node identity",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for UnexpectedNode {}
+
 /// The message latched when the node stops accepting connections.
 struct NodeDownLatch {
     message: Mutex<Option<String>>,
@@ -640,6 +712,13 @@ pub const THROTTLE_PATIENCE: Duration = Duration::from_secs(600);
 /// tier's 2 GiB memtable budget, and short of a multi-minute spin.
 pub const ZERO_PROGRESS_PATIENCE: Duration = Duration::from_secs(90);
 
+/// The engine's per-query guard (`limits.max_query_memory_mb`) refusing a
+/// request whose estimated allocation exceeds the budget. Unlike the parent
+/// breaker this is a property of the query and the data, not of the moment.
+pub(crate) fn is_query_allocation_refusal(reason: &str) -> bool {
+    reason.contains("would exceed limits.max_query_memory_mb")
+}
+
 /// The parent memory breaker, as opposed to a disk flood-stage 429 or a
 /// thread-pool rejection. Both of its reasons carry one of these phrases.
 pub(crate) fn is_parent_memory_breaker(reason: &str) -> bool {
@@ -957,6 +1036,10 @@ fn is_whole_request_too_large(v: &Value, sent_actions: Option<usize>) -> bool {
         == Some(413)
 }
 
+/// The server's wording for a document over its per-document byte limit
+/// (`xerj_common::document_limit`), however the item's status reads.
+const DOCUMENT_LIMIT_REASON: &str = "byte limit for one indexed JSON document";
+
 /// Read a bulk response body item by item.
 fn parse_round(v: &Value) -> Round {
     let items = v.get("items").and_then(|i| i.as_array());
@@ -1011,8 +1094,20 @@ fn parse_round(v: &Value) -> Round {
             if round.outcome.first_server_error.is_none() {
                 round.outcome.first_server_error = Some(error_text());
             }
-        } else if round.first_settled_error.is_none() {
-            round.first_settled_error = Some(op["error"].to_string().chars().take(300).collect());
+        } else {
+            if round.first_settled_error.is_none() {
+                round.first_settled_error =
+                    Some(op["error"].to_string().chars().take(300).collect());
+            }
+            let reason = op["error"]
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            round.outcome.refused.push(RefusedItem {
+                id: op.get("_id").and_then(Value::as_str).map(str::to_owned),
+                error: error_text(),
+                too_large: item_status == 413 || reason.contains(DOCUMENT_LIMIT_REASON),
+            });
         }
         if round.outcome.first_error.is_none() {
             round.outcome.first_error = Some(op["error"].to_string().chars().take(300).collect());
@@ -1021,9 +1116,22 @@ fn parse_round(v: &Value) -> Round {
     round
 }
 
+/// One item the server refused for the record itself (not a 429, 5xx or
+/// write block), with the `_id` the bulk action named.
+#[derive(Debug, Clone)]
+pub struct RefusedItem {
+    pub id: Option<String>,
+    pub error: String,
+    /// Refused because the stored document passed the server's per-document
+    /// byte limit, which a retry of the same record cannot clear (#2807).
+    pub too_large: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct BulkOutcome {
     pub item_errors: u64,
+    /// The record-level refusals counted in `item_errors`, in item order.
+    pub refused: Vec<RefusedItem>,
     /// Per-item backend/admission failures — 5xx/429 statuses plus
     /// cluster/index write blocks recognised by TYPE (see
     /// [`is_index_block_error`]). These are not bad source records: the same
@@ -1047,6 +1155,7 @@ impl BulkOutcome {
     /// Fold the outcome of a later window of the same body into this one.
     fn absorb(&mut self, other: BulkOutcome) {
         self.item_errors += other.item_errors;
+        self.refused.extend(other.refused);
         self.server_errors += other.server_errors;
         self.throttled_out += other.throttled_out;
         if self.first_error.is_none() {
@@ -1352,15 +1461,40 @@ impl Es {
     }
 
     pub fn ping(&self) -> Result<Value> {
+        Ok(self
+            .ping_response(Duration::from_secs(300))?
+            .json()
+            .unwrap_or(Value::Null))
+    }
+
+    /// One bounded readiness check before using XERJ's autoindex catalog.
+    /// Its root identity is independent of the advertised ES/OpenSearch version.
+    pub(crate) fn ping_xerj(&self) -> Result<()> {
+        let resp = self.ping_response(Duration::from_secs(5))?;
+        let status = resp.status();
+        if status.is_success()
+            && resp.json::<Value>().is_ok_and(|info| {
+                info["cluster_uuid"]
+                    .as_str()
+                    .is_some_and(|uuid| uuid.starts_with("xerj-cluster-"))
+            })
+        {
+            return Ok(());
+        }
+        Err(UnexpectedNode(status).into())
+    }
+
+    fn ping_response(&self, timeout: Duration) -> Result<reqwest::blocking::Response> {
         let resp = self
             .req(reqwest::Method::GET, "/")
+            .timeout(timeout)
             .send()
             .with_context(|| format!("endpoint unreachable: {}", self.base))?;
         let status = resp.status();
         if status.as_u16() == 401 || status.as_u16() == 403 {
             anyhow::bail!(self.auth_help(status.as_u16()));
         }
-        Ok(resp.json().unwrap_or(Value::Null))
+        Ok(resp)
     }
 
     /// The recovery message for a server that wants credentials we do not have.
@@ -1528,7 +1662,19 @@ impl Es {
     ) -> Attempt<T> {
         let status = resp.status();
         if status.as_u16() == 429 {
-            return Attempt::Throttled(server_reason(resp));
+            let reason = server_reason(resp);
+            if let Some(reason) = reason.as_deref().filter(|r| is_query_allocation_refusal(r)) {
+                // The per-query memory guard prices THIS request against a
+                // fixed budget. Nothing a wait can change makes the same query
+                // over the same documents cheaper, so retrying only stalls the
+                // caller for the whole throttle patience (#2427: 600 s per
+                // dataset in finalize-count).
+                return Attempt::Abort(anyhow!(
+                    "{what}: HTTP 429 Too Many Requests: {reason} (not retried: the per-query \
+                     memory guard refuses the same query again)"
+                ));
+            }
+            return Attempt::Throttled(reason);
         }
         if status.is_server_error() {
             return Attempt::Failed(match server_reason(resp) {
@@ -1908,7 +2054,9 @@ impl Es {
     /// 429/5xx retries the WHOLE request (`retry_loop`). A 200 whose items
     /// carry `status: 429` re-offers ONLY those items, after a backoff, for up
     /// to `throttle_patience` — the memory breaker's shape, see
-    /// [`THROTTLE_PATIENCE`]. A parent memory breaker that has not accepted a
+    /// [`THROTTLE_PATIENCE`]. The patience clock restarts whenever a round
+    /// settles at least one item, so it bounds time without progress, not the
+    /// total time a draining window takes. A parent memory breaker that has not accepted a
     /// single item of this bulk stops at [`ZERO_PROGRESS_PATIENCE`] instead
     /// (#2238). Records the server took are never sent twice, and a record it
     /// refused for a reason waiting cannot fix (a per-item 400, 5xx, or a
@@ -1919,11 +2067,14 @@ impl Es {
         // 400): the record is not re-offered, its error is still reported.
         let mut settled_item_errors = 0u64;
         let mut settled_first_error: Option<String> = None;
+        // Their refused items too, so a refusal from an earlier round is still
+        // traced to its file after a 429 retry (#2807).
+        let mut settled_refused: Vec<RefusedItem> = Vec::new();
         // Set once any round took an item. From then on the full patience
         // applies, even if later rounds are all 429: a drain in progress
         // (#944 held 57 s) must be allowed to finish.
         let mut accepted_any = false;
-        let episode = Instant::now();
+        let mut episode = Instant::now();
         let mut delay = self.retry_initial_delay;
         let mut last_notice: Option<Instant> = None;
         loop {
@@ -1933,6 +2084,9 @@ impl Es {
             }
             let mut outcome = round.outcome;
             outcome.item_errors += settled_item_errors;
+            let mut refused = std::mem::take(&mut settled_refused);
+            refused.append(&mut outcome.refused);
+            outcome.refused = refused;
             if outcome.first_error.is_none() {
                 outcome.first_error = settled_first_error.clone();
             }
@@ -1941,6 +2095,13 @@ impl Es {
             }
             if round.items > round.throttled.len() {
                 accepted_any = true;
+                // Patience is measured since the last progress, not since the
+                // first round: a window that settles at least one record per
+                // round is draining, and each such round restarts the clock
+                // and the backoff. Only rounds that settle nothing accumulate
+                // toward the limit below.
+                episode = Instant::now();
+                delay = self.retry_initial_delay;
             }
             // Only per-item 429s stand between this bulk and a clean
             // outcome. Wait while patience lasts; after that the caller gets
@@ -1973,6 +2134,7 @@ impl Es {
             settled_item_errors = outcome
                 .item_errors
                 .saturating_sub(round.throttled.len() as u64);
+            settled_refused = outcome.refused.clone();
             if round.first_settled_error.is_some() {
                 settled_first_error = round.first_settled_error;
             }
@@ -2335,12 +2497,36 @@ impl Es {
     /// needs the whole stored document, so asking for it forces the node to
     /// decode every column of every hit even when the body names the few
     /// fields it prints (#2422/#2423).
+    ///
+    /// #3273: a node that predates `?savings=`, or a non-XERJ server on the
+    /// same URL, refuses the parameter with HTTP 400 `unrecognized parameter
+    /// [savings]`. That 400 is retried once without the parameter, and the
+    /// process prints one warning naming what the node reports on `GET /`.
+    /// A current node is asked exactly once, as before.
     pub fn search_without_savings(&self, index: &str, body: &Value) -> Result<Value> {
         let (status, v) = self.search_raw_at(index, "?savings=false", body)?;
+        if status == reqwest::StatusCode::BAD_REQUEST && refuses_savings_param(&v) {
+            let (status, v) = self.search_raw(index, body)?;
+            if !SAVINGS_FALLBACK_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!("{}", self.savings_fallback_warning());
+            }
+            if !status.is_success() {
+                return Err(anyhow!("search /{index} HTTP {status}: {v}"));
+            }
+            return Ok(v);
+        }
         if !status.is_success() {
             return Err(anyhow!("search /{index} HTTP {status}: {v}"));
         }
         Ok(v)
+    }
+
+    /// The one-line warning for [`Self::search_without_savings`]'s fallback.
+    /// Read only after a refusal, so a current node pays no extra request.
+    fn savings_fallback_warning(&self) -> String {
+        let banner = self.get_json("/").ok();
+        let health = self.get_json("/v1/health").ok();
+        savings_fallback_text(&self.base, banner.as_ref(), health.as_ref())
     }
 
     /// `POST /{index}/_mget` with the `{"ids":[...]}` short form.
@@ -2753,7 +2939,9 @@ impl Count {
 
 #[cfg(test)]
 mod tests {
-    use super::{bulk_item_ranges, select_bulk_items, Es};
+    use super::{
+        bulk_item_ranges, refuses_savings_param, savings_fallback_text, select_bulk_items, Es,
+    };
     use std::io::Read;
     use std::io::Write;
     use std::net::TcpListener;
@@ -2780,7 +2968,7 @@ mod tests {
 
     #[test]
     fn bulk_request_uses_custom_timeout_and_drops_timed_out_connection() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = crate::test_loopback::bind();
         let address = listener.local_addr().unwrap();
         let (closed_tx, closed_rx) = mpsc::channel();
         let server = std::thread::spawn(move || {
@@ -2816,7 +3004,7 @@ mod tests {
     /// The fake page server for the `search_page` tests: answers each request
     /// with the next body in `answers`, recording every request it saw.
     fn page_server(answers: Vec<&'static [u8]>) -> (std::net::SocketAddr, Arc<Mutex<Vec<String>>>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = crate::test_loopback::bind();
         let address = listener.local_addr().unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&seen);
@@ -2918,7 +3106,7 @@ mod tests {
     /// partial page.
     #[test]
     fn search_page_present_treats_a_missing_index_as_an_answer() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = crate::test_loopback::bind();
         let address = listener.local_addr().unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&seen);
@@ -2978,6 +3166,94 @@ mod tests {
         request
     }
 
+    /// #3273: a server that refuses `?savings=` with HTTP 400 still answers
+    /// the search. The request is retried once without the parameter, and the
+    /// warning reads `GET /` and `/v1/health` only after that refusal.
+    #[test]
+    fn a_server_that_refuses_savings_still_returns_hits() {
+        let listener = crate::test_loopback::bind();
+        let address = listener.local_addr().unwrap();
+        // Targets go out over a channel and the server is never joined: the
+        // warning's two GETs happen only once per process.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let request = read_request(&mut stream);
+                let text = String::from_utf8_lossy(&request).to_string();
+                let target = text.split_whitespace().nth(1).unwrap_or("").to_string();
+                let _ = tx.send(target.clone());
+                if target.contains("savings") {
+                    respond_status(
+                        &mut stream,
+                        "400 Bad Request",
+                        br#"{"error":{"type":"illegal_argument_exception","reason":"request [/ax-*/_search] contains unrecognized parameter: [savings]"},"status":400}"#,
+                    );
+                } else if target.ends_with("/_search") {
+                    respond_json(
+                        &mut stream,
+                        br#"{"hits":{"total":{"value":1,"relation":"eq"},"hits":[{"_id":"1","_source":{"ax_path":"a.rs"}}]}}"#,
+                    );
+                } else if target == "/" {
+                    respond_json(
+                        &mut stream,
+                        br#"{"cluster_uuid":"abc","version":{"number":"8.11.0"}}"#,
+                    );
+                } else {
+                    respond_status(&mut stream, "404 Not Found", br#"{"error":"no"}"#);
+                }
+            }
+        });
+        let es = Es::new(&format!("http://{address}"), None).unwrap();
+        let v = es
+            .search_without_savings("ax-*", &serde_json::json!({"query": {"match_all": {}}}))
+            .unwrap();
+        assert_eq!(v.pointer("/hits/total/value").unwrap(), 1, "{v}");
+        let first = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let second = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(first, "/ax-*/_search?savings=false");
+        assert_eq!(second, "/ax-*/_search");
+    }
+
+    /// A current node's 400 about the query body is not a `savings` refusal.
+    #[test]
+    fn only_a_savings_refusal_is_retried() {
+        assert!(refuses_savings_param(&serde_json::json!({
+            "error": {"reason": "request [/x/_search] contains unrecognized parameter: [savings]"}
+        })));
+        assert!(!refuses_savings_param(&serde_json::json!({
+            "error": {"type": "parsing_exception", "reason": "unknown query [mtch]"}
+        })));
+    }
+
+    #[test]
+    fn the_savings_warning_names_the_node_and_its_version() {
+        let xerj = savings_fallback_text(
+            "http://n:9200",
+            Some(
+                &serde_json::json!({"cluster_uuid":"xerj-cluster-0000","version":{"number":"8.13.0"}}),
+            ),
+            Some(&serde_json::json!({"data":{"version":"1.0.0-rc.80"}})),
+        );
+        assert!(
+            xerj.contains("XERJ node at http://n:9200 reports version 1.0.0-rc.80"),
+            "{xerj}"
+        );
+        assert!(xerj.contains(env!("CARGO_PKG_VERSION")), "{xerj}");
+        assert!(xerj.contains("Upgrade the node"), "{xerj}");
+        let other = savings_fallback_text(
+            "http://n:9200",
+            Some(
+                &serde_json::json!({"cluster_uuid":"abc","version":{"number":"2.11.0","distribution":"opensearch"}}),
+            ),
+            None,
+        );
+        assert!(other.contains("is not a XERJ node"), "{other}");
+        assert!(other.contains("opensearch version 2.11.0"), "{other}");
+    }
+
     fn success(stream: &mut std::net::TcpStream) {
         respond_json(stream, br#"{"errors":false,"items":[]}"#);
     }
@@ -3003,7 +3279,7 @@ mod tests {
     /// socket, not on the builder, so the transport layer cannot lose it.
     #[test]
     fn ensure_index_puts_the_declared_analyzer_beside_the_wal_shard_setting() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = crate::test_loopback::bind();
         let address = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
@@ -3057,7 +3333,7 @@ mod tests {
                 false,
             ),
         ] {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let listener = crate::test_loopback::bind();
             let address = listener.local_addr().unwrap();
             let owned = body.to_vec();
             let status_line = status.to_owned();
@@ -3088,7 +3364,7 @@ mod tests {
 
     #[test]
     fn embedding_identity_uses_native_endpoint_and_parses_sanitized_data() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = crate::test_loopback::bind();
         let address = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
@@ -3137,7 +3413,7 @@ mod tests {
                 false,
             ),
         ] {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let listener = crate::test_loopback::bind();
             let address = listener.local_addr().unwrap();
             let server = std::thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
@@ -3179,7 +3455,7 @@ mod tests {
                 0u64,
             ),
         ] {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let listener = crate::test_loopback::bind();
             let address = listener.local_addr().unwrap();
             let server = std::thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
@@ -3209,7 +3485,7 @@ mod tests {
 
     #[test]
     fn retry_path_recovers_after_one_bulk_timeout() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = crate::test_loopback::bind();
         let address = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
             let (mut first, _) = listener.accept().unwrap();
@@ -3279,7 +3555,7 @@ mod tests {
     /// bounded AND visibly so, never a silent stall.
     #[test]
     fn a_dropped_connection_is_retried_after_announcing() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = crate::test_loopback::bind();
         let address = listener.local_addr().unwrap();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let requests_server = requests.clone();
@@ -3358,7 +3634,7 @@ mod tests {
     /// budget, and a bulk after that must not retry.
     #[test]
     fn bulk_against_a_node_that_closes_its_port_stops_and_names_the_connect_error() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = crate::test_loopback::bind();
         let address = listener.local_addr().unwrap();
         let (closed_tx, closed_rx) = mpsc::channel();
         let server = std::thread::spawn(move || {
@@ -3446,7 +3722,7 @@ mod tests {
 
     #[test]
     fn all_timeout_retry_path_is_bounded_to_six_attempts_without_final_sleep() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = crate::test_loopback::bind();
         let address = listener.local_addr().unwrap();
         let accepted = Arc::new(Mutex::new(0usize));
         let accepted_server = accepted.clone();
@@ -3512,7 +3788,7 @@ mod tests {
 
     #[test]
     fn delete_by_query_repeats_until_a_pass_deletes_nothing() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = crate::test_loopback::bind();
         let address = listener.local_addr().unwrap();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let requests_server = requests.clone();
@@ -3559,7 +3835,7 @@ mod tests {
     /// convergent is not a thing to retry.
     #[test]
     fn delete_by_query_on_a_missing_index_is_already_clean_not_an_abort() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = crate::test_loopback::bind();
         let address = listener.local_addr().unwrap();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let requests_server = requests.clone();
@@ -3619,7 +3895,7 @@ mod tests {
                 "<html><body>502 upstream connect error</body></html>",
             ),
         ] {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let listener = crate::test_loopback::bind();
             let address = listener.local_addr().unwrap();
             let server = std::thread::spawn(move || {
                 for _ in 0..6 {
@@ -3648,7 +3924,7 @@ mod tests {
 
     #[test]
     fn delete_by_query_that_never_reaches_zero_fails_at_the_pass_cap() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = crate::test_loopback::bind();
         let address = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
             let mut served = 0usize;
@@ -3686,7 +3962,7 @@ mod tests {
 
     #[test]
     fn ambiguous_dropped_response_retries_byte_identical_bulk_body() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = crate::test_loopback::bind();
         let address = listener.local_addr().unwrap();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let requests_server = requests.clone();
@@ -3770,7 +4046,7 @@ mod tests {
     /// connection after this 500; `refresh_once` must not.
     #[test]
     fn refresh_once_does_not_retry_a_failed_refresh() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = crate::test_loopback::bind();
         let address = listener.local_addr().unwrap();
         let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let hits_for_server = Arc::clone(&hits);
@@ -3813,7 +4089,7 @@ mod tests {
     /// no matter how hard the server pushed back.
     #[test]
     fn a_429_shrinks_the_bulk_window_and_a_clean_streak_probes_it_back() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = crate::test_loopback::bind();
         let address = listener.local_addr().unwrap();
         // one throttled attempt, then its retry, then RECOVER_AFTER clean bulks
         let mut plan = vec![false, true];
@@ -3847,7 +4123,7 @@ mod tests {
     /// signal, and must not be counted as a clean bulk.
     #[test]
     fn per_item_429_counts_as_congestion_not_as_a_clean_bulk() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = crate::test_loopback::bind();
         let address = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
@@ -3973,7 +4249,7 @@ mod tests {
         path: &'static str,
         status_line: &'static str,
     ) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = crate::test_loopback::bind();
         let address = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
@@ -4053,7 +4329,7 @@ mod tests {
     /// server still gets its banner parsed and the run still starts.
     #[test]
     fn ping_still_returns_the_banner_from_a_server_that_answers() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = crate::test_loopback::bind();
         let address = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
@@ -4172,7 +4448,7 @@ mod tests {
 
     #[test]
     fn per_item_breaker_rejections_are_re_offered_until_the_server_takes_them() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = crate::test_loopback::bind();
         let address = listener.local_addr().unwrap();
         let (server, requests) = serve_bodies(
             listener,
@@ -4205,7 +4481,7 @@ mod tests {
 
     #[test]
     fn per_item_429_gives_up_after_patience_with_the_servers_own_reason() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = crate::test_loopback::bind();
         let address = listener.local_addr().unwrap();
         let (server, requests) = serve_bodies(
             listener,
@@ -4236,7 +4512,7 @@ mod tests {
 
     #[test]
     fn a_bad_record_is_settled_once_while_throttled_records_are_re_offered() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = crate::test_loopback::bind();
         let address = listener.local_addr().unwrap();
         let (server, requests) = serve_bodies(
             listener,
@@ -4271,7 +4547,7 @@ mod tests {
 
     #[test]
     fn a_per_item_5xx_beside_a_429_is_not_waited_on() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = crate::test_loopback::bind();
         let address = listener.local_addr().unwrap();
         let (server, requests) = serve_bodies(
             listener,
@@ -4322,7 +4598,7 @@ mod tests {
     /// not sit out the full ten-minute patience with the indexed count at 0.
     #[test]
     fn a_parent_breaker_that_accepts_nothing_stops_at_zero_progress_patience() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = crate::test_loopback::bind();
         let address = listener.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let server = serve_until(
@@ -4365,7 +4641,7 @@ mod tests {
     /// bulk the server has not taken a single item from.
     #[test]
     fn a_bulk_that_landed_an_item_keeps_the_full_patience() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = crate::test_loopback::bind();
         let address = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
@@ -4422,6 +4698,148 @@ mod tests {
             "{outcome:?}"
         );
         assert!(outcome.throttled_out >= 1, "{outcome:?}");
+    }
+
+    /// A window the server drains one record per round (the rest 429, as an
+    /// embedding deadline slice does) must finish even when the rounds
+    /// together outlast the patience: the clock is time since the last
+    /// progress, not since the first round.
+    #[test]
+    fn patience_restarts_whenever_a_round_settles_an_item() {
+        let listener = crate::test_loopback::bind();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = Arc::clone(&stop);
+        let rounds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_rounds = Arc::clone(&rounds);
+        let accepted = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let server_accepted = Arc::clone(&accepted);
+        let server = std::thread::spawn(move || loop {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    let request = read_request(&mut stream);
+                    let actions = request_body(&request)
+                        .split(|b| *b == b'\n')
+                        .filter(|line| !line.is_empty())
+                        .count()
+                        / 2;
+                    let offered: Vec<String> = request_body(&request)
+                        .split(|b| *b == b'\n')
+                        .filter(|line| !line.is_empty())
+                        .step_by(2)
+                        .map(|line| {
+                            let action: serde_json::Value = serde_json::from_slice(line).unwrap();
+                            action["index"]["_id"].as_str().unwrap().to_owned()
+                        })
+                        .collect();
+                    {
+                        let mut accepted = server_accepted.lock().unwrap();
+                        assert!(
+                            offered.iter().all(|id| !accepted.contains(id)),
+                            "accepted records were re-offered"
+                        );
+                        accepted.push(offered[0].clone());
+                    }
+                    server_rounds.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(60));
+                    let mut statuses = vec![429u16; actions];
+                    statuses[0] = 201;
+                    items_answered(&mut stream, &statuses);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if server_stop.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(error) => panic!("accept: {error}"),
+            }
+        });
+        let es = client(address, 4).with_throttle_patience(Duration::from_millis(200));
+        let ids = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"];
+        let body: Vec<u8> = ids.iter().flat_map(|id| pair(id)).collect();
+        let started = Instant::now();
+        let outcome = es.bulk(body).unwrap();
+        let elapsed = started.elapsed();
+        stop.store(true, Ordering::SeqCst);
+        server.join().unwrap();
+        assert_eq!(*accepted.lock().unwrap(), ids);
+        assert_eq!(outcome.server_errors, 0, "{outcome:?}");
+        assert_eq!(outcome.throttled_out, 0, "{outcome:?}");
+        assert!(outcome.exhausted_after.is_none(), "{outcome:?}");
+        assert_eq!(
+            rounds.load(Ordering::SeqCst),
+            10,
+            "one record settled per round"
+        );
+        assert!(
+            elapsed > Duration::from_millis(200),
+            "the test is only meaningful if the whole window outlasts the patience: {elapsed:?}"
+        );
+    }
+
+    /// The other half: progress restarts the clock, silence does not. After
+    /// three rounds that each settle a record, a server answering 429 for
+    /// everything still ends the window at the patience, measured from the
+    /// last round that settled anything.
+    #[test]
+    fn patience_still_ends_a_window_that_stops_making_progress() {
+        let listener = crate::test_loopback::bind();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = Arc::clone(&stop);
+        let server = std::thread::spawn(move || {
+            let mut round = 0usize;
+            loop {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        let request = read_request(&mut stream);
+                        let actions = request_body(&request)
+                            .split(|b| *b == b'\n')
+                            .filter(|line| !line.is_empty())
+                            .count()
+                            / 2;
+                        round += 1;
+                        let mut statuses = vec![429u16; actions];
+                        if round <= 3 {
+                            statuses[0] = 201;
+                        }
+                        items_answered(&mut stream, &statuses);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if server_stop.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(error) => panic!("accept: {error}"),
+                }
+            }
+        });
+        let es = client(address, 4).with_throttle_patience(Duration::from_millis(300));
+        let body: Vec<u8> = ["a", "b", "c", "d", "e"]
+            .iter()
+            .flat_map(|id| pair(id))
+            .collect();
+        let started = Instant::now();
+        let outcome = es.bulk(body).unwrap();
+        let elapsed = started.elapsed();
+        stop.store(true, Ordering::SeqCst);
+        server.join().unwrap();
+        assert_eq!(
+            outcome.exhausted_after,
+            Some(Duration::from_millis(300)),
+            "{outcome:?}"
+        );
+        assert_eq!(outcome.throttled_out, 2, "{outcome:?}");
+        assert!(
+            elapsed >= Duration::from_millis(300),
+            "stopped at the patience after the last progress, took {elapsed:?}"
+        );
     }
 
     #[test]
@@ -4483,7 +4901,7 @@ mod tests {
 
     #[test]
     fn an_http_429_carrying_a_bulk_body_settles_taken_items_and_re_offers_the_rest() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = crate::test_loopback::bind();
         let address = listener.local_addr().unwrap();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let seen = requests.clone();
@@ -4516,7 +4934,7 @@ mod tests {
 
     #[test]
     fn a_loading_run_re_asks_an_http_429_beyond_six_attempts_while_patience_lasts() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = crate::test_loopback::bind();
         let address = listener.local_addr().unwrap();
         // Nine throttled answers, then one clean one: the old six-attempt
         // budget failed this at the seventh.
@@ -4536,7 +4954,7 @@ mod tests {
 
     #[test]
     fn a_loading_run_gives_up_an_http_429_when_patience_is_exhausted() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = crate::test_loopback::bind();
         let address = listener.local_addr().unwrap();
         let server = serve(listener, vec![false]);
         let es = client(address, 4).with_throttle_patience(Duration::ZERO);
@@ -4551,7 +4969,7 @@ mod tests {
 
     #[test]
     fn a_one_shot_client_keeps_the_bounded_budget_on_http_429() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = crate::test_loopback::bind();
         let address = listener.local_addr().unwrap();
         let server = serve(listener, vec![false; 6]);
         let es = Es::with_bulk_policy(
@@ -4577,7 +4995,7 @@ mod tests {
     /// (admission off) still stops after six attempts — covered above.
     #[test]
     fn a_plain_parent_breaker_429_names_the_cap_and_stops_short() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = crate::test_loopback::bind();
         let address = listener.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let server_stop = Arc::clone(&stop);
@@ -4620,6 +5038,59 @@ mod tests {
         assert!(
             (1..=8).contains(&backoffs),
             "retried inside the short budget: {backoffs} backoffs"
+        );
+    }
+
+    /// #2427: a 429 from the per-query memory guard is deterministic for the
+    /// same query, so even a loading client (admission on, long patience)
+    /// gives up after the first answer instead of re-asking until the
+    /// patience runs out.
+    #[test]
+    fn a_query_allocation_429_is_not_retried() {
+        let listener = crate::test_loopback::bind();
+        let address = listener.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_hits = Arc::clone(&hits);
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = Arc::clone(&stop);
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || loop {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    let _ = read_request(&mut stream);
+                    server_hits.fetch_add(1, Ordering::SeqCst);
+                    let body = br#"{"error":{"type":"circuit_breaking_exception","reason":"[request] query allocation (768.2mb) would exceed limits.max_query_memory_mb=512MB at [aggregation corpus materialisation]; reduce size/aggregation cardinality"},"status":429}"#;
+                    respond_status(&mut stream, "429 Too Many Requests", body);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if server_stop.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(error) => panic!("accept: {error}"),
+            }
+        });
+        let es = client(address, 4)
+            .with_throttle_patience(Duration::from_secs(2))
+            .with_zero_progress_patience(Duration::from_secs(2));
+        let started = Instant::now();
+        let error = es
+            .search(
+                "i",
+                &serde_json::json!({"size": 0, "aggs": {"mn": {"min": {"field": "t"}}}}),
+            )
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        stop.store(true, Ordering::SeqCst);
+        server.join().unwrap();
+        let rendered = format!("{error:#}");
+        assert!(rendered.contains("max_query_memory_mb"), "{rendered}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "asked once: {rendered}");
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "a query-allocation refusal must not wait out the patience, took {elapsed:?}"
         );
     }
 
@@ -4668,7 +5139,7 @@ mod tests {
 
     impl LimitedBulkServer {
         fn start(max_actions: usize, max_bytes: usize) -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let listener = crate::test_loopback::bind();
             listener.set_nonblocking(true).unwrap();
             let address = listener.local_addr().unwrap();
             let requests = Arc::new(Mutex::new(Vec::new()));
@@ -4941,7 +5412,7 @@ mod tests {
     /// the cause was back-pressure.
     #[test]
     fn patience_exhausted_in_one_window_does_not_send_the_windows_behind_it() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = crate::test_loopback::bind();
         let address = listener.local_addr().unwrap();
         let bodies = Arc::new(Mutex::new(Vec::new()));
         let server_bodies = bodies.clone();
@@ -5017,7 +5488,7 @@ mod tests {
     /// carries them and an end-to-end test asserts them.
     #[test]
     fn a_re_offered_bulk_is_counted_on_xerj_done() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = crate::test_loopback::bind();
         let address = listener.local_addr().unwrap();
         let (server, _requests) = serve_bodies(
             listener,

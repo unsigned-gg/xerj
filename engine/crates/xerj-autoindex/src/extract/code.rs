@@ -28,9 +28,28 @@ use std::sync::OnceLock;
 use streaming_iterator::StreamingIterator;
 use tree_sitter::{Language, Node, Parser, Query, QueryCursor};
 
-/// Skip machine-generated giants (minified bundles, generated parsers) — past a
-/// couple MB a single "file" is not human code and only bloats the index.
-const CODE_CAP: u64 = 2 << 20;
+/// Whole-file AST extraction budget. Hand-written source can exceed it too;
+/// size is not evidence that a file is generated.
+pub(crate) const CODE_CAP: u64 = 2 << 20;
+
+/// The reason a source file over [`CODE_CAP`] is skipped (#2483). It names
+/// the cap and the file's size, says the run is otherwise unaffected, and
+/// points at `.xerjignore` so the next plan leaves the file out by name.
+fn code_cap_refusal(path: &Path) -> String {
+    let mib = |b: u64| b as f64 / (1u64 << 20) as f64;
+    let size = std::fs::metadata(path)
+        .map(|m| format!("{} bytes", m.len()))
+        .unwrap_or_else(|_| "unavailable".into());
+    format!(
+        "source file over the {:.0} MiB code cap ({} bytes; reported file size: {size}). \
+         It was not parsed and produced no records. This is a separate fixed \
+         code-extraction limit: changing --max-file-gb, --max-file-mb or --max-file-bytes \
+         does not raise it. Other files can continue to index. To leave this file \
+         out of the plan, add its path to .xerjignore",
+        mib(CODE_CAP),
+        CODE_CAP
+    )
+}
 
 struct LangDef {
     name: &'static str,
@@ -45,10 +64,130 @@ struct LangDef {
     probe: Option<fn(&str) -> bool>,
 }
 
-/// Is this extension a language we AST-parse? Cheap check used by the sniffer.
+/// Is this extension a language we extract definitions from? Cheap check
+/// used by the sniffer. Covers the tree-sitter rows and the line-scanned
+/// languages in [`LINE_LANGS`].
 pub fn is_code_ext(ext: &str) -> bool {
     let e = ext.to_ascii_lowercase();
-    registry().iter().any(|d| d.exts.contains(&e.as_str()))
+    registry().iter().any(|d| d.exts.contains(&e.as_str())) || line_lang(&e).is_some()
+}
+
+/// A language with no registered tree-sitter grammar whose definitions are
+/// found by a line scan ([`super::code_regex`]). #3270: assembly labels were
+/// not definitions at all, so `xerj def <label>` fell back to the same word
+/// inside string constants of helper scripts. #3271: GDScript was not code.
+struct LineLang {
+    name: &'static str,
+    exts: &'static [&'static str],
+    scan: fn(&str) -> Vec<super::code_regex::LineSym>,
+}
+
+/// `.inc` is not claimed: PHP, Pascal and C projects use it too, and a
+/// single-claimant extension is never content-probed. `.S` is matched as
+/// `s` (extensions are lowercased before lookup).
+const LINE_LANGS: &[LineLang] = &[
+    LineLang {
+        name: "asm",
+        exts: &["s", "asm"],
+        scan: super::code_regex::asm_symbols,
+    },
+    LineLang {
+        name: "gdscript",
+        exts: &["gd"],
+        scan: super::code_regex::gdscript_symbols,
+    },
+];
+
+fn line_lang(ext: &str) -> Option<&'static LineLang> {
+    LINE_LANGS.iter().find(|l| l.exts.contains(&ext))
+}
+
+fn line_symbols(lang: &LineLang, text: &str) -> Vec<Symbol> {
+    (lang.scan)(text)
+        .into_iter()
+        .map(|s| Symbol {
+            name: s.name,
+            kind: s.kind.to_string(),
+            line: s.line,
+            end_line: s.end_line,
+            code: s.code,
+        })
+        .collect()
+}
+
+/// The language name a file with extension `ext` is extracted as, after the
+/// same content probe [`extract`] applies to a shared extension. `None` when
+/// no row claims it.
+pub fn language_for(ext: &str, text: &str) -> Option<&'static str> {
+    let ext = ext.to_ascii_lowercase();
+    if let Some(line) = line_lang(&ext) {
+        return Some(line.name);
+    }
+    let claimants: Vec<&LangDef> = registry()
+        .iter()
+        .filter(|d| d.exts.contains(&ext.as_str()))
+        .collect();
+    match claimants.as_slice() {
+        [] => None,
+        [only] => Some(only.name),
+        many => Some(
+            many.iter()
+                .find(|d| d.probe.map(|p| p(text)).unwrap_or(true))
+                .unwrap_or(&many[0])
+                .name,
+        ),
+    }
+}
+
+/// #2732: Vue and Svelte single-file components. No grammar claims the whole
+/// file — markup, script and style in one — so it is not a registry row; its
+/// `<script>` blocks are parsed with the JS/TS grammar instead
+/// ([`component_script`]) and the file keeps its own `language`.
+pub fn is_component_ext(ext: &str) -> bool {
+    matches!(ext.to_ascii_lowercase().as_str(), "vue" | "svelte")
+}
+
+/// The component with everything outside its `<script>` blocks blanked to
+/// spaces, newlines kept, so every byte offset and line of a captured
+/// declaration is the component's own; plus the grammar that reads it —
+/// `typescript` when a block says `lang="ts"` (`tsx` for `lang="tsx"`),
+/// `javascript` otherwise.
+fn component_script(text: &str) -> (String, &'static str) {
+    let lower = text.to_ascii_lowercase();
+    let mut keep = vec![false; text.len()];
+    let mut grammar = "javascript";
+    let mut from = 0;
+    while let Some(open) = lower[from..].find("<script").map(|i| from + i) {
+        let Some(tag_end) = lower[open..].find('>').map(|i| open + i + 1) else {
+            break;
+        };
+        let tag = &lower[open..tag_end];
+        for (needle, name) in [
+            ("tsx", "tsx"),
+            ("ts", "typescript"),
+            ("typescript", "typescript"),
+        ] {
+            if [format!("lang=\"{needle}\""), format!("lang='{needle}'")]
+                .iter()
+                .any(|attr| tag.contains(attr.as_str()))
+            {
+                grammar = name;
+            }
+        }
+        let close = lower[tag_end..]
+            .find("</script")
+            .map_or(text.len(), |i| tag_end + i);
+        keep[tag_end..close].iter_mut().for_each(|k| *k = true);
+        from = close;
+    }
+    // Only ASCII is written outside the kept spans, and the spans start and
+    // end at ASCII `>` / `<`, so the result is still UTF-8.
+    let masked: Vec<u8> = text
+        .bytes()
+        .zip(&keep)
+        .map(|(b, &k)| if k || b == b'\n' { b } else { b' ' })
+        .collect();
+    (String::from_utf8(masked).unwrap_or_default(), grammar)
 }
 
 /// #2205: the `language` a code record carries is the registry row's NAME
@@ -64,6 +203,13 @@ pub fn canonical_language(input: &str) -> Option<&'static str> {
         .find(|d| d.name == wanted)
         .or_else(|| reg.iter().find(|d| d.exts.contains(&wanted.as_str())))
         .map(|d| d.name)
+        .or_else(|| {
+            LINE_LANGS
+                .iter()
+                .find(|l| l.name == wanted)
+                .or_else(|| line_lang(&wanted))
+                .map(|l| l.name)
+        })
 }
 
 /// The `--lang` value to filter on: the canonical language name when the
@@ -209,7 +355,16 @@ fn registry() -> &'static [LangDef] {
                 SCALA_Q,
             ),
             def("dart", &["dart"], tree_sitter_dart::LANGUAGE.into(), DART_Q),
-            def("lua", &["lua"], tree_sitter_lua::LANGUAGE.into(), LUA_Q),
+            // `.luau` is Roblox's typed Lua dialect; tree-sitter-lua parses the
+            // declaration forms it shares with Lua and recovers from type
+            // annotations. Without this row the sniffer called .luau files
+            // non-code while `xerj corpus index` counted them as code (#2940).
+            def(
+                "lua",
+                &["lua", "luau"],
+                tree_sitter_lua::LANGUAGE.into(),
+                LUA_Q,
+            ),
             // `.pl` is also Prolog. Perl owns it: overwhelmingly dominant in
             // real repos, and no Prolog grammar is registered to probe for.
             def(
@@ -357,6 +512,33 @@ pub fn extract(path: &Path, sn: &crate::sniff::Sniffed, sink: Sink) -> Result<Ex
     if crate::sniff::is_sql_filename(named) {
         return super::sqlsrc::extract(path, named, sn.gzip, sink);
     }
+    if is_component_ext(&ext) {
+        let Some(bytes) = super::read_whole(path, false, CODE_CAP)? else {
+            stats.junk += 1;
+            stats.refusal = Some(code_cap_refusal(path));
+            return Ok(stats);
+        };
+        let (text, _) = crate::sniff::decode_text(&bytes);
+        let (script, grammar) = component_script(&text);
+        let symbols = registry()
+            .iter()
+            .find(|d| d.name == grammar)
+            .and_then(|d| parse_symbols(d, &script))
+            .unwrap_or_default();
+        emit_code_doc(named, &ext, &text, &symbols, &mut stats, sink);
+        return Ok(stats);
+    }
+    if let Some(line) = line_lang(&ext) {
+        let Some(bytes) = super::read_whole(path, false, CODE_CAP)? else {
+            stats.junk += 1;
+            stats.refusal = Some(code_cap_refusal(path));
+            return Ok(stats);
+        };
+        let (text, _) = crate::sniff::decode_text(&bytes);
+        let symbols = line_symbols(line, &text);
+        emit_code_doc(named, line.name, &text, &symbols, &mut stats, sink);
+        return Ok(stats);
+    }
     let claimants: Vec<&LangDef> = registry()
         .iter()
         .filter(|d| d.exts.contains(&ext.as_str()))
@@ -367,6 +549,9 @@ pub fn extract(path: &Path, sn: &crate::sniff::Sniffed, sink: Sink) -> Result<Ex
     }
     let Some(bytes) = super::read_whole(path, false, CODE_CAP)? else {
         stats.junk += 1;
+        // #2483: say why. The generic "no records extracted (code candidate
+        // family, 1 junk lines)" read like a parse failure, not a size cap.
+        stats.refusal = Some(code_cap_refusal(path));
         return Ok(stats);
     };
     let (text, _) = crate::sniff::decode_text(&bytes);
@@ -1206,11 +1391,14 @@ pub fn extract_value(lang: &str, decl: &str) -> Option<String> {
 /// contents. Unknown languages yield no records. The declaration text is capped
 /// at 400 chars; constants and macros carry their value ([`extract_value`]).
 pub fn definitions(file_rel: &str, lang: &str, text: &str) -> Vec<xerj_common::hub::DefRecord> {
-    let Some(def) = registry().iter().find(|d| d.name == lang) else {
+    let symbols = if let Some(line) = LINE_LANGS.iter().find(|l| l.name == lang) {
+        line_symbols(line, text)
+    } else if let Some(def) = registry().iter().find(|d| d.name == lang) {
+        parse_symbols(def, text).unwrap_or_default()
+    } else {
         return Vec::new();
     };
-    parse_symbols(def, text)
-        .unwrap_or_default()
+    symbols
         .into_iter()
         .map(|s| {
             let decl: String = if s.code.chars().count() > 400 {
@@ -1246,10 +1434,69 @@ pub fn definitions(file_rel: &str, lang: &str, text: &str) -> Vec<xerj_common::h
         .collect()
 }
 
+/// Local names exported separately from their declaration (#2579). Do not
+/// mistake `export { x } from 'other'` or a TS type-only export for exporting
+/// this module's value. Names/aliases come from the grammar fields, not text
+/// matching. Reference: tree-sitter-typescript 0.23.2 (MIT),
+/// typescript/src/node-types.json:1924 (`name` vs `alias`) and :1958 (`source`,
+/// `value`); JS 0.23.1 uses the same export fields.
+fn js_separate_value_exports<'a>(
+    root: Node<'_>,
+    text: &'a str,
+) -> std::collections::HashSet<&'a str> {
+    fn has_token(node: Node<'_>, kind: &str) -> bool {
+        let mut cursor = node.walk();
+        let found = node.children(&mut cursor).any(|child| child.kind() == kind);
+        found
+    }
+
+    let mut names = std::collections::HashSet::new();
+    let mut cursor = root.walk();
+    for export in root.named_children(&mut cursor) {
+        if export.kind() != "export_statement"
+            || export.child_by_field_name("source").is_some()
+            || has_token(export, "type")
+        {
+            continue;
+        }
+        if has_token(export, "default") {
+            if let Some(value) = export.child_by_field_name("value") {
+                if value.kind() == "identifier" {
+                    if let Some(name) = text.get(value.byte_range()) {
+                        names.insert(name);
+                    }
+                }
+            }
+        }
+        let mut clause_cursor = export.walk();
+        for clause in export.named_children(&mut clause_cursor) {
+            if clause.kind() != "export_clause" {
+                continue;
+            }
+            let mut spec_cursor = clause.walk();
+            for spec in clause.named_children(&mut spec_cursor) {
+                if has_token(spec, "type") {
+                    continue;
+                }
+                if let Some(name) = spec.child_by_field_name("name") {
+                    if name.kind() == "identifier" {
+                        if let Some(name) = text.get(name.byte_range()) {
+                            names.insert(name);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    names
+}
+
 fn parse_symbols(def: &LangDef, text: &str) -> Option<Vec<Symbol>> {
     let mut parser = Parser::new();
     parser.set_language(&def.language).ok()?;
     let tree = parser.parse(text.as_bytes(), None)?;
+    let js_exports = matches!(def.name, "javascript" | "typescript" | "tsx")
+        .then(|| js_separate_value_exports(tree.root_node(), text));
     let names = def.query.capture_names();
     // Row → source line, built once (not `lines().nth(row)` per symbol, which
     // would be O(symbols · file)).
@@ -1267,6 +1514,21 @@ fn parse_symbols(def: &LangDef, text: &str) -> Option<Vec<Symbol>> {
                 continue; // predicate-only capture (`@_kw`), not a symbol
             }
             let node = cap.node;
+            // The additional JS/TS @const pattern admits only top-level
+            // factory calls. Keep its candidates only when this module exports
+            // the binding separately; private values stay out (#285).
+            if let Some(exports) = &js_exports {
+                if kind == "const"
+                    && node
+                        .parent()
+                        .and_then(|n| n.parent())
+                        .and_then(|n| n.parent())
+                        .is_some_and(|n| n.kind() == "program")
+                    && !exports.contains(text.get(node.byte_range()).unwrap_or(""))
+                {
+                    continue;
+                }
+            }
             // #852: every C++ pattern targets file/namespace/class-scope API
             // symbols — none intends to capture a function-local definition. A
             // type/class/struct/enum or its enumerators DEFINED INSIDE a
@@ -1337,7 +1599,83 @@ fn parse_symbols(def: &LangDef, text: &str) -> Option<Vec<Symbol>> {
             }
         }
     }
+    if def.name == "c" {
+        let before = out.len();
+        c_implicit_int_functions(tree.root_node(), text, &mut out);
+        if out.len() > before {
+            out.sort_by_key(|s| s.line);
+        }
+    }
     Some(out)
+}
+
+/// #3270: a pre-ANSI C definition with no return type (implicit `int`),
+/// `main(argc, argv) int argc; char **argv; { ... }` or `main() { ... }`.
+/// tree-sitter-c has no rule for it: the head parses as a top-level call
+/// (an `expression_statement` with a missing `;`, or an `ERROR`), then the
+/// K&R parameter declarations, then a bare `compound_statement`. A call is
+/// not a valid top-level statement, so that shape is a definition: the
+/// callee is the function name, and its arguments must all be plain names
+/// (K&R parameter names), which keeps an expression out.
+fn c_implicit_int_functions(root: Node<'_>, text: &str, out: &mut Vec<Symbol>) {
+    let mut cursor = root.walk();
+    let children: Vec<Node<'_>> = root.children(&mut cursor).collect();
+    for (i, head) in children.iter().enumerate() {
+        if !matches!(head.kind(), "expression_statement" | "ERROR") {
+            continue;
+        }
+        let mut inner = head.walk();
+        let Some(call) = head
+            .named_children(&mut inner)
+            .find(|n| n.kind() == "call_expression")
+        else {
+            continue;
+        };
+        let Some(name_node) = call.child_by_field_name("function") else {
+            continue;
+        };
+        if name_node.kind() != "identifier" {
+            continue;
+        }
+        let params_are_names = call.child_by_field_name("arguments").is_some_and(|args| {
+            let mut c = args.walk();
+            let all = args
+                .named_children(&mut c)
+                .all(|a| a.kind() == "identifier");
+            all
+        });
+        if !params_are_names {
+            continue;
+        }
+        let mut j = i + 1;
+        while children.get(j).is_some_and(|n| n.kind() == "declaration") {
+            j += 1;
+        }
+        let Some(body) = children.get(j).filter(|n| n.kind() == "compound_statement") else {
+            continue;
+        };
+        let name = text.get(name_node.byte_range()).unwrap_or("").trim();
+        if name.is_empty() || name.len() > 200 {
+            continue;
+        }
+        let line = name_node.start_position().row + 1;
+        if out.iter().any(|s| s.line == line && s.name == name) {
+            continue;
+        }
+        let from = snap_to_indent(text, head.start_byte());
+        let code = text
+            .get(from..body.start_byte())
+            .map(dedent)
+            .unwrap_or_default();
+        let code = cap_chars(code.trim_end().to_string(), DECL_CAP);
+        out.push(Symbol {
+            name: name.to_string(),
+            kind: "function".to_string(),
+            line,
+            end_line: body.end_position().row + 1,
+            code,
+        });
+    }
 }
 
 fn emit_code_doc(
@@ -1648,12 +1986,14 @@ const PYTHON_Q: &str = r#"
 // `@function` and `@const`, where the TS equivalent only does so for arrows.
 // `defs` dedups on (kind, name), so each spelling still answers its own search.
 //
-// The `.bind`-valued declarator (last pattern) is the JS twin of the one in
+// The `.bind`-valued declarator is the JS twin of the one in
 // TS_Q — see the rationale there. `const add = game.root.add.bind(game.root)` is
 // how a framework exposes its global API surface, and that binding is the name
 // consumers call. NOT the #170 90%-locals trap (that is `const x = 0`); a
 // `.bind()`-valued const is always a deliberately named bound callable, and it
 // is captured `@function` because that is what it is.
+// The final top-level call candidate is filtered by js_separate_value_exports:
+// `const store = create(...); export { store };` is also a public definition.
 const JS_Q: &str = r#"
 (function_declaration name: (identifier) @function)
 (generator_function_declaration name: (identifier) @function)
@@ -1663,9 +2003,10 @@ const JS_Q: &str = r#"
 (export_statement declaration: (lexical_declaration (variable_declarator name: (identifier) @function value: (arrow_function))))
 (program (export_statement declaration: (lexical_declaration "const" (variable_declarator name: (identifier) @const))))
 (variable_declarator name: (identifier) @function value: (call_expression function: (member_expression property: (property_identifier) @_bind)) (#eq? @_bind "bind"))
+(program (lexical_declaration "const" (variable_declarator name: (identifier) @const value: (call_expression))))
 "#;
 
-// The last pattern is #170's failure mode in the language where it is most
+// The exported-const pattern addresses #170's failure mode where it is most
 // common. Modern TypeScript declares most of a module's public surface as
 // `export const x = someBuilder(...)` — schema/table definitions, routers,
 // config objects. That is not an `arrow_function`, so the arrow-valued pattern
@@ -1702,7 +2043,7 @@ const JS_Q: &str = r#"
 // what a caller searching for either would expect; suppressing one would mean
 // choosing which of the two true statements to hide.
 //
-// The last pattern (`.bind`-valued declarator) captures the re-binding idiom
+// The `.bind`-valued declarator captures the re-binding idiom
 // `const tween = game.root.tween.bind(game.root)`. Whole libraries expose their
 // public API this way — a framework builds a context object of methods bound to
 // a root, and the ~40 lines `const add = ….add.bind(…)`, `const get = …`, `const
@@ -1721,6 +2062,11 @@ const JS_Q: &str = r#"
 // ON PURPOSE — these bindings live INSIDE the context-builder function body,
 // where `program`-anchoring (used for the plain-const pattern above) would
 // exclude them.
+//
+// #2579: a factory const exported by a later export clause/default identifier
+// is public too. The final pattern admits only top-level call initializers;
+// parse_symbols checks their names against js_separate_value_exports so
+// private constants, locals and mutable bindings keep their existing scope.
 const TS_Q: &str = r#"
 (function_declaration name: (identifier) @function)
 (class_declaration name: (type_identifier) @class)
@@ -1731,6 +2077,7 @@ const TS_Q: &str = r#"
 (variable_declarator name: (identifier) @function value: (arrow_function))
 (program (export_statement declaration: (lexical_declaration "const" (variable_declarator name: (identifier) @const))))
 (variable_declarator name: (identifier) @function value: (call_expression function: (member_expression property: (property_identifier) @_bind)) (#eq? @_bind "bind"))
+(program (lexical_declaration "const" (variable_declarator name: (identifier) @const value: (call_expression))))
 "#;
 
 // `const_item` / `static_item` are captured because a file whose whole content
@@ -2063,12 +2410,16 @@ const SCALA_Q: &str = r#"
 (object_definition body: (template_body (val_definition pattern: (identifier) @const)))
 "#;
 
-// Adapted from tree-sitter-dart 0.2.0 queries/tags.scm (class / mixin / enum
-// / function / method / typedef / enum-constant captures; getter/setter and
-// constructor variants dropped as weight without retrieval surface).
+// Adapted from tree-sitter-dart 0.2.0 queries/tags.scm (class / mixin /
+// extension / extension type / enum / function / method / typedef /
+// enum-constant captures; getter/setter and constructor variants dropped as
+// weight without retrieval surface). tags.scm tags both extension forms as
+// `definition.class`, and Swift's `extension` above is `@class` too.
 const DART_Q: &str = r#"
 (class_declaration name: (identifier) @class)
 (mixin_declaration (identifier) @mixin)
+(extension_declaration name: (identifier) @class)
+(extension_type_declaration name: (extension_type_name (identifier) @class))
 (enum_declaration name: (identifier) @enum)
 (enum_constant name: (identifier) @const)
 (function_signature name: (identifier) @function)
@@ -2364,6 +2715,106 @@ const SCHEME_Q: &str = r#"
 mod tests {
     use super::*;
 
+    /// #2732: a Vue/Svelte component is code, not junk-filed XML, and its
+    /// script declarations are symbols on the component's own lines.
+    #[test]
+    fn vue_and_svelte_components_index_their_script_declarations() {
+        let vue = "<template>\n  <div>{{ count }}</div>\n</template>\n\n\
+                   <script setup lang=\"ts\">\nimport { ref } from 'vue'\n\
+                   export function useCounter(start: number) {\n  return ref(start)\n}\n\
+                   </script>\n\n<style scoped>\ndiv { color: red; }\n</style>\n";
+        let svelte = "<script>\n  export let name = 'world';\n  \
+                      function greet() { return name; }\n</script>\n\n<h1>Hello {name}!</h1>\n";
+        let dir = tempfile::tempdir().unwrap();
+        for (file, src, want, line) in [
+            ("Counter.vue", vue, "useCounter", 7),
+            ("Hello.svelte", svelte, "greet", 3),
+        ] {
+            let f = dir.path().join(file);
+            std::fs::write(&f, src).unwrap();
+            let sn = crate::sniff::sniff_with_name(&f, Path::new(file)).unwrap();
+            assert_eq!(sn.family, crate::sniff::Family::Code, "{file}");
+            let mut records: Vec<RawRecord> = Vec::new();
+            let stats = extract(&f, &sn, &mut |record| {
+                records.push(record);
+                true
+            })
+            .unwrap();
+            assert_eq!(stats.junk, 0, "{file}");
+            let ext = file.rsplit('.').next().unwrap();
+            assert!(
+                records
+                    .iter()
+                    .any(|r| r.fields.get("language").is_some_and(|l| l == ext)),
+                "{file}: the file keeps its own language"
+            );
+            let decl = records
+                .iter()
+                .find(|r| r.fields.get("name").is_some_and(|n| n == want))
+                .unwrap_or_else(|| panic!("{file}: no {want} declaration"));
+            assert_eq!(decl.fields["line"], line, "{file}");
+        }
+        // The grammar follows the block's `lang`; markup and styles are blanked.
+        let (script, grammar) = component_script(vue);
+        assert_eq!(grammar, "typescript");
+        assert_eq!(component_script(svelte).1, "javascript");
+        assert_eq!(script.len(), vue.len());
+        assert_eq!(script.lines().count(), vue.lines().count());
+        assert!(!script.contains("color") && !script.contains("<div>"));
+    }
+
+    #[test]
+    fn perl_code_cap_boundary_reports_exact_bytes_without_guessing_authorship() {
+        let dir = tempfile::tempdir().unwrap();
+        for size in [CODE_CAP - 1, CODE_CAP, CODE_CAP + 1] {
+            let path = dir.path().join("handwritten.pl");
+            let head = "sub boundary_probe { return 1; }\n#";
+            let tail = "\nsub tail_probe { return 2; }\n";
+            let source = format!(
+                "{head}{}{tail}",
+                "x".repeat(size as usize - head.len() - tail.len())
+            );
+            assert_eq!(source.len() as u64, size);
+            std::fs::write(&path, &source).unwrap();
+            // Exercise logical naming too: durable preparation parses a blob,
+            // but language/source identity still come from the archived name.
+            let blob = dir.path().join("00000000");
+            std::fs::write(&blob, &source).unwrap();
+            for content in [&path, &blob] {
+                let sniffed = crate::sniff::sniff_with_name(content, &path).unwrap();
+                let mut records = Vec::new();
+                let stats = extract(content, &sniffed, &mut |record| {
+                    records.push(record);
+                    true
+                })
+                .unwrap();
+                if size <= CODE_CAP {
+                    assert!(stats.refusal.is_none());
+                    assert!(records.iter().any(|record| record
+                        .fields
+                        .get("name")
+                        .and_then(Value::as_str)
+                        == Some("boundary_probe")));
+                    assert!(records.iter().any(|record| record
+                        .fields
+                        .get("name")
+                        .and_then(Value::as_str)
+                        == Some("tail_probe")));
+                } else {
+                    assert!(records.is_empty());
+                    assert_eq!(stats.records, 0);
+                    let reason = stats.refusal.unwrap();
+                    assert!(reason.contains(&format!("{size} bytes")), "{reason}");
+                    assert!(reason.contains(&format!("{CODE_CAP} bytes")), "{reason}");
+                    assert!(reason.contains("--max-file-mb"), "{reason}");
+                    assert!(reason.contains("does not raise"), "{reason}");
+                    assert!(!reason.contains("too large to be hand-written"), "{reason}");
+                    assert!(!reason.contains("generated stubs"), "{reason}");
+                }
+            }
+        }
+    }
+
     /// #2205: `--lang js` must filter on the stored `javascript`, not on a
     /// value no record carries.
     #[test]
@@ -2382,9 +2833,261 @@ mod tests {
         }
     }
 
+    /// #2483: a generated source file over the code cap is skipped with a
+    /// reason that names the cap and the fix, not "no records extracted".
+    #[test]
+    fn an_oversized_source_file_is_refused_with_the_cap_and_the_fix() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("Service.java");
+        let mut src = String::from("public final class Service {\n");
+        let mut i = 0;
+        while (src.len() as u64) <= CODE_CAP {
+            src.push_str(&format!("  public int getField{i}() {{ return {i}; }}\n"));
+            i += 1;
+        }
+        src.push_str("}\n");
+        std::fs::write(&f, &src).unwrap();
+        let sn = crate::sniff::sniff_with_name(&f, Path::new("Service.java")).unwrap();
+        let mut records = 0;
+        let stats = extract(&f, &sn, &mut |_| {
+            records += 1;
+            true
+        })
+        .unwrap();
+        assert_eq!(records, 0);
+        let reason = stats.refusal.expect("an oversized file names its refusal");
+        assert!(reason.contains("2 MiB code cap"), "{reason}");
+        assert!(reason.contains(".xerjignore"), "{reason}");
+
+        // Under the cap, the same shape is parsed and refuses nothing.
+        let small = dir.path().join("Small.java");
+        std::fs::write(&small, "public class Small {\n  int f() { return 1; }\n}\n").unwrap();
+        let sn = crate::sniff::sniff_with_name(&small, Path::new("Small.java")).unwrap();
+        let stats = extract(&small, &sn, &mut |_| true).unwrap();
+        assert!(stats.refusal.is_none());
+        assert!(stats.records > 0);
+    }
+
     fn syms(lang: &str, src: &str) -> Vec<Symbol> {
         let def = registry().iter().find(|d| d.name == lang).unwrap();
         parse_symbols(def, src).unwrap()
+    }
+
+    /// #3270: K&R C. A typed K&R definition already parsed; one with no
+    /// return type (implicit `int`, a pre-ANSI `main`) produced no symbol.
+    #[test]
+    fn k_and_r_c_functions_are_definitions() {
+        let found = |src: &str| -> Vec<(String, String, usize)> {
+            syms("c", src)
+                .into_iter()
+                .map(|s| (s.name, s.kind, s.line))
+                .collect()
+        };
+        let f = |name: &str, line| vec![(name.to_string(), "function".to_string(), line)];
+        assert_eq!(found("int f(a) int a; { return a; }\n"), f("f", 1));
+        assert_eq!(
+            found("int f(a)\nint a[];\n{\n  return a[0];\n}\n"),
+            f("f", 1)
+        );
+        assert_eq!(
+            found("static char *g(p, n) char *p; int n; { return p; }\n"),
+            f("g", 1)
+        );
+        let kr_main =
+            "#include <stdio.h>\n\nmain(argc, argv)\nint argc;\nchar **argv;\n{\n  return 0;\n}\n";
+        assert_eq!(found(kr_main), f("main", 3));
+        let s = syms("c", kr_main);
+        assert_eq!(s[0].code, "main(argc, argv)\nint argc;\nchar **argv;");
+        assert_eq!(s[0].end_line, 8);
+        assert_eq!(found("main()\n{\n  return 0;\n}\n"), f("main", 1));
+        assert_eq!(found("int main(void)\n{\n  return 0;\n}\n"), f("main", 1));
+        // A call with a non-name argument is not a definition head.
+        assert!(found("foo(1 + 2)\n{\n}\n").is_empty());
+    }
+
+    #[test]
+    fn asm_and_gdscript_are_code_with_definitions() {
+        assert!(is_code_ext("s") && is_code_ext("S") && is_code_ext("asm") && is_code_ext("gd"));
+        assert!(!is_code_ext("inc"));
+        assert_eq!(canonical_language("gd"), Some("gdscript"));
+        assert_eq!(canonical_language("asm"), Some("asm"));
+        assert_eq!(language_for("S", ""), Some("asm"));
+        assert_eq!(language_for("m", "@interface X\n@end\n"), Some("objc"));
+        let defs = definitions("rt/lib.s", "asm", "\t.globl foo\nfoo:\n\tret\n");
+        assert_eq!(defs.len(), 1);
+        assert_eq!((defs[0].symbol.as_str(), defs[0].line), ("foo", 2));
+        let dir = tempfile::tempdir().unwrap();
+        for (file, src, want) in [
+            ("lib.s", "\t.globl foo\nfoo:\n\tret\n", "foo"),
+            (
+                "player.gd",
+                "class_name Player\n\nfunc jump():\n\tpass\n",
+                "jump",
+            ),
+        ] {
+            let path = dir.path().join(file);
+            std::fs::write(&path, src).unwrap();
+            let sn = crate::sniff::sniff_with_name(&path, Path::new(file)).unwrap();
+            assert_eq!(sn.family, crate::sniff::Family::Code, "{file}");
+            let mut records: Vec<RawRecord> = Vec::new();
+            extract(&path, &sn, &mut |r| {
+                records.push(r);
+                true
+            })
+            .unwrap();
+            assert!(
+                records
+                    .iter()
+                    .any(|r| r.fields.get("name").and_then(Value::as_str) == Some(want)),
+                "{file}: {records:?}"
+            );
+        }
+    }
+
+    /// #2579's inline-export examples already match the existing const rule.
+    /// Exercise sniffing and emitted records too: an AST capture alone does
+    /// not prove that `def` has a per-symbol document to retrieve.
+    #[test]
+    fn issue_2579_exported_factory_constants() {
+        for (lang, ext) in [("typescript", "ts"), ("tsx", "tsx"), ("javascript", "js")] {
+            let generic = if lang == "javascript" {
+                ""
+            } else {
+                "<UserState>"
+            };
+            let src = format!(
+                "export const useUserStore = create{generic}()((set) => ({{ user: null }}));\n\
+                 export const userSlice = createSlice({{ name: 'user' }});\n\
+                 export const usePiniaStore = defineStore('user', {{}});\n\
+                 export const StyledButton = styled.button`color: red;`;\n"
+            );
+            let symbols = syms(lang, &src);
+            for (i, name) in ["useUserStore", "userSlice", "usePiniaStore", "StyledButton"]
+                .iter()
+                .enumerate()
+            {
+                let found: Vec<_> = symbols
+                    .iter()
+                    .filter(|s| s.name == *name && s.kind == "const")
+                    .collect();
+                assert_eq!(found.len(), 1, "{lang}: {name}: {symbols:?}");
+                assert_eq!(found[0].line, i + 1);
+                assert!(found[0].code.contains(name), "{lang}: {found:?}");
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join(format!("store.{ext}"));
+            std::fs::write(&file, &src).unwrap();
+            let sniffed = crate::sniff::sniff_with_name(&file, &file).unwrap();
+            assert_eq!(sniffed.family, crate::sniff::Family::Code);
+            let mut records = Vec::new();
+            let stats = extract(&file, &sniffed, &mut |record| {
+                records.push(record);
+                true
+            })
+            .unwrap();
+            assert_eq!((stats.records, stats.junk), (5, 0), "{lang}");
+            assert_eq!(records.len(), 5, "{lang}");
+            for (i, name) in ["useUserStore", "userSlice", "usePiniaStore", "StyledButton"]
+                .iter()
+                .enumerate()
+            {
+                assert!(
+                    records[0].fields["defs"]
+                        .as_str()
+                        .unwrap()
+                        .lines()
+                        .any(|line| line == format!("const {name}")),
+                    "{lang}: {name}"
+                );
+                let found: Vec<_> = records
+                    .iter()
+                    .filter(|r| r.fields.get("name").and_then(Value::as_str) == Some(*name))
+                    .collect();
+                assert_eq!(found.len(), 1, "{lang}: {name}");
+                assert_eq!(found[0].fields["kind"], "const");
+                assert_eq!(found[0].fields["language"], lang);
+                assert_eq!(found[0].fields["line"], i + 1);
+                assert_eq!(found[0].locator, format!("code:{}:{name}", i + 1));
+            }
+        }
+    }
+
+    #[test]
+    fn issue_2579_factory_export_scope_controls() {
+        for lang in ["typescript", "tsx", "javascript"] {
+            let source = "\
+const privateStore = createStore({});
+const namedStore = createStore({});
+export { namedStore };
+const defaultStore = createStore({});
+export default defaultStore;
+const renamedStore = createStore({});
+export { renamedStore as publicStore };
+const remoteStore = createStore({});
+export { remoteStore } from './remote';
+export let mutableStore = createStore({});
+function outer() { const localStore = createStore({}); }
+";
+            let symbols = syms(lang, source);
+            for name in ["namedStore", "defaultStore", "renamedStore"] {
+                assert!(
+                    has(&symbols, name, "const"),
+                    "{lang}: missing {name}: {symbols:?}"
+                );
+            }
+            for name in [
+                "privateStore",
+                "remoteStore",
+                "publicStore",
+                "mutableStore",
+                "localStore",
+            ] {
+                assert!(!has(&symbols, name, "const"), "{lang}: {name}: {symbols:?}");
+            }
+            let mut stats = ExtractStats::default();
+            let mut records = Vec::new();
+            assert!(emit_code_doc(
+                Path::new("store.ts"),
+                lang,
+                source,
+                &symbols,
+                &mut stats,
+                &mut |record| {
+                    records.push(record);
+                    true
+                }
+            ));
+            for (name, line) in [("namedStore", 2), ("defaultStore", 4), ("renamedStore", 6)] {
+                let found: Vec<_> = records
+                    .iter()
+                    .filter(|r| r.fields.get("name").and_then(Value::as_str) == Some(name))
+                    .collect();
+                assert_eq!(found.len(), 1, "{lang}: {name}");
+                assert_eq!(found[0].locator, format!("code:{line}:{name}"));
+                assert_eq!(found[0].fields["line"], line);
+            }
+        }
+    }
+
+    #[test]
+    fn issue_2579_type_only_exports_do_not_publish_factory_values() {
+        for lang in ["typescript", "tsx"] {
+            let symbols = syms(
+                lang,
+                "\
+const typeOnly = createStore({});
+export type { typeOnly };
+const specTypeOnly = createStore({});
+export { type specTypeOnly };
+const valueStore = createStore({});
+export { type specTypeOnly as Alias, valueStore };
+",
+            );
+            assert!(has(&symbols, "valueStore", "const"), "{lang}: {symbols:?}");
+            for name in ["typeOnly", "specTypeOnly", "Alias"] {
+                assert!(!has(&symbols, name, "const"), "{lang}: {symbols:?}");
+            }
+        }
     }
     fn has(s: &[Symbol], name: &str, kind: &str) -> bool {
         s.iter().any(|s| s.name == name && s.kind == kind)
@@ -3085,6 +3788,7 @@ mod tests {
             ("sc", "scala"),
             ("dart", "dart"),
             ("lua", "lua"),
+            ("luau", "lua"),
             ("pl", "perl"),
             ("pm", "perl"),
             ("r", "r"),
@@ -4103,7 +4807,9 @@ mod tests {
              mixin Musical { void play() {} }\n\
              enum Suit { hearts, spades }\n\
              typedef Handler = void Function(int);\n\
-             int topLevel(int x) { return x; }\n",
+             int topLevel(int x) { return x; }\n\
+             extension Shout on String { String shout() => toUpperCase(); }\n\
+             extension type UserId(int value) { bool get isValid => value > 0; }\n",
         );
         assert!(has(&s, "Greeter", "class"), "got {s:?}");
         assert!(has(&s, "Musical", "mixin"), "got {s:?}");
@@ -4112,6 +4818,9 @@ mod tests {
         assert!(has(&s, "Handler", "type"), "got {s:?}");
         assert!(has(&s, "topLevel", "function"), "got {s:?}");
         assert!(has(&s, "greet", "function"), "got {s:?}");
+        assert!(has(&s, "Shout", "class"), "got {s:?}");
+        assert!(has(&s, "UserId", "class"), "got {s:?}");
+        assert!(has(&s, "shout", "function"), "got {s:?}");
     }
 
     #[test]
@@ -4131,6 +4840,26 @@ mod tests {
         assert!(has(&s, "helper", "function"), "got {s:?}");
         assert!(has(&s, "standalone", "function"), "got {s:?}");
         assert!(has(&s, "handler", "function"), "got {s:?}");
+    }
+
+    /// #2940: Roblox plugins are `.luau` — typed Lua. The file must be code to
+    /// the sniffer, and the declaration spellings a plugin uses must resolve
+    /// even where the grammar meets Luau-only type syntax.
+    #[test]
+    fn luau() {
+        assert!(is_code_ext("luau"), ".luau must be code");
+        let s = syms(
+            "lua",
+            "local function greet(name: string): string\n\
+             \x20 return `hello {name}`\n\
+             end\n\
+             function M.add(a: number, b: number): number return a + b end\n\
+             function M:reset() end\n\
+             return M\n",
+        );
+        assert!(has(&s, "greet", "function"), "got {s:?}");
+        assert!(has(&s, "add", "function"), "got {s:?}");
+        assert!(has(&s, "reset", "method"), "got {s:?}");
     }
 
     #[test]

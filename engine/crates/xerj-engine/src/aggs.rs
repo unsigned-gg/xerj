@@ -110,6 +110,7 @@ pub const SUPPORTED_AGG_TYPES: &[&str] = &[
     "top_metrics",
     "value_count",
     "variable_width_histogram",
+    "weighted_avg",
 ];
 
 // ── Field value cache ─────────────────────────────────────────────────────────
@@ -192,23 +193,51 @@ thread_local! {
     /// installed for and is invisible to a concurrent aggregation elsewhere.
     static FILTER_SCHEMA: std::cell::RefCell<Option<Schema>> =
         const { std::cell::RefCell::new(None) };
+    /// The keyword normalizers of the schema [`run_aggs_with_schema`]
+    /// installed (#3513), `None` when it declares none. A normalized keyword
+    /// field's bucket keys and metric inputs are its normalized values, as its
+    /// doc-values column (the fast-path source) holds them.
+    static AGG_NORMALIZERS: std::cell::RefCell<
+        Option<std::sync::Arc<xerj_common::normalizer::KeywordNormalizers>>,
+    > = const { std::cell::RefCell::new(None) };
 }
 
 /// Restores the previous value on drop, so nested calls compose.
-struct FilterSchemaScope(Option<Schema>);
+struct FilterSchemaScope(
+    Option<Schema>,
+    Option<std::sync::Arc<xerj_common::normalizer::KeywordNormalizers>>,
+);
 
 impl FilterSchemaScope {
     fn install(schema: Option<&Schema>) -> Self {
         let previous =
             FILTER_SCHEMA.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), schema.cloned()));
-        Self(previous)
+        let normalizers = schema
+            .map(xerj_common::normalizer::KeywordNormalizers::from_schema)
+            .filter(|n| !n.is_empty())
+            .map(std::sync::Arc::new);
+        let previous_normalizers =
+            AGG_NORMALIZERS.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), normalizers));
+        Self(previous, previous_normalizers)
     }
 }
 
 impl Drop for FilterSchemaScope {
     fn drop(&mut self) {
         FILTER_SCHEMA.with(|cell| *cell.borrow_mut() = self.0.take());
+        AGG_NORMALIZERS.with(|cell| *cell.borrow_mut() = self.1.take());
     }
+}
+
+/// Normalize `values` of `field` when it is a normalized keyword field of the
+/// installed schema (#3513).
+fn normalize_agg_values(field: &str, values: Vec<String>) -> Vec<String> {
+    AGG_NORMALIZERS.with(
+        |cell| match cell.borrow().as_ref().and_then(|n| n.get(field)) {
+            Some(n) => values.iter().map(|v| n.normalize(v)).collect(),
+            None => values,
+        },
+    )
 }
 
 /// [`run_aggs_with_all`] with the index's mapping available to `filter` and
@@ -256,10 +285,15 @@ fn clause_targets_only_text(node: &QueryNode, schema: &Schema) -> bool {
     match node {
         QueryNode::Match { field, .. }
         | QueryNode::MatchPhrase { field, .. }
-        | QueryNode::MatchPhrasePrefix { field, .. }
-        | QueryNode::Term { field, .. }
-        | QueryNode::Terms { field, .. } => crate::index::declared_field(schema, field)
-            .is_some_and(|f| matches!(f.field_type, FieldType::Text)),
+        | QueryNode::MatchPhrasePrefix { field, .. } => {
+            crate::index::declared_field(schema, field)
+                .is_some_and(|f| matches!(f.field_type, FieldType::Text))
+                || crate::index::is_unmapped_leaf_subfield(schema, field)
+        }
+        QueryNode::Term { field, .. } | QueryNode::Terms { field, .. } => {
+            crate::index::declared_field(schema, field)
+                .is_some_and(|f| matches!(f.field_type, FieldType::Text))
+        }
         QueryNode::Bool {
             must,
             should,
@@ -282,16 +316,15 @@ fn clause_targets_only_text(node: &QueryNode, schema: &Schema) -> bool {
 
 // ── Aggregation bucket cap ────────────────────────────────────────────────────
 //
-// Hard cap on how many distinct buckets a single aggregation may materialise.
-// Mirrors Elasticsearch's `search.max_buckets` cluster setting (default 65536).
-// Without this guard, a `terms` agg over a high-cardinality field (e.g. 50M
-// unique user IDs) allocates one HashMap entry per unique value before any
-// `size`/`shard_size` cap can drop them — easy OOM. Per-bucket-allocator
-// loops in this module read `max_buckets()` ONCE, hoisted above the loop,
-// and compare against it on each insert; when exceeded the accumulator stops
-// adding new keys (existing keys still increment). The read used to sit
-// inside the loop; hoisting it is what lets the cap be a per-call value
-// without paying for the lookup per document.
+// Hard cap on how many buckets a single aggregation may return. Mirrors
+// Elasticsearch's `search.max_buckets` cluster setting (default 65536), which
+// `PUT _cluster/settings` changes at runtime through `set_max_buckets`.
+// Histogram-family loops materialise every bucket they return, so they stop
+// with too_many_buckets as soon as they pass it. `terms` counts every distinct
+// key and checks only the buckets left after its `size` cut (#3362), as ES's
+// final reduce does. Loops read `max_buckets()` ONCE, hoisted above the loop:
+// that is what lets the cap be a per-call value without paying for the lookup
+// per document.
 //
 // The node-wide default is set once at Engine construction via
 // `set_max_buckets`; it defaults to the same 65 536 ES uses if never set.
@@ -317,9 +350,10 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// Set the node-wide default per-aggregation bucket cap. Called once at
-/// Engine startup with `config.limits.max_buckets`. Subsequent calls
-/// overwrite the previous value.
+/// Set the node-wide default per-aggregation bucket cap. Called at Engine
+/// startup with `config.limits.max_buckets`, and by `PUT _cluster/settings`
+/// when `search.max_buckets` is set or cleared. Each call overwrites the
+/// previous value.
 ///
 /// This is deliberately *not* the way to express a limit for a single
 /// aggregation — use [`run_aggs_with_limits`] for that.
@@ -355,6 +389,19 @@ pub fn max_buckets() -> usize {
 #[inline]
 pub(crate) fn max_buckets_i64() -> i64 {
     max_buckets().min(i64::MAX as usize) as i64
+}
+
+/// The embedded `too_many_buckets` failure an aggregation returns in its slot
+/// once it would create more than `cap` buckets. The `_search` handler turns
+/// it into ES's HTTP 400 `too_many_buckets_exception`.
+fn too_many_buckets_error(cap: usize) -> Value {
+    json!({
+        "error": format!(
+            "Trying to create too many buckets. Must be less than or equal to: [{}] but this number of buckets was exceeded. This limit can be set by changing the [search.max_buckets] cluster level setting.",
+            cap
+        ),
+        "__error_status__": 400u32,
+    })
 }
 
 /// Diagnostic counter: aggregation requests answered by the columnar fast
@@ -3120,6 +3167,7 @@ fn execute_agg_with_all_cached<'d>(
         "string_stats" => run_string_stats(agg_params, docs),
         "boxplot" => run_boxplot(agg_params, docs),
         "top_metrics" => run_top_metrics(agg_params, docs),
+        "weighted_avg" => run_weighted_avg(agg_params, cache),
         // nested — flatten each parent doc's nested-path array so that
         // doc_count reflects the number of nested objects, and sub-aggs
         // (like `terms` on `courses.name`) see one "doc" per nested entry.
@@ -3264,7 +3312,7 @@ pub(crate) fn extract_field_values(doc: &Value, field: &str) -> Vec<String> {
         // paths resolve without a dedicated nested walker.
         out = extract_array_path_values(doc, field);
     }
-    out
+    normalize_agg_values(field, out)
 }
 
 /// Walk a dotted path against arrays transparently: when a segment
@@ -3648,6 +3696,13 @@ fn run_terms(
         Value::Bool(b) => Some(b.to_string()),
         _ => None,
     });
+    // #3362: every distinct key is counted. `search.max_buckets` limits the
+    // buckets this agg RETURNS (checked after the size cut below), as ES's
+    // final reduce does: a top-10 over 100k distinct user IDs is a 200 with
+    // exact counts. Capping the map instead either dropped keys silently
+    // (wrong top-N and `sum_other_doc_count`) or, after #3383, refused every
+    // top-N over a field with more than 65,536 distinct values. The map is
+    // bounded by `docs`, which this evaluator already holds in memory.
     let mut counts: HashMap<String, u64> = HashMap::new();
     let bucket_cap = max_buckets();
     for doc in docs {
@@ -3655,19 +3710,12 @@ fn run_terms(
         let vals = terms_agg_bucket_keys(&field_or_script, doc);
         if vals.is_empty() {
             if let Some(ph) = &missing_placeholder {
-                // Bucket cap: skip new keys past the limit, but always
-                // accumulate into existing keys so the cap doesn't bias
-                // counts of buckets that were already seen.
-                if counts.contains_key(ph) || counts.len() < bucket_cap {
-                    *counts.entry(ph.clone()).or_insert(0) += weight;
-                }
+                *counts.entry(ph.clone()).or_insert(0) += weight;
             }
             continue;
         }
         for term in vals {
-            if counts.contains_key(&term) || counts.len() < bucket_cap {
-                *counts.entry(term).or_insert(0) += weight;
-            }
+            *counts.entry(term).or_insert(0) += weight;
         }
     }
 
@@ -3682,9 +3730,7 @@ fn run_terms(
     if min_doc_count_preview == 0 {
         for doc in all_docs {
             for term in terms_agg_bucket_keys(&field_or_script, doc) {
-                if counts.contains_key(&term) || counts.len() < bucket_cap {
-                    counts.entry(term).or_insert(0);
-                }
+                counts.entry(term).or_insert(0);
             }
         }
     }
@@ -3882,34 +3928,24 @@ fn run_terms(
         .map(|v| v as usize);
     let (sorted, sum_other_doc_count) =
         apply_terms_size_pipeline(sorted, |r| r.1, cap, shard_size_param, min_doc_count);
+    // `search.max_buckets` counts the buckets that survive the size cut,
+    // never the keys seen: `size` (or `size: 0`) keeping more than the cap
+    // is a 400 too_many_buckets, and nothing is dropped silently.
+    if sorted.len() > bucket_cap {
+        return too_many_buckets_error(bucket_cap);
+    }
 
     let buckets: Vec<Value> = sorted
         .into_iter()
         .map(|(key, count, sub_res)| {
-            let is_missing_bucket = missing_placeholder
-                .as_deref()
-                .map(|ph| ph == key.as_str())
-                .unwrap_or(false);
-            let bucket_docs: Vec<Value> = docs
-                .iter()
-                .filter(|doc| {
-                    let vals = terms_agg_bucket_keys(&field_or_script, doc);
-                    if is_missing_bucket {
-                        vals.is_empty()
-                    } else {
-                        vals.contains(&key)
-                    }
-                })
-                .cloned()
-                .collect();
-            let _ = &bucket_docs; // silence unused when neither sub nor `count` needs it
             let (key, count, precomputed_sub) = (key, count, sub_res);
 
             let (typed_key, key_as_string) = typed_term_key(&key, source_is_string);
 
             let mut bucket = json!({
                 "key": typed_key,
-                "doc_count": count
+                "doc_count": count,
+                "__xy_terms_key__": key
             });
             if let Some(kas) = key_as_string {
                 bucket["key_as_string"] = json!(kas);
@@ -3917,8 +3953,14 @@ fn run_terms(
 
             // Reuse the precomputed sub-agg result when we had to build it
             // for ordering; otherwise compute it now (no-op if no sub_aggs).
+            // The bucket's docs are gathered only when a sub-agg reads them:
+            // a full scan per returned bucket made a leaf `size: N` cost
+            // O(N x docs) for nothing.
             let sub_result = precomputed_sub.or_else(|| {
-                sub_aggs.map(|sa| run_aggs_in_bucket(sa, &bucket_docs, all_docs, count))
+                sub_aggs.map(|sa| {
+                    let bucket_docs = compute_bucket_docs(&key);
+                    run_aggs_in_bucket(sa, &bucket_docs, all_docs, count)
+                })
             });
             if let Some(Value::Object(sub_obj)) = sub_result {
                 if let Some(bucket_obj) = bucket.as_object_mut() {
@@ -5990,6 +6032,21 @@ pub(crate) fn is_calendar_interval(interval: &str) -> bool {
     )
 }
 
+/// True when the interval uses a calendar-only unit (month, quarter,
+/// year). ES rejects those as `fixed_interval` values: a fixed interval
+/// must be a multiple of SI units. Only the unit matters, so `2M` is
+/// rejected like `1M`, while `1ms` (unit `ms`) and `1m` (minute) pass.
+pub(crate) fn fixed_interval_is_calendar_only(interval: &str) -> bool {
+    let t = interval.trim();
+    if matches!(t, "month" | "quarter" | "year") {
+        return true;
+    }
+    let Some(idx) = t.find(|c: char| c.is_alphabetic()) else {
+        return false;
+    };
+    matches!(&t[idx..], "M" | "q" | "y")
+}
+
 pub(crate) fn calendar_bucket_key(ts_ms: i64, interval: &str) -> i64 {
     let dt = chrono::DateTime::from_timestamp_millis(ts_ms).unwrap_or_default();
     let naive = dt.naive_utc();
@@ -6214,7 +6271,15 @@ fn run_date_histogram(
     };
 
     // Accept both `fixed_interval` and `calendar_interval` (ES 8.x naming)
-    // as well as the legacy `interval` key.
+    // as well as the legacy `interval` key. Which key supplied the
+    // interval matters, not just its string: a fixed interval buckets on
+    // the epoch-anchored SI grid, while the same string as a calendar
+    // interval rounds to local boundaries (#3344). The legacy `interval`
+    // key keeps its existing calendar treatment.
+    let from_fixed = params
+        .get("fixed_interval")
+        .and_then(Value::as_str)
+        .is_some();
     let interval_str = params
         .get("fixed_interval")
         .or_else(|| params.get("calendar_interval"))
@@ -6222,12 +6287,24 @@ fn run_date_histogram(
         .and_then(Value::as_str)
         .unwrap_or("1d");
 
+    // ES rejects month, quarter and year as `fixed_interval` values:
+    // those are calendar-only intervals.
+    if from_fixed && fixed_interval_is_calendar_only(interval_str) {
+        return json!({
+            "error": format!(
+                "fixed_interval '{}' is not supported: month, quarter and year are calendar-only intervals, use calendar_interval instead",
+                interval_str
+            ),
+            "__error_status__": 400u32,
+        });
+    }
+
     let interval_ms = match interval_to_ms(interval_str) {
         Some(ms) => ms,
         None => return json!({"error": format!("unknown interval '{}'", interval_str)}),
     };
 
-    let use_calendar = is_calendar_interval(interval_str);
+    let use_calendar = !from_fixed && is_calendar_interval(interval_str);
 
     let tz_str = params
         .get("time_zone")
@@ -6320,6 +6397,15 @@ fn run_date_histogram(
         utc
     };
 
+    // Fixed intervals bucket on a fixed SI grid: the zone offset is taken
+    // at the instant being bucketed, so bucket starts stay exactly
+    // interval_ms apart in UTC across a DST transition (#3344). Calendar
+    // intervals keep `to_utc`, which resolves the offset at the rounded
+    // instant so local midnights land on the right UTC instant.
+    let to_utc_fixed = |local_bucket: i64, reference_ts: i64| -> i64 {
+        local_bucket - shift_at(reference_ts) + offset_ms
+    };
+
     for (i, doc) in docs.iter().enumerate() {
         // Multi-valued date fields contribute one entry per distinct bucket.
         let mut raws = extract_date_ms_values(doc, field);
@@ -6339,12 +6425,11 @@ fn run_date_histogram(
         let mut seen: Vec<i64> = Vec::with_capacity(raws.len() + ranges.len());
         for ts_ms in raws {
             let local_ts = to_local(ts_ms);
-            let local_bucket = if use_calendar {
-                calendar_bucket_key(local_ts, interval_str)
+            let bucket_key = if use_calendar {
+                to_utc(calendar_bucket_key(local_ts, interval_str))
             } else {
-                local_ts.div_euclid(interval_ms) * interval_ms
+                to_utc_fixed(local_ts.div_euclid(interval_ms) * interval_ms, ts_ms)
             };
-            let bucket_key = to_utc(local_bucket);
             // Apply hard_bounds (inclusive on both ends — ES semantics).
             if let Some(m) = hard_min {
                 if bucket_key < m {
@@ -6382,7 +6467,14 @@ fn run_date_histogram(
                 if guard > 65_536 {
                     break;
                 }
-                let bucket_key = to_utc(local_bucket);
+                // Fixed ranges walk the uniform grid anchored at the range
+                // start, so every bucket stays exactly interval_ms from
+                // the previous one in UTC.
+                let bucket_key = if use_calendar {
+                    to_utc(local_bucket)
+                } else {
+                    to_utc_fixed(local_bucket, start_anchor)
+                };
                 // Stop once the bucket's start is at/after the range's upper bound
                 // — no more intersection possible.
                 if bucket_key >= end_anchor {
@@ -6399,7 +6491,11 @@ fn run_date_histogram(
                 } else {
                     local_bucket + interval_ms
                 };
-                let next_key = to_utc(next_local);
+                let next_key = if use_calendar {
+                    to_utc(next_local)
+                } else {
+                    to_utc_fixed(next_local, start_anchor)
+                };
                 if next_key > start_anchor {
                     if let Some(m) = hard_min {
                         if bucket_key < m {
@@ -6468,7 +6564,11 @@ fn run_date_histogram(
         } else {
             local_m.div_euclid(interval_ms) * interval_ms
         };
-        let key = ext_bound_to_utc(b);
+        let key = if use_calendar {
+            ext_bound_to_utc(b)
+        } else {
+            to_utc_fixed(b, m)
+        };
         range_min = Some(range_min.map_or(key, |k| k.min(key)));
         range_max = Some(range_max.map_or(key, |k| k.max(key)));
     }
@@ -6479,7 +6579,11 @@ fn run_date_histogram(
         } else {
             local_m.div_euclid(interval_ms) * interval_ms
         };
-        let key = ext_bound_to_utc(b);
+        let key = if use_calendar {
+            ext_bound_to_utc(b)
+        } else {
+            to_utc_fixed(b, m)
+        };
         range_min = Some(range_min.map_or(key, |k| k.min(key)));
         range_max = Some(range_max.map_or(key, |k| k.max(key)));
     }
@@ -6492,7 +6596,11 @@ fn run_date_histogram(
         } else {
             local_m.div_euclid(interval_ms) * interval_ms
         };
-        let key = to_utc(b);
+        let key = if use_calendar {
+            to_utc(b)
+        } else {
+            to_utc_fixed(b, m)
+        };
         range_min = Some(range_min.map_or(key, |k| k.max(key)));
     }
     if let Some(m) = hard_max {
@@ -6504,7 +6612,11 @@ fn run_date_histogram(
         } else {
             local_m.div_euclid(interval_ms) * interval_ms
         };
-        let key = to_utc(b);
+        let key = if use_calendar {
+            to_utc(b)
+        } else {
+            to_utc_fixed(b, m)
+        };
         range_max = Some(range_max.map_or(key, |k| k.min(key)));
     }
 
@@ -6660,7 +6772,7 @@ fn run_date_histogram(
 fn run_value_count<'d>(params: &Value, _docs: &'d [Value], cache: &mut FieldCache<'d>) -> Value {
     let field = match params.get("field").and_then(Value::as_str) {
         Some(f) => f,
-        None => return json!({"value": 0}),
+        None => return json!({"value": 0, "__xy_agg__": "value_count"}),
     };
 
     // Count the *number of values* (not docs): a multi-valued field with
@@ -6677,7 +6789,7 @@ fn run_value_count<'d>(params: &Value, _docs: &'d [Value], cache: &mut FieldCach
             count += v.len();
         }
     }
-    json!({ "value": count })
+    json!({ "value": count, "__xy_agg__": "value_count" })
 }
 
 fn get_missing_value(params: &Value) -> Option<f64> {
@@ -6702,6 +6814,110 @@ fn run_avg<'d>(params: &Value, docs: &'d [Value], cache: &mut FieldCache<'d>) ->
         return json!({ "value": avg, "value_as_string": s, "__xy_count__": count, "__xy_sum__": sum });
     }
     json!({ "value": avg, "__xy_count__": count, "__xy_sum__": sum })
+}
+
+/// `weighted_avg`: `sum(value × weight) / sum(weight)` over the bucket.
+///
+/// Both sides are field configs — `{ "field": ..., "missing": <number> }`.
+/// A document with no value for a side is skipped unless that side declares
+/// `missing`. A multi-valued value field contributes every value, each
+/// paired with the document's weight, so the weight enters the denominator
+/// once per value (ES-YAML `aggregations/weighted_avg.yml`, "Multi value
+/// field": `(1+2+3)*2 + (0+1+4)*4` over `3*2 + 3*4` = 16/9).
+///
+/// `sum(weights) == 0` and an empty bucket both yield `value: null`, as ES
+/// does.
+///
+/// A document with a value and more than one weight fails the aggregation,
+/// as ES's `WeightedAvgAggregator#collect` does: there is no single weight to
+/// pair the value with. The failure is embedded in this slot of the result
+/// (`{"error", "__error_status__"}`), which the API turns into the 400 ES
+/// answers. ES only reads the weights of a document that has a value, so a
+/// multi-weight document without one (and no `value.missing`) is skipped.
+/// The API layer still rejects a `weighted_avg` that has no `field`, a
+/// non-numeric `missing`, or a `script` (see `find_invalid_agg_params`).
+fn run_weighted_avg<'d>(params: &Value, cache: &mut FieldCache<'d>) -> Value {
+    let (Some(value_cfg), Some(weight_cfg)) = (params.get("value"), params.get("weight")) else {
+        return weighted_avg_result(0.0, 0.0);
+    };
+    let (Some(value_field), Some(weight_field)) = (
+        value_cfg.get("field").and_then(Value::as_str),
+        weight_cfg.get("field").and_then(Value::as_str),
+    ) else {
+        return weighted_avg_result(0.0, 0.0);
+    };
+    let value_missing = get_missing_value(value_cfg);
+    let weight_missing = get_missing_value(weight_cfg);
+
+    // Both slices are indexed by document. The cache borrows mutably per
+    // lookup, so materialise the value side before asking for the weight side.
+    let values_per_doc: Vec<Vec<f64>> = cache.get_numeric_multi(value_field).to_vec();
+    let weights_per_doc = cache.get_numeric_multi(weight_field);
+
+    let mut weighted_sum = 0.0f64;
+    let mut weight_sum = 0.0f64;
+    for (values, weights) in values_per_doc.iter().zip(weights_per_doc) {
+        if weights.len() > 1 {
+            if values.is_empty() && value_missing.is_none() {
+                continue;
+            }
+            return json!({
+                "error": "Encountered more than one weight for a single document. Use a \
+                          script to combine multiple weights-per-doc into a single value.",
+                "__error_status__": 400u32,
+            });
+        }
+        let value_placeholder: [f64; 1];
+        let values: &[f64] = if values.is_empty() {
+            match value_missing {
+                Some(m) => {
+                    value_placeholder = [m];
+                    &value_placeholder
+                }
+                None => continue,
+            }
+        } else {
+            values
+        };
+        let weight_placeholder: [f64; 1];
+        let weights: &[f64] = if weights.is_empty() {
+            match weight_missing {
+                Some(m) => {
+                    weight_placeholder = [m];
+                    &weight_placeholder
+                }
+                None => continue,
+            }
+        } else {
+            weights
+        };
+        let weight = weights[0];
+        for value in values {
+            weighted_sum += value * weight;
+            weight_sum += weight;
+        }
+    }
+
+    weighted_avg_result(weighted_sum, weight_sum)
+}
+
+/// The response shape for `weighted_avg`.
+///
+/// The internal sums let the API combine this metric across indices
+/// (`merge_metric_agg`): averaging two already-averaged values would be wrong.
+/// `strip_internal_tracking` removes them before the response.
+fn weighted_avg_result(weighted_sum: f64, weight_sum: f64) -> Value {
+    let value = if weight_sum == 0.0 {
+        Value::Null
+    } else {
+        json!(weighted_sum / weight_sum)
+    };
+    json!({
+        "value": value,
+        "__xy_agg__": "weighted_avg",
+        "__xy_weight_sum__": weight_sum,
+        "__xy_weighted_sum__": weighted_sum,
+    })
 }
 
 fn run_sum<'d>(params: &Value, docs: &'d [Value], cache: &mut FieldCache<'d>) -> Value {
@@ -7167,6 +7383,23 @@ fn run_filters(
 /// (must/filter/must_not/should). Unknown clause types are NOT a match
 /// (#959); clauses the query parser rejects are surfaced as an error at
 /// run_filter/run_filters entry instead.
+/// #3533: true when `field` is an unmapped leaf sub-field under the schema
+/// the current agg filter runs against (see `FILTER_SCHEMA`). A term-level
+/// filter leaf on such a field names a field that does not exist, so it
+/// matches nothing in ES (`extract_field_values` would otherwise strip the
+/// suffix and read the parent value. A declared multi-field is not unmapped
+/// and keeps matching. With no schema in scope this is false; with a live
+/// schema it fires for dynamically mapped parents too, which is why
+/// `fast_aggs_multifield_suffix`'s brute leg moved to 0 for filter leaves
+/// on `<field>.raw` (see the #3533 note there).
+fn filter_field_is_unmapped_leaf_subfield(field: &str) -> bool {
+    FILTER_SCHEMA.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .is_some_and(|s| crate::index::is_unmapped_leaf_subfield(s, field))
+    })
+}
+
 pub(crate) fn doc_matches_filter(doc: &Value, filter: &Value) -> bool {
     let obj = match filter.as_object() {
         Some(o) => o,
@@ -7179,6 +7412,10 @@ pub(crate) fn doc_matches_filter(doc: &Value, filter: &Value) -> bool {
             "term" => {
                 if let Some(field_map) = query_body.as_object() {
                     for (field, expected) in field_map {
+                        // #3533: an unmapped leaf sub-field matches nothing.
+                        if filter_field_is_unmapped_leaf_subfield(field) {
+                            return false;
+                        }
                         let actual_values = extract_field_values(doc, field);
                         let expected_str = match expected {
                             Value::Object(o) => o.get("value").map(value_to_string),
@@ -7195,6 +7432,10 @@ pub(crate) fn doc_matches_filter(doc: &Value, filter: &Value) -> bool {
             "terms" => {
                 if let Some(field_map) = query_body.as_object() {
                     for (field, expected_vals) in field_map {
+                        // #3533: an unmapped leaf sub-field matches nothing.
+                        if filter_field_is_unmapped_leaf_subfield(field) {
+                            return false;
+                        }
                         if let Some(arr) = expected_vals.as_array() {
                             let expected_strs: Vec<String> =
                                 arr.iter().map(value_to_string).collect();
@@ -7209,6 +7450,14 @@ pub(crate) fn doc_matches_filter(doc: &Value, filter: &Value) -> bool {
             "match" | "match_phrase" => {
                 if let Some(field_map) = query_body.as_object() {
                     for (field, expected) in field_map {
+                        let unmapped_subfield = FILTER_SCHEMA.with(|cell| {
+                            cell.borrow()
+                                .as_ref()
+                                .is_some_and(|s| crate::index::is_unmapped_leaf_subfield(s, field))
+                        });
+                        if unmapped_subfield {
+                            return false;
+                        }
                         let actual_values = extract_field_values(doc, field);
                         let expected_str = match expected {
                             Value::Object(o) => {
@@ -7305,6 +7554,10 @@ pub(crate) fn doc_matches_filter(doc: &Value, filter: &Value) -> bool {
             "regexp" => {
                 if let Some(field_map) = query_body.as_object() {
                     for (field, expected) in field_map {
+                        // #3533: an unmapped leaf sub-field matches nothing.
+                        if filter_field_is_unmapped_leaf_subfield(field) {
+                            return false;
+                        }
                         let actual_values = extract_field_values(doc, field);
                         let (pattern, case_insensitive) = match expected {
                             Value::Object(o) => (
@@ -7346,6 +7599,10 @@ pub(crate) fn doc_matches_filter(doc: &Value, filter: &Value) -> bool {
             "exists" => {
                 // exists: {"field": "price"} — match docs that have the field.
                 if let Some(field) = query_body.get("field").and_then(Value::as_str) {
+                    // #3533: an unmapped leaf sub-field has no value of its own.
+                    if filter_field_is_unmapped_leaf_subfield(field) {
+                        return false;
+                    }
                     // #1260: a field whose value is directly an OBJECT counts
                     // as present.  `extract_field_values` flattens objects to
                     // `[]` while the query path's `value_present`
@@ -7364,6 +7621,10 @@ pub(crate) fn doc_matches_filter(doc: &Value, filter: &Value) -> bool {
             "range" => {
                 if let Some(field_map) = query_body.as_object() {
                     for (field, bounds) in field_map {
+                        // #3533: an unmapped leaf sub-field matches nothing.
+                        if filter_field_is_unmapped_leaf_subfield(field) {
+                            return false;
+                        }
                         let values = extract_field_values(doc, field);
                         if values.is_empty() {
                             return false;
@@ -8146,7 +8407,12 @@ fn run_percentiles(params: &Value, docs: &[Value]) -> Value {
         .get("hdr")
         .and_then(|v| v.get("number_of_significant_value_digits"))
         .and_then(Value::as_u64)
-        .unwrap_or(3) as u32;
+        .unwrap_or(3)
+        // ES bounds this to 0..=5. Past 18 `10^digits` overflows `u64` (it
+        // wraps in release) and the power-of-two loop below never ends, so
+        // clamp here too: agg definitions also reach the engine without the
+        // HTTP validator (MCP, msearch, async search, watchers).
+        .min(5) as u32;
     // subBucketCount = 2^ceil(log2(2 * 10^digits)). For digits=3 that's 2048.
     let sub_bucket_count: u64 = {
         let target = 2u64 * 10u64.pow(hdr_digits);
@@ -8420,6 +8686,38 @@ fn run_composite(
         return json!({"buckets": []});
     }
 
+    // A fixed interval in a composite source rejects calendar-only units,
+    // exactly like a top-level date_histogram (#3344).
+    for (_, src_type, _, src_params) in &source_defs {
+        if src_type != "date_histogram" {
+            continue;
+        }
+        let from_fixed = src_params
+            .get("calendar_interval")
+            .and_then(Value::as_str)
+            .is_none()
+            && src_params
+                .get("fixed_interval")
+                .and_then(Value::as_str)
+                .is_some();
+        if !from_fixed {
+            continue;
+        }
+        let interval_str = src_params
+            .get("fixed_interval")
+            .and_then(Value::as_str)
+            .unwrap_or("1d");
+        if fixed_interval_is_calendar_only(interval_str) {
+            return json!({
+                "error": format!(
+                    "fixed_interval '{}' is not supported: month, quarter and year are calendar-only intervals, use calendar_interval instead",
+                    interval_str
+                ),
+                "__error_status__": 400u32,
+            });
+        }
+    }
+
     // Collect composite keys from each document.
     // A composite key is a tuple of string values — one per source.
     let mut bucket_map: HashMap<Vec<String>, Vec<usize>> = HashMap::new();
@@ -8461,8 +8759,22 @@ fn run_composite(
                         .and_then(Value::as_str)
                         .or_else(|| src_params.get("fixed_interval").and_then(Value::as_str))
                         .or_else(|| src_params.get("interval").and_then(Value::as_str));
+                    // Same string-only trap as the top-level path: whether
+                    // the interval came from `fixed_interval` decides the
+                    // grid (#3344). The lookup above prefers
+                    // `calendar_interval`, so a source is fixed only when
+                    // no calendar interval is present.
+                    let from_fixed = src_params
+                        .get("calendar_interval")
+                        .and_then(Value::as_str)
+                        .is_none()
+                        && src_params
+                            .get("fixed_interval")
+                            .and_then(Value::as_str)
+                            .is_some();
                     let interval_ms = interval_str.and_then(interval_to_ms).unwrap_or(86_400_000);
-                    let use_calendar = interval_str.map(is_calendar_interval).unwrap_or(false);
+                    let use_calendar =
+                        !from_fixed && interval_str.map(is_calendar_interval).unwrap_or(false);
                     // `offset` accepts either a string duration (`"4h"`,
                     // `"-1d"`) or a raw ms integer. Parse both.
                     let offset_ms = match src_params.get("offset") {
@@ -8682,44 +8994,60 @@ fn run_composite(
             parts.next().unwrap_or(0),
         )
     }
-    let mut sorted_keys: Vec<Vec<String>> = bucket_map.keys().cloned().collect();
-    sorted_keys.sort_by(|a, b| {
+    // Use exactly the same ordering for the initial sort and cursor filtering.
+    // Explicit missing_order is absolute; only the default follows direction.
+    let cmp_parts = |a: &[String], b: &[String]| -> std::cmp::Ordering {
         use std::cmp::Ordering;
         for i in 0..a.len().min(b.len()) {
             let (av, bv) = (&a[i], &b[i]);
-            let null_cmp = match missing_orders.get(i).copied().unwrap_or("default") {
-                "first" => (Ordering::Less, Ordering::Greater),
-                "last" => (Ordering::Greater, Ordering::Less),
-                _ => (Ordering::Less, Ordering::Greater), // "default" — first
+            let asc = orders.get(i).copied().unwrap_or(true);
+            let null_first = match missing_orders.get(i).copied().unwrap_or("default") {
+                "first" => true,
+                "last" => false,
+                _ => asc,
             };
-            let cmp = if av == "__null__" && bv == "__null__" {
-                Ordering::Equal
-            } else if av == "__null__" {
-                null_cmp.0
-            } else if bv == "__null__" {
-                null_cmp.1
-            } else if geotile_src.get(i).copied().unwrap_or(false) {
-                // Geotile keys sort by (zoom, x, y) numerically.
-                geotile_parse(av).cmp(&geotile_parse(bv))
-            } else {
-                composite_part_cmp(
-                    kinds.get(i).copied().unwrap_or(CompositeKeyKind::Heuristic),
-                    numeric_src.get(i).copied().unwrap_or(false),
-                    av,
-                    bv,
-                )
-            };
-            let cmp = if orders.get(i).copied().unwrap_or(true) {
-                cmp
-            } else {
-                cmp.reverse()
+            let cmp = match (av == "__null__", bv == "__null__") {
+                (true, true) => Ordering::Equal,
+                (true, false) => {
+                    if null_first {
+                        Ordering::Less
+                    } else {
+                        Ordering::Greater
+                    }
+                }
+                (false, true) => {
+                    if null_first {
+                        Ordering::Greater
+                    } else {
+                        Ordering::Less
+                    }
+                }
+                (false, false) => {
+                    let cmp = if geotile_src.get(i).copied().unwrap_or(false) {
+                        geotile_parse(av).cmp(&geotile_parse(bv))
+                    } else {
+                        composite_part_cmp(
+                            kinds.get(i).copied().unwrap_or(CompositeKeyKind::Heuristic),
+                            numeric_src.get(i).copied().unwrap_or(false),
+                            av,
+                            bv,
+                        )
+                    };
+                    if asc {
+                        cmp
+                    } else {
+                        cmp.reverse()
+                    }
+                }
             };
             if cmp != Ordering::Equal {
                 return cmp;
             }
         }
         a.len().cmp(&b.len())
-    });
+    };
+    let mut sorted_keys: Vec<Vec<String>> = bucket_map.keys().cloned().collect();
+    sorted_keys.sort_by(|a, b| cmp_parts(a, b));
 
     // Filter by `after` param for pagination: drop every key <= after-key.
     if let Some(after_obj) = params.get("after").and_then(Value::as_object) {
@@ -8797,40 +9125,6 @@ fn run_composite(
                     .unwrap_or_default()
             })
             .collect();
-        // Compare keys against `after` using the same per-source
-        // numeric/lex semantics as the sort — otherwise `after: {long: 20}`
-        // would keep keys like `"100"` before `"20"` lexicographically.
-        let cmp_parts = |a: &[String], b: &[String]| -> std::cmp::Ordering {
-            use std::cmp::Ordering;
-            for i in 0..a.len().min(b.len()) {
-                let (av, bv) = (&a[i], &b[i]);
-                let c = if av == "__null__" && bv == "__null__" {
-                    Ordering::Equal
-                } else if av == "__null__" {
-                    Ordering::Less
-                } else if bv == "__null__" {
-                    Ordering::Greater
-                } else if geotile_src.get(i).copied().unwrap_or(false) {
-                    geotile_parse(av).cmp(&geotile_parse(bv))
-                } else {
-                    composite_part_cmp(
-                        kinds.get(i).copied().unwrap_or(CompositeKeyKind::Heuristic),
-                        numeric_src.get(i).copied().unwrap_or(false),
-                        av,
-                        bv,
-                    )
-                };
-                let c = if orders.get(i).copied().unwrap_or(true) {
-                    c
-                } else {
-                    c.reverse()
-                };
-                if c != Ordering::Equal {
-                    return c;
-                }
-            }
-            a.len().cmp(&b.len())
-        };
         sorted_keys.retain(|k| cmp_parts(k, &after_key) == std::cmp::Ordering::Greater);
     }
     sorted_keys.truncate(size);
@@ -8927,9 +9221,29 @@ fn run_composite(
                 }
             }
 
+            // Keep a canonical, typed identity for cross-index reduction.
+            // Formatted date keys may be non-monotone or even lossy; the HTTP
+            // layer removes this internal field before returning the result.
+            let raw_key: Vec<Value> = source_defs
+                .iter()
+                .enumerate()
+                .map(|(i, (_, src_type, _, _))| {
+                    let val = &key[i];
+                    if val == "__null__" {
+                        Value::Null
+                    } else if src_type == "date_histogram" || src_type == "histogram" {
+                        composite_typed_key_value(CompositeKeyKind::Heuristic, val)
+                    } else if src_type == "terms" {
+                        composite_typed_key_value(kinds[i], val)
+                    } else {
+                        Value::String(val.clone())
+                    }
+                })
+                .collect();
             let mut bucket = json!({
                 "key": Value::Object(key_obj),
-                "doc_count": doc_count
+                "doc_count": doc_count,
+                "__xy_composite_key__": raw_key
             });
 
             if let Some(sub) = sub_aggs {
@@ -11067,10 +11381,9 @@ fn run_geotile_grid(
             let n = 2i64.pow(precision);
             let max = n - 1;
             let key = format!("{}/{}/{}", precision, x.clamp(0, max), y.clamp(0, max));
-            // Bucket cap: skip new keys past the limit; existing keys still grow.
-            if bucket_map.contains_key(&key) || bucket_map.len() < bucket_cap {
-                bucket_map.entry(key).or_default().push(i);
-            }
+            // Every tile counts toward the top-N: the bucket cap applies to the
+            // buckets returned after the `size` cut, below.
+            bucket_map.entry(key).or_default().push(i);
         }
     }
 
@@ -11086,6 +11399,13 @@ fn run_geotile_grid(
     if n > 0 && n < sorted.len() {
         sorted.select_nth_unstable_by(n, cmp);
         sorted.truncate(n);
+    }
+    // `search.max_buckets` counts the buckets returned after the `size` cut,
+    // as ES's final geogrid reduce does. A `shard_size` below `size` is raised
+    // to `size`, so one index returns min(size, cells). Past the cap this is a
+    // 400 too_many_buckets, never silent truncation.
+    if sorted.len() > bucket_cap {
+        return too_many_buckets_error(bucket_cap);
     }
     sorted.sort_by(cmp);
 
@@ -11198,9 +11518,7 @@ fn run_geohash_grid(
                 continue;
             }
             let hash = encode_geohash(lat, lon, precision);
-            if bucket_map.contains_key(&hash) || bucket_map.len() < bucket_cap {
-                bucket_map.entry(hash).or_default().push(i);
-            }
+            bucket_map.entry(hash).or_default().push(i);
         }
     }
 
@@ -11217,6 +11535,13 @@ fn run_geohash_grid(
     if n > 0 && n < sorted.len() {
         sorted.select_nth_unstable_by(n, cmp);
         sorted.truncate(n);
+    }
+    // `search.max_buckets` counts the buckets returned after the `size` cut,
+    // as ES's final geogrid reduce does. A `shard_size` below `size` is raised
+    // to `size`, so one index returns min(size, cells). Past the cap this is a
+    // 400 too_many_buckets, never silent truncation.
+    if sorted.len() > bucket_cap {
+        return too_many_buckets_error(bucket_cap);
     }
     sorted.sort_by(cmp);
 
@@ -11453,10 +11778,22 @@ fn run_auto_date_histogram(
     };
 
     // Delegate to the regular date_histogram logic with the chosen interval.
-    let mut synthetic_params = serde_json::json!({
-        "field": field,
-        "fixed_interval": interval_label,
-    });
+    // The `1y` rung is a calendar year, not a 365-day fixed grid: ES's
+    // auto ladder rounds years on the calendar, and `fixed_interval`
+    // rejects year as a calendar-only unit (#3344). Every other rung is a
+    // fixed SI interval and keeps the epoch grid. The reported `interval`
+    // label stays `1y` either way.
+    let mut synthetic_params = if interval_label == "1y" {
+        serde_json::json!({
+            "field": field,
+            "calendar_interval": interval_label,
+        })
+    } else {
+        serde_json::json!({
+            "field": field,
+            "fixed_interval": interval_label,
+        })
+    };
     if !offset_str.is_empty() {
         synthetic_params
             .as_object_mut()
@@ -12019,11 +12356,12 @@ pub fn run_agg_fast_filtered(
 /// `extended_stats` — same as `stats` plus `std_deviation`, `variance`,
 /// `std_deviation_bounds` (upper/lower), and `sum_of_squares`.
 fn run_extended_stats<'d>(params: &Value, _docs: &'d [Value], cache: &mut FieldCache<'d>) -> Value {
+    let sigma = params.get("sigma").and_then(Value::as_f64).unwrap_or(2.0);
     let field = match params.get("field").and_then(Value::as_str) {
         Some(f) => f,
         None => {
             return json!({
-                "count": 0, "min": Value::Null, "max": Value::Null,
+                "__xy_sigma__": sigma, "count": 0, "min": Value::Null, "max": Value::Null,
                 "avg": Value::Null, "sum": 0.0, "sum_of_squares": 0.0,
                 "variance": Value::Null, "std_deviation": Value::Null,
                 "std_deviation_bounds": { "upper": Value::Null, "lower": Value::Null }
@@ -12042,7 +12380,7 @@ fn run_extended_stats<'d>(params: &Value, _docs: &'d [Value], cache: &mut FieldC
         // order moment as null when there are no values to compute it
         // from. Note: sum_of_squares is null, not 0, per ES.
         return json!({
-            "count": 0, "min": Value::Null, "max": Value::Null,
+            "__xy_sigma__": sigma, "count": 0, "min": Value::Null, "max": Value::Null,
             "avg": Value::Null, "sum": 0.0, "sum_of_squares": Value::Null,
             "variance": Value::Null, "variance_population": Value::Null,
             "variance_sampling": Value::Null,
@@ -12075,9 +12413,8 @@ fn run_extended_stats<'d>(params: &Value, _docs: &'d [Value], cache: &mut FieldC
     };
     let std_deviation = variance_pop.max(0.0).sqrt();
     let std_deviation_samp = variance_samp.max(0.0).sqrt();
-    let sigma = params.get("sigma").and_then(Value::as_f64).unwrap_or(2.0);
-
     json!({
+        "__xy_sigma__": sigma,
         "count": count,
         "min": min,
         "max": max,
@@ -12499,6 +12836,11 @@ fn run_date_range(
     // RFC3339/ISO-ish strings, so formats like `dd-MM-yyyy` need
     // format-aware parsing to yield a valid ms timestamp.
     let parse_with_fmt = |val: &Value| -> Option<i64> {
+        // `now-30d/d` is date math, which parse_date_ms doesn't read.
+        if let Some(math) = val.as_str().filter(|s| s.trim_start().starts_with("now")) {
+            let resolved = xerj_query::dates::resolve_date_bound_str(math, false, None).ok()??;
+            return parse_date_ms(&Value::String(resolved));
+        }
         // Epoch formats interpret raw numbers as seconds / milliseconds.
         // parse_date_ms would otherwise return the number as-is (always
         // treating it as millis), which for `format: epoch_second` is
@@ -14322,6 +14664,24 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// FAIL-BEFORE: `2 * 10^20` wraps `u64` to a value above 2^63, so the
+    /// power-of-two rounding loop shifted `p` to 0 and spun forever. Run on a
+    /// side thread so a regression fails on the timeout instead of hanging.
+    #[test]
+    fn hdr_out_of_range_digits_terminate() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let docs = vec![json!({ "n": 1 }), json!({ "n": 51 }), json!({ "n": 151 })];
+            let params = json!({"field": "n", "percents": [50],
+                                "hdr": {"number_of_significant_value_digits": 20}});
+            let _ = tx.send(run_percentiles(&params, &docs));
+        });
+        let out = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("run_percentiles must return for out-of-range hdr digits");
+        assert!(out.get("values").is_some(), "{out}");
+    }
+
     #[test]
     fn multivalued_numeric_metric_aggs_use_all_values() {
         // ES aggregates over EVERY value of a multi-valued field; the old path
@@ -14365,6 +14725,109 @@ mod tests {
             rd["mn"]["value_as_string"].is_string(),
             "date min_as_string: {rd:?}"
         );
+    }
+
+    /// FAIL-BEFORE: `weighted_avg` was accepted by the request path and fell
+    /// through to the dispatch catch-all, so the response carried
+    /// `{"error": "unsupported aggregation type 'weighted_avg'"}` inside a
+    /// 200. The ES-YAML cases only asserted `close_to`, which treats a missing
+    /// value as NaN and passes vacuously — so the suite was green while the
+    /// aggregation did nothing. These assertions are the same arithmetic the
+    /// fixture expects, computed for real.
+    #[test]
+    fn weighted_avg_matches_es_semantics() {
+        // aggregations/weighted_avg.yml "Basic test" corpus.
+        let docs = vec![
+            json!({"double_field": 1.0, "long_field": 6, "integer_field": 10,
+                   "multi_value_field": [1, 2, 3], "weight": 2}),
+            json!({"double_field": 3.0, "long_field": 2,
+                   "multi_value_field": [0, 1, 4], "weight": 4}),
+            json!({"double_field": 1.0, "long_field": 1}),
+            json!({"double_field": 5.0, "long_field": 3, "integer_field": 4, "weight": 3}),
+        ];
+        let close = |a: Option<f64>, b: f64| a.is_some_and(|v| (v - b).abs() < 1e-6);
+        let wa = |value: Value, weight: Value| {
+            run_aggs(
+                &json!({"w": {"weighted_avg": {"value": value, "weight": weight}}}),
+                &docs,
+            )
+        };
+
+        // (6*2 + 2*4 + 3*3) / (2+4+3); doc 3 has no weight and is skipped.
+        let r = wa(json!({"field": "long_field"}), json!({"field": "weight"}));
+        assert!(close(r["w"]["value"].as_f64(), 29.0 / 9.0), "{r}");
+
+        // (10*2 + 4*3) / (2+3); integer_field is absent on docs 2 and 3.
+        let r = wa(
+            json!({"field": "integer_field"}),
+            json!({"field": "weight"}),
+        );
+        assert!(close(r["w"]["value"].as_f64(), 6.4), "{r}");
+
+        // value.missing substitutes 2 for docs 2 and 3.
+        let r = wa(
+            json!({"field": "integer_field", "missing": 2}),
+            json!({"field": "weight"}),
+        );
+        assert!(close(r["w"]["value"].as_f64(), 40.0 / 9.0), "{r}");
+
+        // weight.missing makes doc 3 contribute (1*4); denominator 13.
+        let r = wa(
+            json!({"field": "long_field"}),
+            json!({"field": "weight", "missing": 4}),
+        );
+        assert!(close(r["w"]["value"].as_f64(), 33.0 / 13.0), "{r}");
+
+        // Multi-valued value: each value is paired with the doc weight and the
+        // weight enters the denominator once per value.
+        let r = wa(
+            json!({"field": "multi_value_field"}),
+            json!({"field": "weight"}),
+        );
+        assert!(close(r["w"]["value"].as_f64(), 32.0 / 18.0), "{r}");
+
+        // Every weight is zero (unknown field + missing 0) -> null, not NaN.
+        let r = wa(
+            json!({"field": "integer_field"}),
+            json!({"field": "unknown", "missing": 0}),
+        );
+        assert_eq!(r["w"]["value"], Value::Null, "{r}");
+
+        // Empty bucket -> null.
+        let empty = run_aggs(
+            &json!({"w": {"weighted_avg": {"value": {"field": "n"},
+                                           "weight": {"field": "weight"}}}}),
+            &[],
+        );
+        assert_eq!(empty["w"]["value"], Value::Null, "{empty}");
+    }
+
+    /// FAIL-BEFORE: the document carrying several weights was skipped and
+    /// the aggregation answered 10 (from the one single-weight document).
+    #[test]
+    fn weighted_avg_refuses_a_multi_valued_weight() {
+        let wa = |value: Value, docs: &[Value]| {
+            run_aggs(
+                &json!({"w": {"weighted_avg": {"value": value, "weight": {"field": "w"}}}}),
+                docs,
+            )
+        };
+        let reason = "Encountered more than one weight for a single document. Use a script \
+                      to combine multiple weights-per-doc into a single value.";
+
+        let docs = [json!({"n": 1, "w": [1, 2]}), json!({"n": 10, "w": 3})];
+        let r = wa(json!({"field": "n"}), &docs);
+        assert_eq!(r["w"]["error"], reason, "{r}");
+        assert_eq!(r["w"]["__error_status__"], json!(400), "{r}");
+
+        // ES only reads the weights of a document that has a value, so one
+        // without a value is skipped as before ...
+        let docs = [json!({"w": [1, 2]}), json!({"n": 10, "w": 3})];
+        let r = wa(json!({"field": "n"}), &docs);
+        assert_eq!(r["w"]["value"].as_f64(), Some(10.0), "{r}");
+        // ... unless `value.missing` gives it one.
+        let r = wa(json!({"field": "n", "missing": 5}), &docs);
+        assert_eq!(r["w"]["error"], reason, "{r}");
     }
 
     #[test]
@@ -15395,7 +15858,151 @@ mod tests {
         assert_eq!(result["t"]["sum_other_doc_count"], 6);
     }
 
+    #[test]
+    fn multi_index_metric_primitives_survive_slow_execution() {
+        let docs = [json!({"n": 1.0}), json!({"n": 2.0})];
+        for docs in [&docs[..], &[][..]] {
+            let result = run_aggs(
+                &json!({
+                    "e": {"extended_stats": {"field": "n", "sigma": 3.0}},
+                    "v": {"value_count": {"field": "n"}},
+                    "missing": {"value_count": {"field": "absent"}}
+                }),
+                docs,
+            );
+            assert_eq!(result["e"]["__xy_sigma__"], 3.0);
+            assert_eq!(result["v"]["__xy_agg__"], "value_count");
+            assert_eq!(result["v"]["value"], docs.len());
+            assert_eq!(result["missing"]["__xy_agg__"], "value_count");
+            assert_eq!(result["missing"]["value"], 0);
+        }
+    }
+
     // ── RC4-W2 item 7: composite key typing from the field mapping ──────
+
+    #[test]
+    fn composite_canonical_keys_preserve_formatted_date_identity() {
+        let docs = vec![
+            json!({"ts":"2024-01-02T00:00:00Z"}),
+            json!({"ts":"2023-12-31T00:00:00Z"}),
+        ];
+        let result = run_aggs(
+            &json!({"c":{"composite":{"sources":[{"d":{"date_histogram":{"field":"ts","calendar_interval":"1d","format":"dd-MM-yyyy"}}}]}}}),
+            &docs,
+        );
+        let buckets = result["c"]["buckets"].as_array().unwrap();
+        assert_eq!(buckets.len(), 2);
+        assert_eq!(buckets[0]["key"]["d"], "31-12-2023");
+        assert_eq!(buckets[0]["__xy_composite_key__"][0], 1703980800000i64);
+        assert_eq!(buckets[1]["key"]["d"], "02-01-2024");
+        assert_eq!(buckets[1]["__xy_composite_key__"][0], 1704153600000i64);
+    }
+
+    #[test]
+    fn composite_missing_order_is_absolute_and_pages_match_full_result() {
+        let docs = vec![json!({"tag":"1"}), json!({"tag":"2"}), json!({})];
+        for order in ["asc", "desc"] {
+            for missing_order in ["first", "last", "default"] {
+                let mut spec = json!({"size":10,"sources":[{"tag":{"terms":{
+                    "field":"tag","order":order,"missing_bucket":true,"missing_order":missing_order
+                }}}],"__xy_field_types__":{"tag":"keyword"}});
+                let result = run_aggs(&json!({"c":{"composite":spec}}), &docs);
+                let full: Vec<Value> = result["c"]["buckets"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|b| b["key"]["tag"].clone())
+                    .collect();
+                let mut expected = if order == "asc" {
+                    vec![json!("1"), json!("2")]
+                } else {
+                    vec![json!("2"), json!("1")]
+                };
+                if missing_order == "first" || (missing_order == "default" && order == "asc") {
+                    expected.insert(0, Value::Null);
+                } else {
+                    expected.push(Value::Null);
+                }
+                assert_eq!(full, expected, "{order}/{missing_order}");
+                spec["size"] = json!(1);
+                let mut paged = Vec::new();
+                for _ in 0..4 {
+                    let page = run_aggs(&json!({"c":{"composite":spec}}), &docs);
+                    let buckets = page["c"]["buckets"].as_array().unwrap();
+                    if buckets.is_empty() {
+                        break;
+                    }
+                    paged.push(buckets[0]["key"]["tag"].clone());
+                    spec["after"] = page["c"]["after_key"].clone();
+                }
+                assert_eq!(paged, expected, "pagination {order}/{missing_order}");
+            }
+        }
+    }
+
+    #[test]
+    fn composite_missing_order_multisource_pages_preserve_lexicographic_order() {
+        let values = [Value::Null, json!(2), json!(10)];
+        let mut docs = Vec::new();
+        for a in &values {
+            for b in &values {
+                let mut doc = json!({});
+                if !a.is_null() {
+                    doc["a"] = a.clone();
+                }
+                if !b.is_null() {
+                    doc["b"] = b.clone();
+                }
+                docs.push(doc);
+            }
+        }
+        fn ordered(order: &str, missing: &str) -> Vec<Value> {
+            let mut v = if order == "asc" {
+                vec![json!(2), json!(10)]
+            } else {
+                vec![json!(10), json!(2)]
+            };
+            if missing == "first" || (missing == "default" && order == "asc") {
+                v.insert(0, Value::Null);
+            } else {
+                v.push(Value::Null);
+            }
+            v
+        }
+        for oa in ["asc", "desc"] {
+            for ob in ["asc", "desc"] {
+                for ma in ["first", "last", "default"] {
+                    for mb in ["first", "last", "default"] {
+                        let mut expected = Vec::new();
+                        for a in ordered(oa, ma) {
+                            for b in ordered(ob, mb) {
+                                expected.push(json!({"a": a, "b": b}));
+                            }
+                        }
+                        for size in [1, 2, 4, 20] {
+                            let mut spec = json!({"size": size, "sources": [
+                                {"a": {"terms": {"field":"a", "order":oa,
+                                    "missing_bucket":true, "missing_order":ma}}},
+                                {"b": {"terms": {"field":"b", "order":ob,
+                                    "missing_bucket":true, "missing_order":mb}}}
+                            ], "__xy_field_types__": {"a":"long", "b":"long"}});
+                            let mut found = Vec::new();
+                            for _ in 0..11 {
+                                let page = run_aggs(&json!({"c":{"composite":spec}}), &docs);
+                                let buckets = page["c"]["buckets"].as_array().unwrap();
+                                if buckets.is_empty() {
+                                    break;
+                                }
+                                found.extend(buckets.iter().map(|b| b["key"].clone()));
+                                spec["after"] = page["c"]["after_key"].clone();
+                            }
+                            assert_eq!(found, expected, "{oa}/{ma}, {ob}/{mb}, size {size}");
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn composite_keyword_keys_stay_strings_and_sort_lexicographically() {
@@ -15629,6 +16236,299 @@ mod tests {
             Some(5),
             "a span exactly at the cap must still be served, got {ok}"
         );
+    }
+
+    /// geotile_grid and geohash_grid apply `max_buckets` to the buckets they
+    /// return after the `size` cut, like terms (#3389). Before, the map stopped
+    /// taking new cells at the cap and dropped the rest without a word: a
+    /// default-size request over more cells than the cap came back as a 200
+    /// holding the first `cap` cells in doc order.
+    #[test]
+    fn geogrid_bucket_cap_counts_returned_buckets_not_cells() {
+        let mut docs: Vec<Value> = (0..100)
+            .map(|_| json!({ "g": { "lat": 10.0, "lon": 10.0 } }))
+            .collect();
+        docs.extend((0..20).map(|i| {
+            json!({ "g": { "lat": -80.0 + f64::from(i) * 8.0, "lon": -170.0 + f64::from(i) * 17.0 } })
+        }));
+        docs.rotate_left(50);
+        for (kind, precision) in [("geotile_grid", 8), ("geohash_grid", 5)] {
+            let agg = |size: Option<u64>| {
+                let mut p = json!({ "field": "g", "precision": precision });
+                if let Some(size) = size {
+                    p["size"] = json!(size);
+                }
+                json!({ "t": { kind: p } })
+            };
+            let run = |size: Option<u64>, cap: usize| {
+                run_aggs_with_limits(&agg(size), &docs, &docs, AggLimits { max_buckets: cap })
+            };
+            let assert_cap_error = |r: &Value, cap: usize, label: &str| {
+                assert!(r["t"].get("buckets").is_none(), "{kind} {label}: {r}");
+                assert_eq!(
+                    r["t"]["__error_status__"],
+                    json!(400),
+                    "{kind} {label}: {r}"
+                );
+                let err = r["t"]["error"].as_str().unwrap_or_default();
+                assert!(
+                    err.contains("Trying to create too many buckets")
+                        && err.contains(&format!("[{cap}]")),
+                    "{kind} {label}: expected too_many_buckets naming [{cap}], got {r}"
+                );
+            };
+
+            for cap in [3, 10, 21] {
+                let r = run(Some(3), cap);
+                let rows = r["t"]["buckets"].as_array().cloned().unwrap_or_default();
+                assert_eq!(rows.len(), 3, "{kind} size 3 cap {cap}: {r}");
+                assert_eq!(rows[0]["doc_count"], 100, "{kind} cap {cap}: {r}");
+                assert!(rows[1..].iter().all(|b| b["doc_count"] == 1), "{kind}: {r}");
+            }
+
+            assert_cap_error(&run(None, 20), 20, "default size, 21 cells, cap 20");
+            assert_cap_error(&run(Some(15), 10), 10, "size 15, cap 10");
+            let r = run(None, 21);
+            assert_eq!(
+                r["t"]["buckets"].as_array().map(Vec::len),
+                Some(21),
+                "{kind}: all 21 cells at cap 21: {r}"
+            );
+            let total: u64 = r["t"]["buckets"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|b| b["doc_count"].as_u64())
+                .sum();
+            assert_eq!(
+                total, 120,
+                "{kind}: every doc lands in a returned cell: {r}"
+            );
+        }
+    }
+
+    /// #3362: `max_buckets` limits the buckets a terms agg RETURNS, not the
+    /// distinct keys it counts (ES applies it in the final reduce). A small
+    /// top-N over more keys than the cap is a 200 with exact counts (#3383
+    /// refused it with a 400); a `size` that keeps more buckets than the cap is
+    /// a 400. Before #3383 the map kept the first `cap` keys in doc order, so
+    /// the hot-key shape below returned a `sum_other_doc_count` short by every
+    /// dropped key's docs.
+    #[test]
+    fn terms_bucket_cap_counts_returned_buckets_not_distinct_keys() {
+        let mut docs: Vec<Value> = (0..100).map(|_| json!({ "u": "hot" })).collect();
+        docs.extend((0..20).map(|i| json!({ "u": format!("k{i}") })));
+        // Half the hot docs come after the uniques, so a doc-order cap would
+        // miss part of them.
+        docs.rotate_left(50);
+        let agg = json!({ "t": { "terms": { "field": "u", "size": 3 } } });
+        let assert_cap_error = |r: &Value, cap: usize, label: &str| {
+            assert!(r["t"].get("buckets").is_none(), "{label}: {r}");
+            assert_eq!(r["t"]["__error_status__"], json!(400), "{label}: {r}");
+            let err = r["t"]["error"].as_str().unwrap_or_default();
+            assert!(
+                err.contains("Trying to create too many buckets")
+                    && err.contains(&format!("[{cap}]")),
+                "{label}: expected too_many_buckets naming [{cap}], got {r}"
+            );
+        };
+
+        // Top-3 over 21 distinct keys at caps 3..21: served, counts exact.
+        for cap in [3, 10, 21] {
+            let ok = run_aggs_with_limits(&agg, &docs, &docs, AggLimits { max_buckets: cap });
+            let buckets = ok["t"]["buckets"]
+                .as_array()
+                .expect("buckets under the cap");
+            assert_eq!(buckets.len(), 3, "cap {cap}: {ok}");
+            assert_eq!(buckets[0]["key"], json!("hot"), "cap {cap}: {ok}");
+            assert_eq!(buckets[0]["doc_count"], json!(100), "cap {cap}: {ok}");
+            assert_eq!(
+                ok["t"]["sum_other_doc_count"],
+                json!(120 - 102),
+                "cap {cap}: {ok}"
+            );
+            assert_eq!(
+                ok["t"]["doc_count_error_upper_bound"],
+                json!(0),
+                "cap {cap}"
+            );
+        }
+
+        // `size` keeping more buckets than the cap is refused...
+        let wide = json!({ "t": { "terms": { "field": "u", "size": 15 } } });
+        let capped = run_aggs_with_limits(&wide, &docs, &docs, AggLimits { max_buckets: 10 });
+        assert_cap_error(&capped, 10, "size 15 over 21 keys, cap 10");
+        let ok = run_aggs_with_limits(&wide, &docs, &docs, AggLimits { max_buckets: 15 });
+        assert_eq!(
+            ok["t"]["buckets"].as_array().map(Vec::len),
+            Some(15),
+            "{ok}"
+        );
+        // ...and so is `size: 0` (every key) past the cap.
+        let all = json!({ "t": { "terms": { "field": "u", "size": 0 } } });
+        let capped = run_aggs_with_limits(&all, &docs, &docs, AggLimits { max_buckets: 20 });
+        assert_cap_error(&capped, 20, "size 0 over 21 keys, cap 20");
+        let ok = run_aggs_with_limits(&all, &docs, &docs, AggLimits { max_buckets: 21 });
+        assert_eq!(
+            ok["t"]["buckets"].as_array().map(Vec::len),
+            Some(21),
+            "{ok}"
+        );
+
+        // A nested terms agg is limited by the buckets each level returns.
+        let nested = json!({ "t": { "terms": { "field": "u", "size": 2 },
+            "aggs": { "s": { "terms": { "field": "u", "size": 1 } } } } });
+        let ok = run_aggs_with_limits(&nested, &docs, &docs, AggLimits { max_buckets: 2 });
+        let buckets = ok["t"]["buckets"].as_array().expect("nested buckets");
+        assert_eq!(buckets.len(), 2, "{ok}");
+        assert_eq!(
+            buckets[0]["s"]["buckets"][0]["doc_count"],
+            json!(100),
+            "{ok}"
+        );
+
+        // A `missing` placeholder bucket is a returned bucket like any other.
+        let with_missing = vec![json!({ "u": "a" }), json!({ "u": "b" }), json!({})];
+        let agg_missing = json!({ "t": { "terms": { "field": "u", "missing": "N/A" } } });
+        let capped = run_aggs_with_limits(
+            &agg_missing,
+            &with_missing,
+            &with_missing,
+            AggLimits { max_buckets: 2 },
+        );
+        assert_cap_error(&capped, 2, "missing placeholder past the cap");
+
+        // `min_doc_count: 0` background buckets are returned buckets too.
+        let matched = vec![json!({ "u": "a" })];
+        let background = vec![
+            json!({ "u": "a" }),
+            json!({ "u": "b" }),
+            json!({ "u": "c" }),
+        ];
+        let agg_zero = json!({ "t": { "terms": { "field": "u", "min_doc_count": 0 } } });
+        let capped = run_aggs_with_limits(
+            &agg_zero,
+            &matched,
+            &background,
+            AggLimits { max_buckets: 2 },
+        );
+        assert_cap_error(&capped, 2, "min_doc_count 0 background past the cap");
+        let ok = run_aggs_with_limits(
+            &agg_zero,
+            &matched,
+            &background,
+            AggLimits { max_buckets: 3 },
+        );
+        assert_eq!(ok["t"]["buckets"].as_array().map(Vec::len), Some(3), "{ok}");
+    }
+
+    /// Fixed intervals are epoch-anchored, `bucket_key =
+    /// floor(value / interval) * interval`. 1970-01-01 was a Thursday, so
+    /// a fixed `1w` grid starts on Thursdays; a calendar `1w` starts on
+    /// Mondays. The doc here is Monday 2026-11-16T12:00:00Z, so ES puts
+    /// it in the bucket starting Thursday 2026-11-12T00:00:00Z
+    /// (1794441600000), not the calendar week starting Monday
+    /// 2026-11-16 (1794787200000). Regression test for #3344.
+    #[test]
+    fn fixed_interval_week_is_epoch_anchored_not_calendar() {
+        let docs = vec![json!({ "ts": 1794830400000i64 })];
+        let agg = json!({
+            "h": { "date_histogram": { "field": "ts", "fixed_interval": "1w" } }
+        });
+        let result = run_aggs(&agg, &docs);
+        let buckets = result["h"]["buckets"].as_array().unwrap();
+        assert_eq!(buckets.len(), 1, "one bucket expected, got {result}");
+        assert_eq!(
+            buckets[0]["key"], 1794441600000i64,
+            "fixed 1w bucket must start Thu 2026-11-12, got {result}"
+        );
+    }
+
+    /// Same fixed-vs-calendar confusion on a DST day. The doc is
+    /// 2026-10-25T22:30:00Z, the night Europe/Berlin falls back (25-hour
+    /// local day). A fixed `1d` grid is 24 hours, so with the +01:00
+    /// offset in force at the doc instant the bucket starts
+    /// 2026-10-24T23:00:00Z (1792882800000). The calendar day starts at
+    /// local midnight, 2026-10-24T22:00:00Z (1792879200000).
+    /// Regression test for #3344.
+    #[test]
+    fn fixed_interval_day_across_dst_is_24h_not_calendar() {
+        let docs = vec![json!({ "ts": 1792967400000i64 })];
+        let agg = json!({
+            "h": { "date_histogram": {
+                "field": "ts", "fixed_interval": "1d", "time_zone": "Europe/Berlin"
+            } }
+        });
+        let result = run_aggs(&agg, &docs);
+        let buckets = result["h"]["buckets"].as_array().unwrap();
+        assert_eq!(buckets.len(), 1, "one bucket expected, got {result}");
+        assert_eq!(
+            buckets[0]["key"], 1792882800000i64,
+            "fixed 1d bucket across the DST fallback must start 2026-10-24T23:00:00Z, got {result}"
+        );
+    }
+
+    /// ES rejects month, quarter and year as `fixed_interval` values:
+    /// those are calendar-only intervals. Regression test for #3344.
+    #[test]
+    fn fixed_interval_rejects_calendar_only_units() {
+        let docs = vec![json!({ "ts": 1794830400000i64 })];
+        for interval in ["1M", "1q", "1y", "month", "quarter", "year"] {
+            let agg = json!({
+                "h": { "date_histogram": { "field": "ts", "fixed_interval": interval } }
+            });
+            let result = run_aggs(&agg, &docs);
+            let err = result["h"]["error"].as_str().unwrap_or_default();
+            assert!(
+                err.contains("fixed_interval"),
+                "fixed_interval {interval} must be rejected, got {result}"
+            );
+        }
+    }
+
+    /// The composite `date_histogram` source has the same string-only
+    /// interval lookup: a fixed `1w` there must also bucket on the
+    /// epoch-anchored grid. Regression test for #3344.
+    #[test]
+    fn composite_fixed_interval_week_is_epoch_anchored_not_calendar() {
+        let docs = vec![json!({ "ts": 1794830400000i64 })];
+        let agg = json!({
+            "c": { "composite": { "sources": [
+                { "w": { "date_histogram": { "field": "ts", "fixed_interval": "1w" } } }
+            ] } }
+        });
+        let result = run_aggs(&agg, &docs);
+        let buckets = result["c"]["buckets"].as_array().unwrap();
+        assert_eq!(buckets.len(), 1, "one bucket expected, got {result}");
+        assert_eq!(
+            buckets[0]["key"]["w"], 1794441600000i64,
+            "composite fixed 1w bucket must start Thu 2026-11-12, got {result}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod date_range_math_tests {
+    use super::run_date_range;
+    use serde_json::json;
+
+    #[test]
+    fn date_math_bounds_split_the_documents() {
+        let now = chrono::Utc::now();
+        let old = (now - chrono::Duration::days(40)).to_rfc3339();
+        let recent = (now - chrono::Duration::days(2)).to_rfc3339();
+        let docs = vec![json!({"ts": old}), json!({"ts": recent})];
+        let params = json!({"field": "ts", "ranges": [{"to": "now-30d/d"}, {"from": "now-30d/d"}]});
+
+        let out = run_date_range(&params, None, &docs, &docs);
+
+        let counts: Vec<i64> = out["buckets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["doc_count"].as_i64().unwrap())
+            .collect();
+        assert_eq!(counts, vec![1, 1]);
     }
 }
 
