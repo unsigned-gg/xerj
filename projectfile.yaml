@@ -4,13 +4,13 @@ kind: SoftwareSourceCode
 identity:
   namespace: org.xerj
   name: xerj
-  version: "1.0.0-rc.100"
+  version: "1.0.0-rc.105"
   title:
     en: "XERJ"
   summary:
     en: "High-performance hybrid full-text, vector, log, and code search engine with neural embeddings and agent memory."
   created: "2026-08-01"
-  modified: "2026-10-13"
+  modified: "2026-11-28"
 
 repositories:
   - url: "https://github.com/xerj-org/xerj.git"

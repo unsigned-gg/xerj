@@ -16,12 +16,13 @@ const MAX_RECORDS: usize = 100_000;
 
 pub const HELP: &str = "xerj sessions import — offline session preparation for autoindex
 
-USAGE: xerj sessions import --format claude-code --input FILE --output NEW.jsonl
+USAGE: xerj sessions import --format <claude-code|codex|claude-mem|mempalace> --input PATH --output NEW.jsonl
 
-Read one explicit Claude Code JSONL transcript; write user/assistant text
+Read one explicit Claude Code transcript or Codex rollout JSONL; write user/assistant text
 records through the existing native PII redactor before any output is stored.
-Preserve session/message UUIDs, parent UUIDs, source filename/line/byte offset,
-branch metadata and file paths explicitly named by Read/Write/Edit/MultiEdit.
+Keep format-specific identity and source filename/line/byte offset metadata.
+Claude Code preserves session/message/parent UUIDs and file paths explicitly
+named by Read/Write/Edit/MultiEdit; Codex uses the archive event IDs below.
 Skip tool results, tool inputs except file paths, thinking and metadata.
 This exports all text-bearing branches in file order, not an active conversation
 chain. Unsupported/malformed turns or repeated message UUIDs refuse the export.
@@ -30,8 +31,21 @@ The output is a new, private JSONL snapshot. Existing output is never replaced;
 parse failures publish nothing. No node is started or contacted. Review the
 export, then run: xerj autoindex <export-folder> --prefix <your-prefix>
 The redactor handles email/IP/card/SSN/phone patterns, not every secret or name.
-Input <=512 MiB; line <=1 MiB; turn text <=256 KiB; <=100000 message UUIDs.
+Codex reads response_item messages after session_meta, skips duplicate event_msg
+text and tools/reasoning; uses line-and-byte-digest event IDs, no inferred parents
+or files. exec --json and external history_base are unsupported.
+claude-mem opens ~/.claude-mem/claude-mem.db read-only in one snapshot and exports
+user_prompts, observations and session_summaries rows (is_summary=true for the
+model-written two), each with the session ID claude-mem recorded (a UUID for
+Claude Code). mempalace reads a palace directory's sqlite_exact.sqlite3
+read-only and exports mempalace_drawers drawers verbatim with wing/room/hall,
+skipping registry/sentinel rows and closets; the Chroma backend is unsupported.
+Input <=512 MiB (database plus -wal); line <=1 MiB; turn text <=256 KiB;
+<=100000 messages or rows.
 Exit 0: exported, JSON summary on stdout; 2: usage; 1: import/publication error.
+
+Optional automation (Claude Code, macOS/Linux): xerj init --memory.
+Disable with xerj init --memory --remove; existing exports and node data are kept.
 ";
 
 #[derive(Debug, Serialize)]
@@ -165,12 +179,209 @@ fn publish(file: tempfile::NamedTempFile, output: &Path) -> Result<()> {
     Ok(())
 }
 
+struct ParsedTurn {
+    text_fields: Value,
+    identity_fields: Value,
+}
+
+fn claude_turn(
+    entry: &Value,
+    line: u64,
+    offset: u64,
+    source_file: &str,
+    summary: &mut ImportSummary,
+    session: &mut Option<String>,
+    seen: &mut HashSet<String>,
+) -> Result<Option<ParsedTurn>> {
+    let kind = entry["type"]
+        .as_str()
+        .with_context(|| format!("line {line}: missing session record type"))?;
+    if !matches!(kind, "user" | "assistant") {
+        summary.skipped_records += 1;
+        return Ok(None);
+    }
+    let sid = uuid_field(entry, "sessionId", line)?;
+    if let Some(expected) = session.as_ref() {
+        ensure!(
+            expected == &sid,
+            "line {line}: mixed session IDs are unsupported"
+        );
+    } else {
+        *session = Some(sid.clone());
+    }
+    let mid = uuid_field(entry, "uuid", line)?;
+    ensure!(
+        seen.len() < MAX_RECORDS,
+        "session exceeds 100000 message UUIDs"
+    );
+    ensure!(
+        seen.insert(mid.clone()),
+        "line {line}: repeated message UUID; export a transcript without revisions"
+    );
+    if flag(entry, "isMeta", line)? {
+        summary.skipped_records += 1;
+        return Ok(None);
+    }
+    let message = entry["message"]
+        .as_object()
+        .with_context(|| format!("line {line}: missing message object"))?;
+    ensure!(
+        message.get("role").is_none_or(|r| r.as_str() == Some(kind)),
+        "line {line}: message role disagrees with record type"
+    );
+    let (body, files) = turn_text(
+        message.get("content").unwrap_or(&Value::Null),
+        line,
+        &mut summary.skipped_blocks,
+    )?;
+    if body.trim().is_empty() {
+        summary.skipped_records += 1;
+        return Ok(None);
+    }
+    let parent_id = if entry["parentUuid"].is_null() {
+        Value::Null
+    } else {
+        json!(uuid_field(entry, "parentUuid", line)?)
+    };
+    let timestamp = optional_text(entry, "timestamp", line)?;
+    if let Some(text) = timestamp.as_str() {
+        ensure!(
+            chrono::DateTime::parse_from_rfc3339(text).is_ok(),
+            "line {line}: invalid timestamp"
+        );
+    }
+    let text_fields = json!({"body":body, "files":files, "source_file":source_file,
+            "cwd":optional_text(entry,"cwd",line)?, "git_branch":optional_text(entry,"gitBranch",line)?});
+    let mut record = json!({});
+    record["id"] = json!(format!("{sid}/{mid}"));
+    record["session_schema_version"] = json!(1);
+    record["session_format"] = json!("claude-code");
+    record["session_id"] = json!(sid);
+    record["message_id"] = json!(mid);
+    record["parent_id"] = parent_id;
+    record["role"] = json!(kind);
+    record["timestamp"] = timestamp;
+    record["source_line"] = json!(line);
+    record["source_byte_offset"] = json!(offset);
+    record["is_sidechain"] = json!(flag(entry, "isSidechain", line)?);
+    record["is_summary"] = json!(flag(entry, "isCompactSummary", line)?);
+    Ok(Some(ParsedTurn {
+        text_fields,
+        identity_fields: record,
+    }))
+}
+
+mod claude_mem;
+mod codex;
+mod mempalace;
+
+#[derive(Clone, Copy)]
+enum SessionFormat {
+    ClaudeCode,
+    Codex,
+}
+
 pub fn import_claude_code(input: &Path, output: &Path) -> Result<ImportSummary> {
+    import_session(input, output, SessionFormat::ClaudeCode)
+}
+
+pub fn import_codex(input: &Path, output: &Path) -> Result<ImportSummary> {
+    import_session(input, output, SessionFormat::Codex)
+}
+
+pub fn import_claude_mem(input: &Path, output: &Path) -> Result<ImportSummary> {
+    claude_mem::import(input, output)
+}
+
+pub fn import_mempalace(input: &Path, output: &Path) -> Result<ImportSummary> {
+    mempalace::import(input, output)
+}
+
+fn ensure_new_output(output: &Path) -> Result<()> {
     match fs::symlink_metadata(output) {
         Ok(_) => bail!("session output already exists; choose a new output path"),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e).context("cannot inspect session output"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).context("cannot inspect session output"),
     }
+}
+
+/// Redacted, allowlisted records staged privately until a no-clobber publish.
+struct Export {
+    staging: tempfile::NamedTempFile,
+    redactor: PiiRedactionPlugin,
+    hash: Sha256,
+    written: u64,
+}
+
+impl Export {
+    fn create(output: &Path) -> Result<Self> {
+        let parent = output
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let staging = tempfile::Builder::new()
+            .prefix(".xerj-session-")
+            .suffix(".tmp")
+            .tempfile_in(parent)
+            .context("cannot create private export staging file; output parent must exist")?;
+        Ok(Self {
+            staging,
+            redactor: PiiRedactionPlugin::new(Vec::new()),
+            hash: Sha256::new(),
+            written: 0,
+        })
+    }
+
+    fn push(&mut self, turn: ParsedTurn, summary: &mut ImportSummary) -> Result<()> {
+        let ParsedTurn {
+            text_fields: mut record,
+            identity_fields,
+        } = turn;
+        ensure!(
+            self.redactor.process(&mut record) == ProcessAction::Pass,
+            "PII redaction refused session record"
+        );
+        // Only validated enums/IDs and numeric provenance bypass text redaction.
+        record
+            .as_object_mut()
+            .unwrap()
+            .extend(identity_fields.as_object().unwrap().clone());
+        let kind = record["role"].as_str().unwrap();
+        let title: String = record["body"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap_or("")
+            .chars()
+            .take(120)
+            .collect();
+        record["title"] = json!(format!("{kind}: {title}"));
+        let mut encoded = serde_json::to_vec(&record)?;
+        encoded.push(b'\n');
+        self.written += encoded.len() as u64;
+        ensure!(
+            self.written <= MAX_INPUT_BYTES,
+            "session export exceeds 512 MiB; use a smaller transcript"
+        );
+        self.staging.write_all(&encoded)?;
+        self.hash.update(&encoded);
+        summary.records += 1;
+        Ok(())
+    }
+
+    fn publish(self, output: &Path, summary: &mut ImportSummary) -> Result<()> {
+        let Self {
+            mut staging, hash, ..
+        } = self;
+        summary.output_sha256 = format!("{:x}", hash.finalize());
+        staging.as_file_mut().sync_all()?;
+        publish(staging, output)
+    }
+}
+
+fn import_session(input: &Path, output: &Path, format: SessionFormat) -> Result<ImportSummary> {
+    ensure_new_output(output)?;
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -190,16 +401,7 @@ pub fn import_claude_code(input: &Path, output: &Path) -> Result<ImportSummary> 
         .file_name()
         .and_then(|s| s.to_str())
         .context("session input filename must be UTF-8")?;
-    let parent = output
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut staging = tempfile::Builder::new()
-        .prefix(".xerj-session-")
-        .suffix(".tmp")
-        .tempfile_in(parent)
-        .context("cannot create private export staging file; output parent must exist")?;
-    let redactor = PiiRedactionPlugin::new(Vec::new());
+    let mut export = Export::create(output)?;
     let mut summary = ImportSummary {
         schema_version: 1,
         records: 0,
@@ -210,13 +412,12 @@ pub fn import_claude_code(input: &Path, output: &Path) -> Result<ImportSummary> 
         output_sha256: String::new(),
     };
     let mut source_hash = Sha256::new();
-    let mut output_hash = Sha256::new();
     let mut reader = BufReader::new((&file).take(before.len() + 1));
     let mut bytes = Vec::new();
     let mut read = 0;
-    let mut written = 0u64;
     let mut session: Option<String> = None;
     let mut seen = HashSet::new();
+    let mut codex = codex::CodexState::default();
     loop {
         bytes.clear();
         let count = (&mut reader)
@@ -240,103 +441,23 @@ pub fn import_claude_code(input: &Path, output: &Path) -> Result<ImportSummary> 
         let entry: Value = serde_json::from_slice(&bytes).map_err(|_| {
             anyhow::anyhow!("line {line}: invalid JSON; no session export published")
         })?;
-        let kind = entry["type"]
-            .as_str()
-            .with_context(|| format!("line {line}: missing session record type"))?;
-        if !matches!(kind, "user" | "assistant") {
-            summary.skipped_records += 1;
-            continue;
-        }
-        let sid = uuid_field(&entry, "sessionId", line)?;
-        if let Some(expected) = &session {
-            ensure!(
-                expected == &sid,
-                "line {line}: mixed session IDs are unsupported"
-            );
-        } else {
-            session = Some(sid.clone());
-        }
-        let mid = uuid_field(&entry, "uuid", line)?;
-        ensure!(
-            seen.len() < MAX_RECORDS,
-            "session exceeds 100000 message UUIDs"
-        );
-        ensure!(
-            seen.insert(mid.clone()),
-            "line {line}: repeated message UUID; export a transcript without revisions"
-        );
-        if flag(&entry, "isMeta", line)? {
-            summary.skipped_records += 1;
-            continue;
-        }
-        let message = entry["message"]
-            .as_object()
-            .with_context(|| format!("line {line}: missing message object"))?;
-        ensure!(
-            message.get("role").is_none_or(|r| r.as_str() == Some(kind)),
-            "line {line}: message role disagrees with record type"
-        );
-        let (body, files) = turn_text(
-            message.get("content").unwrap_or(&Value::Null),
-            line,
-            &mut summary.skipped_blocks,
-        )?;
-        if body.trim().is_empty() {
-            summary.skipped_records += 1;
-            continue;
-        }
-        let parent_id = if entry["parentUuid"].is_null() {
-            Value::Null
-        } else {
-            json!(uuid_field(&entry, "parentUuid", line)?)
+        let parsed = match format {
+            SessionFormat::ClaudeCode => claude_turn(
+                &entry,
+                line,
+                offset,
+                source_file,
+                &mut summary,
+                &mut session,
+                &mut seen,
+            )?,
+            SessionFormat::Codex => {
+                codex.turn(&entry, line, offset, source_file, &bytes, &mut summary)?
+            }
         };
-        let timestamp = optional_text(&entry, "timestamp", line)?;
-        if let Some(text) = timestamp.as_str() {
-            ensure!(
-                chrono::DateTime::parse_from_rfc3339(text).is_ok(),
-                "line {line}: invalid timestamp"
-            );
+        if let Some(turn) = parsed {
+            export.push(turn, &mut summary)?;
         }
-        let mut record = json!({"body":body, "files":files, "source_file":source_file,
-            "cwd":optional_text(&entry,"cwd",line)?, "git_branch":optional_text(&entry,"gitBranch",line)?});
-        ensure!(
-            redactor.process(&mut record) == ProcessAction::Pass,
-            "PII redaction refused session record"
-        );
-        // Only validated opaque IDs/enums and provenance numbers bypass the
-        // text redactor: a phone regex must not corrupt UUID relationships.
-        record["id"] = json!(format!("{sid}/{mid}"));
-        record["session_schema_version"] = json!(1);
-        record["session_format"] = json!("claude-code");
-        record["session_id"] = json!(sid);
-        record["message_id"] = json!(mid);
-        record["parent_id"] = parent_id;
-        record["role"] = json!(kind);
-        record["timestamp"] = timestamp;
-        record["source_line"] = json!(line);
-        record["source_byte_offset"] = json!(offset);
-        record["is_sidechain"] = json!(flag(&entry, "isSidechain", line)?);
-        record["is_summary"] = json!(flag(&entry, "isCompactSummary", line)?);
-        let title = record["body"]
-            .as_str()
-            .unwrap()
-            .lines()
-            .next()
-            .unwrap_or("")
-            .chars()
-            .take(120)
-            .collect::<String>();
-        record["title"] = json!(format!("{kind}: {title}"));
-        let mut encoded = serde_json::to_vec(&record)?;
-        encoded.push(b'\n');
-        written += encoded.len() as u64;
-        ensure!(
-            written <= MAX_INPUT_BYTES,
-            "session export exceeds 512 MiB; use a smaller transcript"
-        );
-        staging.write_all(&encoded)?;
-        output_hash.update(&encoded);
-        summary.records += 1;
     }
     ensure!(
         summary.records > 0,
@@ -344,18 +465,20 @@ pub fn import_claude_code(input: &Path, output: &Path) -> Result<ImportSummary> 
     );
     unchanged(&file, &before, input, read)?;
     summary.source_sha256 = format!("{:x}", source_hash.finalize());
-    summary.output_sha256 = format!("{:x}", output_hash.finalize());
-    staging.as_file_mut().sync_all()?;
-    publish(staging, output)?;
+    export.publish(output, &mut summary)?;
     Ok(summary)
 }
 
 pub fn run_cli(args: &[String]) -> i32 {
+    if args.first().is_some_and(|verb| verb == "hook") {
+        return crate::session_memory::run(&args[1..]);
+    }
     if args.is_empty() || args.iter().any(|a| matches!(a.as_str(), "--help" | "-h")) {
         print!("{HELP}");
         return 0;
     }
-    let parsed = (|| -> Result<(PathBuf, PathBuf)> {
+    type Import = fn(&Path, &Path) -> Result<ImportSummary>;
+    let parsed = (|| -> Result<(PathBuf, PathBuf, Import)> {
         ensure!(args[0] == "import", "expected sessions import");
         let mut input = None;
         let mut output = None;
@@ -375,23 +498,27 @@ pub fn run_cli(args: &[String]) -> i32 {
                 .context("session import option requires a value")?;
             *slot = Some(value.clone());
         }
-        ensure!(
-            format.as_deref() == Some("claude-code"),
-            "--format claude-code is required"
-        );
+        let import: Import = match format.as_deref() {
+            Some("claude-code") => import_claude_code,
+            Some("codex") => import_codex,
+            Some("claude-mem") => import_claude_mem,
+            Some("mempalace") => import_mempalace,
+            _ => bail!("--format claude-code, codex, claude-mem or mempalace is required"),
+        };
         Ok((
             PathBuf::from(input.context("--input is required")?),
             PathBuf::from(output.context("--output is required")?),
+            import,
         ))
     })();
-    let (input, output) = match parsed {
+    let (input, output, import) = match parsed {
         Ok(paths) => paths,
         Err(error) => {
             eprintln!("error: {error}");
             return 2;
         }
     };
-    match import_claude_code(&input, &output) {
+    match import(&input, &output) {
         Ok(summary) => {
             let mut stdout = std::io::stdout().lock();
             if serde_json::to_writer(&mut stdout, &summary).is_err() || writeln!(stdout).is_err() {
@@ -422,7 +549,7 @@ mod tests {
                "message":{"role":role,"content":content}})
     }
 
-    fn write_input(path: &Path, entries: &[Value]) {
+    pub(super) fn write_input(path: &Path, entries: &[Value]) {
         let mut text = entries
             .iter()
             .map(Value::to_string)

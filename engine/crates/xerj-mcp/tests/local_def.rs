@@ -36,7 +36,9 @@ async fn mock_node(
             }
         }
     });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = xerj_common::loopback_test::expect_loopback(
+        tokio::net::TcpListener::bind("127.0.0.1:0").await,
+    );
     let url = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     (url, server, requests)
@@ -73,7 +75,12 @@ async fn local_def_mapping_guards_scope_auth_and_legacy_passages() {
         )
         .await;
         assert_eq!(response["hits"]["hits"], json!([legacy]));
-        let requests = requests.lock().unwrap();
+        let all = requests.lock().unwrap();
+        // #2426: a definition lookup reads the autoindex catalog once for
+        // the staleness hint, like search; the lookup itself is unchanged.
+        let catalog = "/autoindex-catalog/_search";
+        assert_eq!(all.iter().filter(|r| r.0 == catalog).count(), 1);
+        let requests: Vec<_> = all.iter().filter(|r| r.0 != catalog).collect();
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[0].0, "/project-*/_mapping");
         assert_eq!(requests[1].0, "/project-*/_search");
@@ -165,7 +172,8 @@ async fn local_def_applies_token_budget_after_ranking() {
 
 #[tokio::test]
 async fn local_def_rejects_invalid_arguments_before_http() {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener =
+        xerj_common::loopback_test::expect_loopback(std::net::TcpListener::bind("127.0.0.1:0"));
     listener.set_nonblocking(true).unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     for (args, field) in [
@@ -213,8 +221,22 @@ async fn lookup(url: &str, arguments: Value) -> Value {
     serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn local_def_returns_ranked_unique_declarations_in_the_requested_scope() {
+#[test]
+fn local_def_returns_ranked_unique_declarations_in_the_requested_scope() {
+    // This test serves the ES-compat router in process. Its handlers do not fit
+    // tokio's 2 MiB default worker stack in a debug build, which overflowed a
+    // plain `cargo test` (#2903). The server runtime is 4 MiB
+    // (`xerj-server`'s `RT_THREAD_STACK_SIZE`); match it.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_stack_size(4 * 1024 * 1024)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    rt.block_on(local_def_returns_ranked_unique_declarations_in_the_requested_scope_inner());
+}
+
+async fn local_def_returns_ranked_unique_declarations_in_the_requested_scope_inner() {
     let tmp = tempfile::tempdir().unwrap();
     let mut config = xerj_common::config::Config::default();
     config.server.data_dir = tmp.path().join("data").to_string_lossy().into_owned();
@@ -224,7 +246,9 @@ async fn local_def_returns_ranked_unique_declarations_in_the_requested_scope() {
     let engine = xerj_engine::Engine::new(config.clone()).unwrap();
     let state = xerj_api::state::AppState::new(config, engine, metrics);
     let app = xerj_api::router::build_es_compat_router(state);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = xerj_common::loopback_test::expect_loopback(
+        tokio::net::TcpListener::bind("127.0.0.1:0").await,
+    );
     let url = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move {
         axum::serve(listener, app.into_make_service())

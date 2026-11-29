@@ -266,6 +266,153 @@ pub fn analyze_reserve_bytes(raw_json_bytes: u64) -> u64 {
     raw_json_bytes.saturating_mul(ANALYZE_RESERVE_PER_INPUT_BYTE)
 }
 
+/// Bytes of analyze-time reservation charged per estimated token (#2427).
+///
+/// The same `document_limit` measurement as
+/// [`ANALYZE_RESERVE_PER_INPUT_BYTE`]: about 56 bytes of RSS per token. A
+/// token is a `Token` (a `String` plus three `u32`s) in a growing `Vec`, plus
+/// the token text on the heap.
+pub const ANALYZE_RESERVE_PER_TOKEN: u64 = 56;
+
+/// Bytes of analyze-time reservation charged per raw JSON input byte on top
+/// of the per-token charge (#2427): the parsed `serde_json::Value` (string
+/// bodies, map keys and nodes) and the copy of each text field the analyzer
+/// reads.
+pub const ANALYZE_RESERVE_PER_INPUT_BYTE_BASE: u64 = 4;
+
+/// Upper bound on the analyzer tokens `raw_json` can produce (#2427).
+///
+/// Counts runs of ASCII letters and digits, plus one token per non-ASCII
+/// character (the standard tokenizer emits one token per CJK ideograph). Map
+/// keys, numbers, `_` and `.` all start or split runs here, which the
+/// analyzer joins or never analyzes, so the count errs high. A packed
+/// `xerj:f32:` vector is one run of hex, matching the one string the parser
+/// keeps for it.
+pub fn estimated_analyzer_tokens(raw_json: &[u8]) -> u64 {
+    let mut tokens = 0u64;
+    let mut in_run = false;
+    for &b in raw_json {
+        if b >= 0xC0 {
+            // UTF-8 lead byte: count every non-ASCII character.
+            tokens += 1;
+            in_run = true;
+        } else if b >= 0x80 {
+            // UTF-8 continuation byte: same character.
+            in_run = true;
+        } else if b.is_ascii_alphanumeric() {
+            if !in_run {
+                tokens += 1;
+            }
+            in_run = true;
+        } else {
+            in_run = false;
+        }
+    }
+    tokens
+}
+
+/// Reservation for one raw JSON document (#1122, #2427).
+///
+/// [`ANALYZE_RESERVE_PER_TOKEN`] per [`estimated_analyzer_tokens`] plus
+/// [`ANALYZE_RESERVE_PER_INPUT_BYTE_BASE`] per byte, capped at the old flat
+/// [`ANALYZE_RESERVE_PER_INPUT_BYTE`] rate. The flat rate assumed the densest
+/// input (one token per two bytes) for every document, so a bulk of prose
+/// reserved about 3x and a bulk of code about 4x what parsing and analyzing
+/// it allocates (`tests/analyze_reservation_matches_usage.rs`). Four 8 MiB
+/// bulks in flight reserved 1.4 GB while RSS was 1.46 GB, and the gate's
+/// bulks were refused long before real memory was short. Dense input still
+/// reserves the flat rate.
+pub fn analyze_reserve_bytes_for_doc(raw_json: &[u8]) -> u64 {
+    let len = raw_json.len() as u64;
+    estimated_analyzer_tokens(raw_json)
+        .saturating_mul(ANALYZE_RESERVE_PER_TOKEN)
+        .saturating_add(len.saturating_mul(ANALYZE_RESERVE_PER_INPUT_BYTE_BASE))
+        .min(analyze_reserve_bytes(len))
+}
+
+/// Heap bookkeeping charged per `String`, `Vec` or `serde_json::Value` the
+/// semantic expansion allocates (#2427): the 24-byte header, the value
+/// enum, and jemalloc's size-class rounding of a small block.
+pub const SEMANTIC_EMBED_PER_ALLOCATION_OVERHEAD: u64 = 64;
+
+/// Allocations every embedded document adds whatever its length (#2427):
+/// the parsed source map and its entries, the job, the passage metadata
+/// object, its offset arrays, and the new map entries for the vectors.
+/// Measured per document on 4,000 300-byte documents
+/// (`tests/semantic_embed_reservation_matches_usage.rs`).
+pub const SEMANTIC_EMBED_PER_DOC_ALLOCATIONS: u64 = 8;
+
+/// Passages the ingest chunker cuts from `text_bytes` of `semantic_text`
+/// (#2427). The chunker counts characters, so one byte per character (ASCII)
+/// gives the most passages for a byte length: one passage up to
+/// `SEMANTIC_CHUNK_SIZE`, then one more per `SEMANTIC_CHUNK_SIZE -
+/// SEMANTIC_CHUNK_OVERLAP` bytes. A cut on a word boundary can add one.
+pub fn semantic_embed_passages(text_bytes: u64) -> u64 {
+    use xerj_ai::semantic_lexical::{SEMANTIC_CHUNK_OVERLAP, SEMANTIC_CHUNK_SIZE};
+    let size = SEMANTIC_CHUNK_SIZE as u64;
+    let stride = size.saturating_sub(SEMANTIC_CHUNK_OVERLAP as u64).max(1);
+    if text_bytes <= size {
+        1
+    } else {
+        2 + (text_bytes - size).div_ceil(stride)
+    }
+}
+
+/// Bytes the semantic embedding expansion of one document allocates before
+/// the document reaches the memtable (#2427).
+///
+/// `apply_semantic_embeddings_batch` copies the text, cuts it into
+/// overlapping passages (copied again), embeds every passage into a
+/// `Vec<f32>` of `dims`, and writes the pooled vector plus, for more than one
+/// passage, every passage vector into the source as a packed
+/// `xerj:f32:` hex string of 8 bytes per dimension. Measured with a counting
+/// allocator, parsing and expanding a batch peaks at about 11x the raw bytes
+/// at 384 dimensions (`tests/semantic_embed_reservation_matches_usage.rs`). The bulk path dropped its parse reservation
+/// before this step, so nothing charged it: on the 1 GB release gate the
+/// heap profile of the ingest node held 436-536 MB of packed vectors in
+/// in-flight `_bulk` requests (`pack_f32_vector` under
+/// `process_bulk_with_opts`), 25-29% of the live heap, while the
+/// ingest-memory trace counted none of it.
+///
+/// `text_bytes` is the length of the embedding field's text (an upper bound
+/// works); `dims == 0` reserves nothing.
+pub fn semantic_embed_reserve_bytes(text_bytes: u64, dims: u64) -> u64 {
+    if dims == 0 {
+        return 0;
+    }
+    use xerj_ai::semantic_lexical::{SEMANTIC_CHUNK_OVERLAP, SEMANTIC_CHUNK_SIZE};
+    let size = SEMANTIC_CHUNK_SIZE as u64;
+    let stride = size.saturating_sub(SEMANTIC_CHUNK_OVERLAP as u64).max(1);
+    let passages = semantic_embed_passages(text_bytes);
+    // The pooled vector, plus one per passage when there is more than one.
+    let vectors = if passages > 1 { passages + 1 } else { 1 };
+    let packed = (xerj_common::packed_f32::PACKED_F32_PREFIX.len() as u64)
+        .saturating_add(dims.saturating_mul(8))
+        .saturating_add(SEMANTIC_EMBED_PER_ALLOCATION_OVERHEAD);
+    let raw = dims
+        .saturating_mul(4)
+        .saturating_add(SEMANTIC_EMBED_PER_ALLOCATION_OVERHEAD);
+    // The parsed source and the original-text copy, the passage copies
+    // (overlap included), and the per-document map entries and passage
+    // metadata object written beside the vectors.
+    let text = text_bytes
+        .saturating_mul(2)
+        .saturating_add(text_bytes.saturating_mul(size) / stride)
+        .saturating_add(passages.saturating_mul(SEMANTIC_EMBED_PER_ALLOCATION_OVERHEAD))
+        .saturating_add(
+            SEMANTIC_EMBED_PER_DOC_ALLOCATIONS * SEMANTIC_EMBED_PER_ALLOCATION_OVERHEAD,
+        );
+    text.saturating_add(vectors.saturating_mul(raw.saturating_add(packed)))
+}
+
+/// Longest a semantic `_bulk` group waits for its embedding reservation
+/// before it answers 429 (#2427). See
+/// [`ResourceGovernor::reserve_semantic_embed`].
+pub const SEMANTIC_EMBED_ADMISSION_WAIT: Duration = Duration::from_secs(5);
+
+/// How often a waiting semantic group retries its reservation.
+const SEMANTIC_EMBED_ADMISSION_POLL: Duration = Duration::from_millis(25);
+
 /// `true` when `request` bytes of analyze reservation still fit.
 ///
 /// A watermark of `0` is the disabled breaker: every request fits. Otherwise
@@ -280,10 +427,65 @@ pub fn analyze_reservation_fits(
     if watermark == 0 {
         return true;
     }
-    observed
-        .saturating_add(already_reserved)
-        .saturating_add(request)
-        < watermark
+    analyze_committed_bytes(observed, already_reserved, None).saturating_add(request) < watermark
+}
+
+/// Memory already committed to live RSS plus held analyze reservations (#2427).
+///
+/// `baseline` is the smallest RSS observed when a still-held reservation was
+/// admitted. Every held reservation was admitted at or above it, so whatever
+/// part of those reservations has been allocated already shows up in
+/// `observed - baseline`. Counting `observed + already_reserved` adds that
+/// part twice: a run with four bulks mid-analysis was refused at an RSS of
+/// 1.5 GB against a 2.9 GB watermark. The committed level is the larger of
+/// live RSS and `baseline + already_reserved`, and never more than the old
+/// sum. Without a baseline the old sum is used.
+pub fn analyze_committed_bytes(observed: u64, already_reserved: u64, baseline: Option<u64>) -> u64 {
+    let summed = observed.saturating_add(already_reserved);
+    match baseline {
+        Some(base) if already_reserved > 0 => observed
+            .max(base.saturating_add(already_reserved))
+            .min(summed),
+        _ => summed,
+    }
+}
+
+/// Length of one bucket of [`HydrationRoomWindow`] (#2427). The window spans
+/// one to two buckets, so a query transient or flush burst keeps the cache
+/// small for at least this long after it ends.
+const HYDRATION_ROOM_BUCKET: Duration = Duration::from_secs(10);
+
+/// The hydration cache never shrinks below `limit / this` (#2427), so hot
+/// segments still cache on a node whose other memory fills the watermark.
+const HYDRATION_ROOM_FLOOR_DIVISOR: u64 = 16;
+
+/// Peak of the memory held outside the hydration cache over the last one to
+/// two [`HYDRATION_ROOM_BUCKET`]s (#2427). Two buckets, so the peak drops
+/// back gradually instead of on the first quiet sample.
+#[derive(Debug, Default)]
+struct HydrationRoomWindow {
+    bucket_start: Option<Instant>,
+    current: u64,
+    previous: u64,
+}
+
+impl HydrationRoomWindow {
+    /// Record `bytes` at `now` and return the window's peak.
+    fn observe(&mut self, bytes: u64, now: Instant) -> u64 {
+        let start = *self.bucket_start.get_or_insert(now);
+        let elapsed = now.saturating_duration_since(start);
+        if elapsed >= HYDRATION_ROOM_BUCKET * 2 {
+            self.previous = 0;
+            self.current = 0;
+            self.bucket_start = Some(now);
+        } else if elapsed >= HYDRATION_ROOM_BUCKET {
+            self.previous = self.current;
+            self.current = 0;
+            self.bucket_start = Some(start + HYDRATION_ROOM_BUCKET);
+        }
+        self.current = self.current.max(bytes);
+        self.current.max(self.previous)
+    }
 }
 
 /// Process-wide resource governor. See the module docs.
@@ -291,6 +493,10 @@ pub struct ResourceGovernor {
     /// One admission authority shared by every index in this process.
     segment_hydration_budget: Arc<SegmentHydrationBudget>,
     segment_hydration_budget_source: SegmentHydrationBudgetSource,
+    /// Recent peak of the memory held outside the hydration cache (#2427),
+    /// which sets the cache's room target. See
+    /// [`ResourceGovernor::resize_hydration_cache`].
+    hydration_room: Mutex<HydrationRoomWindow>,
     // ── item 1: process-wide memtable budget ────────────────────────────
     /// Ceiling on summed memtable bytes across ALL indices. `0` = disabled.
     memtable_budget_bytes: u64,
@@ -328,6 +534,10 @@ pub struct ResourceGovernor {
     /// not observed yet (#1122). Released once those tokens exist, so the
     /// next admission sees them in live RSS instead of counting them twice.
     analyze_reserved: Arc<AtomicU64>,
+    /// RSS observed when each held analyze reservation was admitted, keyed by
+    /// reservation id (#2427). Its minimum is the baseline the held
+    /// reservations grow from, see [`analyze_committed_bytes`].
+    analyze_baselines: Arc<Mutex<AnalyzeBaselines>>,
     /// Latched: last sample crossed the RSS watermark.
     memory_tripped: AtomicBool,
     /// The effective watermark in force when the breaker last engaged (#1250).
@@ -357,6 +567,9 @@ pub struct ResourceGovernor {
     /// Process-wide ledger of in-flight segment merges and their estimated
     /// working set (#2427). See [`ResourceGovernor::try_reserve_merge`].
     merge_ledger: Arc<Mutex<MergeLedger>>,
+    /// In-flight memtable flush builds and their estimated working set
+    /// (#2427). See [`ResourceGovernor::reserve_flush_build`].
+    flush_ledger: Arc<FlushLedger>,
 
     // ── item 1: per-query memory guard (`max_query_memory_mb`) ──────────
     /// Maximum bytes a single query may be estimated to allocate. `0` = off.
@@ -431,9 +644,110 @@ pub struct ResourceGovernor {
     commit_starved: AtomicBool,
     /// The process cap was lowered to the commit ceiling at startup.
     commit_capped: bool,
+    /// The cap came from the AUTO tier (config or env `auto`), so resident
+    /// memory the node needs before any write may be added on top (#3277).
+    auto_tier: bool,
+    /// Resident bytes reserved with [`Self::reserve_resident`]: memory the
+    /// node holds before any write (runtime, opened indices, a loaded model).
+    resident_reserved_bytes: AtomicU64,
+}
+
+/// What [`ResourceGovernor::reserve_resident`] did, for the boot log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResidentReservation {
+    /// Watermark before and after, in bytes.
+    pub watermark_before: u64,
+    pub watermark_after: u64,
+    /// Process memory when the reservation was made.
+    pub observed: u64,
+    /// One line for the log: an `info` when the auto tier grew, a `warn`
+    /// when the node already sits at or over a breaker it cannot grow.
+    pub line: Option<(bool, String)>,
 }
 
 impl ResourceGovernor {
+    /// The watermark the node uses when no live override is set: the boot
+    /// value, plus the resident reservation under the AUTO tier, clamped to
+    /// the machine (or the Windows commit ceiling).
+    fn default_watermark(&self) -> u64 {
+        if self.memory_watermark_bytes_default == 0 || !self.auto_tier {
+            return self.memory_watermark_bytes_default;
+        }
+        self.memory_watermark_bytes_default
+            .saturating_add(self.resident_reserved_bytes.load(Ordering::Relaxed))
+            .min(self.machine_memory_bytes)
+            .max(1)
+    }
+
+    /// Reserve `bytes` the node holds before it takes any write (#3277).
+    ///
+    /// The AUTO tier is sized from RAM alone. On a small machine it chose an
+    /// 846 MB breaker for a node whose facts model alone was ~1 GB resident,
+    /// so the node was over its breaker from boot and every write was a 429.
+    /// Under the AUTO tier the reservation is added to the watermark, so the
+    /// tier's budget is for writes, on top of what the node needs to exist;
+    /// it never climbs past the machine (or the Windows commit ceiling).
+    /// An explicit cap (`limits.max_process_memory_mb`, a number in
+    /// `XERJ_MAX_PROCESS_MEMORY_MB`) is the operator's number and is not
+    /// moved; when the node already sits at or over it, the returned line is
+    /// the warning to log, naming both numbers and the variable to raise.
+    pub fn reserve_resident(&self, label: &str, bytes: u64) -> ResidentReservation {
+        const MIB: u64 = 1024 * 1024;
+        let watermark_before = self.memory_watermark_bytes.load(Ordering::Relaxed);
+        let observed = current_process_memory_bytes();
+        if self.memory_watermark_bytes_default == 0 {
+            return ResidentReservation {
+                watermark_before,
+                watermark_after: watermark_before,
+                observed,
+                line: None,
+            };
+        }
+        if self.auto_tier && bytes > 0 {
+            self.resident_reserved_bytes
+                .fetch_add(bytes, Ordering::Relaxed);
+            // A live override (`indices.breaker.total.limit`) is re-applied
+            // by the sampler on its next tick; until then the new default
+            // holds, and it is never lower than what was in force.
+            let after = self.default_watermark().max(watermark_before);
+            self.memory_watermark_bytes.store(after, Ordering::Relaxed);
+        }
+        let watermark_after = self.memory_watermark_bytes.load(Ordering::Relaxed);
+        let line = if observed >= watermark_after && observed > 0 {
+            let suggest_mb = (observed.saturating_mul(2) / MIB).max(1024);
+            Some((
+                true,
+                format!(
+                    "memory: this node holds {}MB before any write ({label}), at or over its \
+                     {}MB write breaker, so every write will get HTTP 429. Raise the cap: \
+                     XERJ_MAX_PROCESS_MEMORY_MB={suggest_mb} (or limits.max_process_memory_mb), \
+                     or free memory on this machine",
+                    observed / MIB,
+                    watermark_after / MIB,
+                ),
+            ))
+        } else if watermark_after > watermark_before {
+            Some((
+                false,
+                format!(
+                    "memory: {label} holds {}MB; the auto write breaker moves from {}MB to {}MB \
+                     so writes keep their budget",
+                    bytes / MIB,
+                    watermark_before / MIB,
+                    watermark_after / MIB,
+                ),
+            ))
+        } else {
+            None
+        };
+        ResidentReservation {
+            watermark_before,
+            watermark_after,
+            observed,
+            line,
+        }
+    }
+
     // ── Admission checks (hot path — relaxed atomic loads only) ─────────
 
     /// Ingest admission. Returns a 429 `circuit_breaking_exception` when the
@@ -485,7 +799,8 @@ impl ResourceGovernor {
 
     /// Reserve `bytes` of upcoming analysis allocations (#1122).
     ///
-    /// Callers pass [`analyze_reserve_bytes`] of the raw JSON, before the
+    /// Callers pass [`analyze_reserve_bytes_for_doc`] summed over the raw JSON
+    /// documents, before the
     /// batch is parsed. The check uses the max of the sampled RSS and a live
     /// probe, plus reservations already held, and rechecks after the atomic
     /// add so two bulks cannot both pass the same snapshot. A watermark of
@@ -500,7 +815,7 @@ impl ResourceGovernor {
         let watermark = self.memory_watermark_bytes.load(Ordering::Relaxed);
         let observed = self.observed_process_memory();
         let already = self.analyze_reserved.load(Ordering::Acquire);
-        if !analyze_reservation_fits(watermark, observed, already, bytes) {
+        if !self.analyze_fits(watermark, observed, already, bytes) {
             return Err(self.analyze_reservation_refused(bytes));
         }
         let prev = self.analyze_reserved.fetch_add(bytes, Ordering::AcqRel);
@@ -510,14 +825,100 @@ impl ResourceGovernor {
             return Ok(AnalyzeReservation::none());
         }
         let observed = self.observed_process_memory();
-        if analyze_reservation_fits(watermark, observed, prev, bytes) {
+        if self.analyze_fits(watermark, observed, prev, bytes) {
+            let id = self.lock_analyze_baselines().insert(observed);
             return Ok(AnalyzeReservation {
                 slot: Some(Arc::clone(&self.analyze_reserved)),
+                baseline: Some((Arc::clone(&self.analyze_baselines), id)),
                 bytes,
             });
         }
         self.analyze_reserved.fetch_sub(bytes, Ordering::AcqRel);
         Err(self.analyze_reservation_refused(bytes))
+    }
+
+    /// Admit one memtable flush build whose working set is estimated at
+    /// `bytes`, or `None` to wait (#2427).
+    ///
+    /// A flush build (JSON re-parse, full-text postings, doc-value columns,
+    /// stored-section encode) allocates several times the frozen memtable
+    /// bytes for 1-2 s, and none of that was charged anywhere: the gate's
+    /// ingest-memory trace never showed `flush_drained` above 50 MB while
+    /// untracked memory jumped by ~550 MB and RSS crossed the cap on each
+    /// flush burst. Admission is now against the same committed total the
+    /// analyze reservations use (live RSS, or the reservations' baseline
+    /// plus every held reservation), so:
+    ///
+    /// - a second build that would carry the process past the watermark
+    ///   waits for the first one to finish instead of stacking on it, and
+    /// - the reservation is added to the analyze pool, so ingest admission
+    ///   sees the build's bytes before they are allocated and answers 429
+    ///   instead of letting RSS trip the breaker.
+    ///
+    /// A build is always admitted when no other build is in flight, so
+    /// flushing (which is what frees memtable memory) always progresses.
+    pub(crate) fn try_reserve_flush_build(&self, bytes: u64) -> Option<FlushBuildReservation> {
+        let mut state = self
+            .flush_ledger
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let watermark = self.memory_watermark_bytes.load(Ordering::Relaxed);
+        let observed = self.observed_process_memory();
+        if state.in_flight > 0 && watermark > 0 && bytes > 0 {
+            let already = self.analyze_reserved.load(Ordering::Acquire);
+            if !self.analyze_fits(watermark, observed, already, bytes) {
+                return None;
+            }
+        }
+        state.in_flight += 1;
+        state.reserved = state.reserved.saturating_add(bytes);
+        drop(state);
+        let counted = watermark > 0 && bytes > 0;
+        let baseline = counted.then(|| {
+            self.analyze_reserved.fetch_add(bytes, Ordering::AcqRel);
+            let id = self.lock_analyze_baselines().insert(observed);
+            (Arc::clone(&self.analyze_baselines), id)
+        });
+        Some(FlushBuildReservation {
+            ledger: Arc::clone(&self.flush_ledger),
+            analyze: AnalyzeReservation {
+                slot: counted.then(|| Arc::clone(&self.analyze_reserved)),
+                baseline,
+                bytes: if counted { bytes } else { 0 },
+            },
+            bytes,
+        })
+    }
+
+    /// [`Self::try_reserve_flush_build`], waiting until the build fits or
+    /// no other build is in flight. Unbounded: the caller puts its flush
+    /// admission deadline around it and fails the flush before the freeze.
+    pub(crate) async fn reserve_flush_build(&self, bytes: u64) -> FlushBuildReservation {
+        loop {
+            let released = self.flush_ledger.released.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
+            if let Some(reservation) = self.try_reserve_flush_build(bytes) {
+                return reservation;
+            }
+            // A finishing build wakes us; RSS can also fall without one
+            // (cache release, allocator purge), so poll as well.
+            tokio::select! {
+                _ = &mut released => {}
+                _ = tokio::time::sleep(FLUSH_BUILD_POLL) => {}
+            }
+        }
+    }
+
+    /// Estimated working set held by in-flight flush builds, and how many.
+    pub fn flush_build_reserved(&self) -> (u64, u64) {
+        let state = self
+            .flush_ledger
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        (state.reserved, state.in_flight)
     }
 
     /// Admit one `_bulk` request before its body is split and parsed (#2427).
@@ -538,6 +939,87 @@ impl ResourceGovernor {
     ) -> Result<AnalyzeReservation, XerjError> {
         self.check_ingest_admission()?;
         self.reserve_analyze(body_bytes)
+    }
+
+    /// Reserve the semantic embedding expansion of one `_bulk` group before
+    /// it is parsed and embedded, or `Ok(None)` when it does not fit yet
+    /// (#2427). `bytes` is the sum of [`semantic_embed_reserve_bytes`] over
+    /// the group's documents.
+    ///
+    /// The reservation shares the analyze pool, so ingest admission, flush
+    /// builds and other bulks see it before the vectors are allocated. A
+    /// latched breaker refuses at once (`Err`, HTTP 429). A group that is
+    /// the only analyze reservation in the process is admitted while live
+    /// RSS plus its bytes stays under the process limit, so one group larger
+    /// than the room left under the watermark still makes progress instead
+    /// of being refused forever.
+    pub(crate) fn try_reserve_semantic_embed(
+        &self,
+        bytes: u64,
+    ) -> Result<Option<AnalyzeReservation>, XerjError> {
+        if bytes == 0 || self.memory_watermark_bytes.load(Ordering::Relaxed) == 0 {
+            return Ok(Some(AnalyzeReservation::none()));
+        }
+        self.check_ingest_admission()?;
+        if let Ok(reservation) = self.reserve_analyze(bytes) {
+            return Ok(Some(reservation));
+        }
+        let observed = self.observed_process_memory();
+        let lone = self.analyze_reserved.load(Ordering::Acquire) == 0;
+        if lone && observed.saturating_add(bytes) < self.memory_limit_bytes {
+            self.analyze_reserved.fetch_add(bytes, Ordering::AcqRel);
+            let id = self.lock_analyze_baselines().insert(observed);
+            return Ok(Some(AnalyzeReservation {
+                slot: Some(Arc::clone(&self.analyze_reserved)),
+                baseline: Some((Arc::clone(&self.analyze_baselines), id)),
+                bytes,
+            }));
+        }
+        Ok(None)
+    }
+
+    /// [`Self::try_reserve_semantic_embed`], waiting up to `wait` for the
+    /// group to fit, then refusing with the analyze 429 (#2427).
+    ///
+    /// Waiting instead of refusing at once turns a burst of concurrent
+    /// semantic bulks into a queue on memory: each one starts when the
+    /// vectors of the groups ahead of it have been published (their
+    /// reservations dropped), which is the "serve the request only when its
+    /// memory fits, otherwise hold it" rule of Quickwit's search permit
+    /// provider (`quickwit-search/src/search_permit_provider.rs:376-389`,
+    /// `pop_if_smaller_than(available_memory)`). The bulk permit already
+    /// bounds how many requests can be waiting.
+    pub(crate) async fn reserve_semantic_embed(
+        &self,
+        bytes: u64,
+        wait: Duration,
+    ) -> Result<AnalyzeReservation, XerjError> {
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            if let Some(reservation) = self.try_reserve_semantic_embed(bytes)? {
+                return Ok(reservation);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(self.analyze_reservation_refused(bytes));
+            }
+            tokio::time::sleep(SEMANTIC_EMBED_ADMISSION_POLL).await;
+        }
+    }
+
+    fn lock_analyze_baselines(&self) -> std::sync::MutexGuard<'_, AnalyzeBaselines> {
+        self.analyze_baselines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// [`analyze_reservation_fits`] with held reservations counted from the
+    /// RSS they were admitted at, not on top of live RSS (#2427).
+    fn analyze_fits(&self, watermark: u64, observed: u64, already: u64, request: u64) -> bool {
+        if watermark == 0 {
+            return true;
+        }
+        let baseline = self.lock_analyze_baselines().min();
+        analyze_committed_bytes(observed, already, baseline).saturating_add(request) < watermark
     }
 
     fn observed_process_memory(&self) -> u64 {
@@ -593,6 +1075,35 @@ impl ResourceGovernor {
     /// caches or memtables hold the bytes make progress.
     pub fn memory_breaker_engaged(&self) -> bool {
         self.memory_tripped.load(Ordering::Relaxed)
+    }
+
+    /// Whether publish-time cache warming may run (#2427).
+    ///
+    /// Warming decodes every flushed segment's stored section into the
+    /// segment-hydration cache. A node that is still ingesting gains nothing
+    /// from that: queries hydrate on demand, while the warmed bytes count
+    /// against RSS. On the 1 GiB release gate (cap 3072 MB, watermark
+    /// 2918 MB) the ingest node kept 200-580 MB of warmed stored slices
+    /// while the breaker engaged 30 times in ten minutes. Each engage
+    /// rejected writes with HTTP 429 and drained the cache, and the next
+    /// flush warmed it again.
+    ///
+    /// Warming therefore stops at the breaker's RELEASE level, not only
+    /// while it is engaged. The release level is the point the breaker
+    /// treats as safe again, so warming above it uses memory the breaker
+    /// has to win back. The last sampled RSS is used, not a live read, so
+    /// the decision costs one atomic load. With the watermark disabled, or
+    /// no RSS sample yet, warming is allowed as before.
+    pub fn publish_warm_allowed(&self) -> bool {
+        if self.memory_breaker_engaged() || self.memtable_breaker_engaged() {
+            return false;
+        }
+        let watermark = self.memory_watermark_bytes.load(Ordering::Relaxed);
+        if watermark == 0 {
+            return true;
+        }
+        let rss = self.rss_bytes.load(Ordering::Relaxed);
+        rss < memory_release_bytes(watermark, self.memory_release_percent)
     }
 
     /// Start or read the flat-footprint clock. The first sample inside the
@@ -737,24 +1248,44 @@ impl ResourceGovernor {
         let engaged = self.memory_breaker_engaged();
         let mut ledger = self.merge_ledger.lock().unwrap_or_else(|e| e.into_inner());
         // #2427 ingest overshoot: a lone background batch does not start
-        // inside the read reserve; it waits (bounded) for the drain. See
-        // `merge_budget::lone_merge_waits_for_headroom`.
-        if !forced && ledger.in_flight == 0 && watermark > 0 && observed >= watermark {
+        // inside the read reserve, and does not start when its own
+        // reservation would carry RSS into it (the 1 GB gate's ingest node
+        // peaked at 3.5 GB against a 3,072 MB cap this way). It waits,
+        // bounded, for the drain; meanwhile the next batches are planned
+        // to fit the headroom. See `merge_budget::lone_merge_waits_for_headroom`
+        // and `merge_budget::pressure_cap_for_headroom`.
+        let lone_background = !forced && ledger.in_flight == 0 && watermark > 0 && observed > 0;
+        let mut headroom_wait_expired = false;
+        if lone_background && observed.saturating_add(bytes) >= watermark {
             let since = *ledger
                 .headroom_wait_since
                 .get_or_insert_with(std::time::Instant::now);
             if crate::merge_budget::lone_merge_waits_for_headroom(
                 observed,
                 watermark,
+                bytes,
                 ledger.in_flight,
                 forced,
                 since.elapsed(),
                 self.merge_headroom_max_wait,
             ) {
+                if observed < watermark {
+                    ledger.pressure_cap = crate::merge_budget::pressure_cap_for_headroom(
+                        ledger.pressure_cap,
+                        input_bytes,
+                        bytes,
+                        watermark - observed,
+                    );
+                }
                 return None;
             }
+            // Waited the full bound: start it anyway so merging progresses.
+            headroom_wait_expired = true;
         } else if observed < watermark {
-            // Headroom came back: the next wait starts its own clock.
+            // Headroom came back: the next wait starts its own clock. Only
+            // when the batch fits, not merely when RSS is under the
+            // ceiling; otherwise a batch that never fits restarts the clock
+            // on every pass and never runs.
             ledger.headroom_wait_since = None;
         }
         if !crate::merge_budget::decide_merge_admission(
@@ -765,6 +1296,7 @@ impl ResourceGovernor {
             engaged,
             bytes,
             forced,
+            headroom_wait_expired,
         ) {
             return None;
         }
@@ -802,7 +1334,17 @@ impl ResourceGovernor {
     /// [`Self::merge_must_yield`] for a batch of `input_bytes`: after a
     /// streak of yields a small batch completes, so compaction cannot stall
     /// for good. See `merge_budget::merge_must_yield_after`.
+    ///
+    /// A `forced` batch (`_forcemerge`) follows
+    /// `merge_budget::forced_merge_must_yield` instead (#2917): it stops when
+    /// live process memory reaches the process limit.
     pub fn merge_must_yield_for(&self, forced: bool, input_bytes: u64) -> bool {
+        if forced {
+            return crate::merge_budget::forced_merge_must_yield(
+                self.observed_process_memory(),
+                self.memory_limit_bytes,
+            );
+        }
         let streak = self
             .merge_ledger
             .lock()
@@ -826,6 +1368,29 @@ impl ResourceGovernor {
         ledger.pressure_cap =
             crate::merge_budget::pressure_cap_after_yield(ledger.pressure_cap, input_bytes);
         ledger.yield_streak = ledger.yield_streak.saturating_add(1);
+        ledger.pressure_cap
+    }
+
+    /// Whether a `_forcemerge` batch must stop before decoding an input of
+    /// `decoded_bytes` stored rows (#2917). See
+    /// `merge_budget::forced_merge_decode_must_yield`.
+    pub fn forced_merge_decode_must_yield(&self, decoded_bytes: u64) -> bool {
+        crate::merge_budget::forced_merge_decode_must_yield(
+            self.observed_process_memory(),
+            self.memory_limit_bytes,
+            decoded_bytes,
+        )
+    }
+
+    /// Record a `_forcemerge` batch of `input_bytes` that stopped at the
+    /// process limit (#2917): the next batches, forced or background, are
+    /// planned under half of it. Unlike [`Self::note_merge_yield`] this does
+    /// not extend the background yield streak, so a forced yield never
+    /// waives a background batch's yield (#2468).
+    pub fn note_forced_merge_yield(&self, input_bytes: u64) -> u64 {
+        let mut ledger = self.merge_ledger.lock().unwrap_or_else(|e| e.into_inner());
+        ledger.pressure_cap =
+            crate::merge_budget::pressure_cap_after_yield(ledger.pressure_cap, input_bytes);
         ledger.pressure_cap
     }
 
@@ -884,14 +1449,40 @@ impl ResourceGovernor {
         forced: bool,
         exempt: bool,
     ) -> bool {
+        self.admit_merge_write_for(reservation, held, extra, forced, exempt, 0)
+    }
+
+    /// [`Self::admit_merge_write`] for a batch of `input_bytes`: after a
+    /// streak of yields with nothing merged, a small background batch's
+    /// write is checked against the hard process limit, capped at the memory
+    /// watermark, instead of the merge-pool ceiling, so a node resting between the two still merges
+    /// (#2427). See `merge_budget::merge_write_limit_after`.
+    pub fn admit_merge_write_for(
+        &self,
+        reservation: Option<&mut MergeReservation>,
+        held: u64,
+        extra: u64,
+        forced: bool,
+        exempt: bool,
+        input_bytes: u64,
+    ) -> bool {
         let observed = self.observed_process_memory();
-        if !crate::merge_budget::decide_merge_write(
-            observed,
+        let streak = self
+            .merge_ledger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .yield_streak;
+        let line = crate::merge_budget::merge_write_limit_after(
             self.merge_pool_ceiling_bytes(),
-            extra,
+            crate::merge_budget::merge_write_hard_line(
+                self.memory_limit_bytes,
+                self.memory_watermark_bytes(),
+            ),
             forced,
-            exempt,
-        ) {
+            input_bytes,
+            streak,
+        );
+        if !crate::merge_budget::decide_merge_write(observed, line, extra, exempt) {
             return false;
         }
         if let Some(reservation) = reservation {
@@ -1042,7 +1633,7 @@ impl ResourceGovernor {
         }
         let effective = match override_bytes {
             Some(bytes) => bytes.min(self.machine_memory_bytes).max(1),
-            None => self.memory_watermark_bytes_default,
+            None => self.default_watermark(),
         };
         self.memory_watermark_bytes
             .store(effective, Ordering::Relaxed);
@@ -1152,6 +1743,29 @@ impl ResourceGovernor {
             return 0;
         }
         self.memory_limit_bytes.max(watermark)
+    }
+
+    /// #2427: admission for one query-time transient the hydration cache
+    /// refused (a whole-segment stored-values decode, a per-query vector
+    /// column). The search was admitted under the hard limit, but such a
+    /// value is sized by the segment, not the request: on a node near its
+    /// limit it is what carries RSS into the OOM killer. A transient that
+    /// would cross the limit gets a 429 `circuit_breaking_exception` instead.
+    /// No-op when no limit is known.
+    pub fn check_read_transient(&self, bytes: u64, label: &str) -> Result<(), XerjError> {
+        let limit = self.search_hard_limit_bytes();
+        let rss = self.search_admission_rss();
+        if limit != 0 && rss.saturating_add(bytes) > limit {
+            return Err(XerjError::circuit_breaking(format!(
+                "[parent] Data too large: data for [{label}] would be [{}/{}], which is larger than the memory limit of [{limit}/{}] (process memory [{rss}/{}], transient read [{bytes}/{}]); search rejected",
+                rss.saturating_add(bytes),
+                human_bytes(rss.saturating_add(bytes)),
+                human_bytes(limit),
+                human_bytes(rss),
+                human_bytes(bytes),
+            )));
+        }
+        Ok(())
     }
 
     fn check_search_hard_limit(&self) -> Result<(), XerjError> {
@@ -1372,6 +1986,8 @@ impl ResourceGovernor {
             }
         }
 
+        self.resize_hydration_cache(rss, watermark, Instant::now());
+
         // ── disk flood stage (1% release hysteresis to avoid flapping) ──
         let flood_pct = self.disk_flood_pct.load(Ordering::Relaxed);
         if flood_pct != 0 {
@@ -1462,6 +2078,41 @@ impl ResourceGovernor {
 
     pub fn segment_hydration_budget(&self) -> Arc<SegmentHydrationBudget> {
         Arc::clone(&self.segment_hydration_budget)
+    }
+
+    /// #2427: give the hydration cache only the room the rest of the process
+    /// leaves under the watermark. Called on every memory sample.
+    ///
+    /// The cache limit is a fixed fifth of the process cap, but the memory it
+    /// shares that cap with is not fixed. On the 1 GB release gate at a
+    /// 3,072 MB cap the in-memory HNSW graphs (921 MB) and version maps
+    /// (428 MB) alone took 44% of the cap once the corpus was in; with a full
+    /// 614 MB cache, one keyword `term` query's doc-value decode took RssAnon
+    /// to 3,209 MB. The cache now gets `watermark - peak`, where `peak` is the
+    /// recent high of RSS minus the cache's own charge, never less than
+    /// `limit / 16`. New entries past that are refused (built for the query
+    /// and dropped, under the read transient budget); entries already cached
+    /// stay until their last reader drops them or the breaker drain releases
+    /// them.
+    ///
+    /// Same shape as ClickHouse's page cache auto-resize (target = limit
+    /// minus the recent peak of usage excluding the cache, clamped to a
+    /// minimum; `src/Common/PageCache.cpp:171`, Apache-2.0), written for this
+    /// budget.
+    fn resize_hydration_cache(&self, rss: u64, watermark: u64, now: Instant) {
+        let budget = &self.segment_hydration_budget;
+        if watermark == 0 || rss == 0 {
+            budget.set_target(u64::MAX);
+            return;
+        }
+        let outside_cache = rss.saturating_sub(budget.used());
+        let peak = self
+            .hydration_room
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .observe(outside_cache, now);
+        let floor = budget.limit() / HYDRATION_ROOM_FLOOR_DIVISOR;
+        budget.set_target(watermark.saturating_sub(peak).max(floor));
     }
 }
 
@@ -1592,6 +2243,32 @@ fn tiered_cap_mb(effective_bytes: u64) -> u64 {
     } else {
         32 * 1024
     }
+}
+
+/// Startup warning when the machine has less memory free right now than
+/// the cap this node just chose (#2574). The cap is sized from total RAM (or
+/// the cgroup limit), so the friendly "detected N usable" line reads as if
+/// availability had been checked. On a box where another process already
+/// holds most of the RAM (a local LLM engine, say) the node will be swapped
+/// or OOM-killed before its own breaker trips. `None` when availability is
+/// unknown, when there is no cap, or when there is room for it.
+fn available_memory_startup_line(
+    available: Option<u64>,
+    effective: u64,
+    limit: u64,
+) -> Option<String> {
+    let available = available?;
+    if limit == 0 || available >= limit {
+        return None;
+    }
+    Some(format!(
+        "memory: only {} of {} is available right now — other processes hold the rest — \
+         which is less than the {} cap; if they keep it, lower limits.max_process_memory_mb \
+         or XERJ_MAX_PROCESS_MEMORY_MB to fit what is left",
+        format_gib(available),
+        format_gib(effective),
+        format_gib(limit),
+    ))
 }
 
 /// Human-friendly binary size for the startup line: whole GiB when exact, one
@@ -1964,6 +2641,13 @@ fn build(config: &Config) -> ResourceGovernor {
             cap_reason,
         );
     }
+    if let Some(line) = available_memory_startup_line(
+        xerj_common::resource::available_memory_bytes(),
+        effective_memory_bytes,
+        memory_limit_bytes,
+    ) {
+        tracing::warn!("{line}");
+    }
     if startup_starved {
         tracing::warn!(
             "Windows has no commit left under the reserve — writes will be rejected until \
@@ -2001,6 +2685,7 @@ fn build(config: &Config) -> ResourceGovernor {
     ResourceGovernor {
         segment_hydration_budget,
         segment_hydration_budget_source: resolved_segment_hydration.source,
+        hydration_room: Mutex::new(HydrationRoomWindow::default()),
         memtable_budget_bytes,
         memtable_used_bytes: AtomicU64::new(0),
         memtable_tripped: AtomicBool::new(false),
@@ -2014,6 +2699,7 @@ fn build(config: &Config) -> ResourceGovernor {
             0
         }),
         analyze_reserved: Arc::new(AtomicU64::new(0)),
+        analyze_baselines: Arc::new(Mutex::new(AnalyzeBaselines::default())),
         memory_tripped: AtomicBool::new(startup_starved),
         memory_trip_watermark: AtomicU64::new(if startup_starved {
             memory_watermark_bytes
@@ -2026,6 +2712,7 @@ fn build(config: &Config) -> ResourceGovernor {
         memory_engaged_since: Mutex::new(None),
         memory_band_anchor: AtomicU64::new(0),
         merge_ledger: Arc::new(Mutex::new(MergeLedger::default())),
+        flush_ledger: Arc::new(FlushLedger::default()),
         max_query_memory_bytes,
         search_pool: Arc::new(Semaphore::new(max_concurrent_searches)),
         max_concurrent_searches,
@@ -2051,6 +2738,8 @@ fn build(config: &Config) -> ResourceGovernor {
         ),
         commit_starved: AtomicBool::new(startup_starved),
         commit_capped,
+        auto_tier: resolved_process_cap.auto_tier,
+        resident_reserved_bytes: AtomicU64::new(0),
     }
 }
 
@@ -2506,10 +3195,63 @@ impl Drop for MergeReservation {
     }
 }
 
+/// How often a flush build waiting for headroom rechecks RSS (#2427).
+const FLUSH_BUILD_POLL: Duration = Duration::from_millis(100);
+
+/// Process-wide accounting behind [`FlushBuildReservation`] (#2427).
+#[derive(Debug, Default)]
+pub(crate) struct FlushLedger {
+    state: Mutex<FlushLedgerState>,
+    released: tokio::sync::Notify,
+}
+
+#[derive(Debug, Default)]
+struct FlushLedgerState {
+    reserved: u64,
+    in_flight: u64,
+}
+
+/// One memtable flush build's estimated working set, held from before the
+/// freeze until the segment is published (#2427). Counted in the analyze
+/// pool so ingest admission sees it; dropping it releases the bytes and wakes
+/// a build waiting for headroom.
+#[derive(Debug)]
+#[must_use = "dropping the reservation releases the flush budget at once"]
+pub(crate) struct FlushBuildReservation {
+    ledger: Arc<FlushLedger>,
+    analyze: AnalyzeReservation,
+    bytes: u64,
+}
+
+impl FlushBuildReservation {
+    /// Bytes this reservation holds.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
+impl Drop for FlushBuildReservation {
+    fn drop(&mut self) {
+        // Release the admission bytes first, then the ledger slot, so a woken
+        // waiter sees both.
+        drop(std::mem::replace(
+            &mut self.analyze,
+            AnalyzeReservation::none(),
+        ));
+        {
+            let mut state = self.ledger.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.reserved = state.reserved.saturating_sub(self.bytes);
+            state.in_flight = state.in_flight.saturating_sub(1);
+        }
+        self.ledger.released.notify_waiters();
+    }
+}
+
 /// Releases an analyze reservation when the batch's tokens exist (#1122).
 #[derive(Debug)]
 pub(crate) struct AnalyzeReservation {
     slot: Option<Arc<AtomicU64>>,
+    baseline: Option<(Arc<Mutex<AnalyzeBaselines>>, u64)>,
     bytes: u64,
 }
 
@@ -2517,6 +3259,7 @@ impl AnalyzeReservation {
     pub(crate) fn none() -> Self {
         Self {
             slot: None,
+            baseline: None,
             bytes: 0,
         }
     }
@@ -2524,11 +3267,83 @@ impl AnalyzeReservation {
 
 impl Drop for AnalyzeReservation {
     fn drop(&mut self) {
+        // Drop the bytes before the baseline: a reader that sees the bytes
+        // without a baseline falls back to the conservative sum.
         if let Some(slot) = self.slot.take() {
             if self.bytes > 0 {
                 slot.fetch_sub(self.bytes, Ordering::AcqRel);
             }
         }
+        if let Some((baselines, id)) = self.baseline.take() {
+            baselines
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(id);
+        }
+    }
+}
+
+#[cfg(test)]
+impl ResourceGovernor {
+    /// A standalone governor whose watermark sits `headroom` bytes above the
+    /// live RSS, for tests that watch one index's analyze reservations.
+    pub(crate) fn with_analyze_headroom_for_test(headroom: u64) -> Arc<Self> {
+        let mut cfg = Config::default();
+        cfg.limits.max_total_memtable_mb = 0;
+        let governor = build(&cfg);
+        governor.set_analyze_headroom_for_test(headroom);
+        Arc::new(governor)
+    }
+
+    /// Move the watermark to `headroom` bytes above the live RSS.
+    pub(crate) fn set_analyze_headroom_for_test(&self, headroom: u64) {
+        let live = self.observed_process_memory();
+        self.memory_watermark_bytes
+            .store(live.saturating_add(headroom).max(1), Ordering::Relaxed);
+        self.rss_bytes.store(live, Ordering::Relaxed);
+    }
+
+    /// A standalone governor whose hard search limit is `limit` and whose
+    /// last RSS sample is `rss` (#2427 read-transient admission tests).
+    pub(crate) fn with_rss_and_limit_for_test(rss: u64, limit: u64) -> Arc<Self> {
+        let mut cfg = Config::default();
+        cfg.limits.max_total_memtable_mb = 0;
+        let mut governor = build(&cfg);
+        governor.memory_limit_bytes = limit;
+        governor
+            .memory_watermark_bytes
+            .store(limit, Ordering::Relaxed);
+        governor.rss_bytes.store(rss, Ordering::Relaxed);
+        Arc::new(governor)
+    }
+
+    /// Bytes currently held by analyze reservations.
+    pub(crate) fn analyze_reserved_for_test(&self) -> u64 {
+        self.analyze_reserved.load(Ordering::Acquire)
+    }
+}
+
+/// Admission RSS of each held analyze reservation (#2427).
+#[derive(Debug, Default)]
+pub(crate) struct AnalyzeBaselines {
+    next_id: u64,
+    live: std::collections::BTreeMap<u64, u64>,
+}
+
+impl AnalyzeBaselines {
+    fn insert(&mut self, rss: u64) -> u64 {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        self.live.insert(id, rss);
+        id
+    }
+
+    fn remove(&mut self, id: u64) {
+        self.live.remove(&id);
+    }
+
+    fn min(&self) -> Option<u64> {
+        self.live.values().copied().min()
     }
 }
 
@@ -2629,6 +3444,55 @@ fn human_bytes(b: u64) -> String {
 mod tests {
     use super::*;
 
+    /// #2574: a 125 GiB box with ~40 GiB free took the 16 GiB auto tier and
+    /// said only "detected 125.4 GiB usable". Warn when the cap is above
+    /// what is free; stay quiet when there is room or nothing is known.
+    #[test]
+    fn startup_warns_when_free_memory_is_below_the_cap() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let line = available_memory_startup_line(Some(10 * GIB), 100 * GIB, 16 * GIB)
+            .expect("10 GiB free under a 16 GiB cap must warn");
+        assert!(
+            line.contains("only 10 GiB of 100 GiB is available"),
+            "{line}"
+        );
+        assert!(line.contains("16 GiB cap"), "{line}");
+        assert!(line.contains("limits.max_process_memory_mb"), "{line}");
+        assert_eq!(
+            available_memory_startup_line(Some(40 * GIB), 125 * GIB, 16 * GIB),
+            None
+        );
+        assert_eq!(
+            available_memory_startup_line(None, 125 * GIB, 16 * GIB),
+            None
+        );
+        assert_eq!(available_memory_startup_line(Some(GIB), 125 * GIB, 0), None);
+    }
+
+    /// #2427: the reservation follows token density instead of charging every
+    /// byte as if it were the densest text. Dense text keeps the flat rate.
+    #[test]
+    fn analyze_reservation_follows_token_density_2427() {
+        assert_eq!(estimated_analyzer_tokens(b"{\"body\":\"a a a\"}"), 4);
+        assert_eq!(estimated_analyzer_tokens("\u{4e2d}\u{6587}".as_bytes()), 2);
+        assert_eq!(estimated_analyzer_tokens(b"\"deadbeef0123abcd\""), 1);
+        assert_eq!(estimated_analyzer_tokens(b"foo\\nbar_baz 3.14"), 5);
+
+        let dense = format!("{{\"body\":\"{}\"}}", "a ".repeat(4096));
+        assert_eq!(
+            analyze_reserve_bytes_for_doc(dense.as_bytes()),
+            analyze_reserve_bytes(dense.len() as u64)
+        );
+
+        let prose = format!(
+            "{{\"body\":\"{}\"}}",
+            "the quick brown fox jumps over lazy dogs ".repeat(100)
+        );
+        let reserve = analyze_reserve_bytes_for_doc(prose.as_bytes());
+        assert!(reserve * 3 < analyze_reserve_bytes(prose.len() as u64) * 2);
+        assert!(reserve >= prose.len() as u64 * ANALYZE_RESERVE_PER_INPUT_BYTE_BASE);
+    }
+
     #[test]
     fn analyze_reservation_fits_under_the_watermark_and_rejects_at_it() {
         assert!(analyze_reservation_fits(0, 100, 100, 100));
@@ -2695,6 +3559,47 @@ mod tests {
         drop(second);
         drop(third);
         assert_eq!(governor.analyze_reserved.load(Ordering::Relaxed), 0);
+    }
+
+    /// #2427: memory a held reservation has already allocated shows up in
+    /// RSS and must not be counted a second time on top of the reservation.
+    /// Before, the 350 MiB request below was refused at 300 + 400 + 350 =
+    /// 1050 MiB over the baseline against a 1024 MiB watermark, although at
+    /// most 400 + 350 MiB can still land on top of it.
+    #[test]
+    fn held_reservation_is_counted_from_its_admission_rss_not_on_top_of_live_rss_2427() {
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(analyze_committed_bytes(1000, 400, Some(900)), 1300);
+        assert_eq!(analyze_committed_bytes(1500, 400, Some(900)), 1500);
+        assert_eq!(analyze_committed_bytes(1000, 400, None), 1400);
+        assert_eq!(analyze_committed_bytes(1000, 0, Some(900)), 1000);
+        // A baseline above live RSS never makes admission stricter.
+        assert_eq!(analyze_committed_bytes(1000, 400, Some(1200)), 1400);
+
+        let mut cfg = Config::default();
+        cfg.limits.max_total_memtable_mb = 0;
+        let governor = build(&cfg);
+        let live = governor.observed_process_memory();
+        governor
+            .memory_watermark_bytes
+            .store(live.saturating_add(1024 * MIB), Ordering::Relaxed);
+        governor.rss_bytes.store(live, Ordering::Relaxed);
+
+        let first = governor.reserve_analyze(400 * MIB).unwrap();
+        // The first batch's analysis has allocated 300 MiB of its 400.
+        governor
+            .rss_bytes
+            .store(live.saturating_add(300 * MIB), Ordering::Relaxed);
+        let second = governor
+            .reserve_analyze(350 * MIB)
+            .expect("750 MiB over the baseline fits under 1024");
+        // Real growth beyond the reservations still counts.
+        let refused = governor.reserve_analyze(300 * MIB).unwrap_err();
+        assert_eq!(refused.http_status(), 429, "{refused}");
+        drop(first);
+        drop(second);
+        assert_eq!(governor.analyze_reserved.load(Ordering::Relaxed), 0);
+        assert_eq!(governor.lock_analyze_baselines().min(), None);
     }
 
     #[test]
@@ -3285,6 +4190,77 @@ mod tests {
         assert_eq!(g.max_concurrent_searches(), 64);
     }
 
+    /// #3277: under the AUTO tier, memory the node holds before any write is
+    /// added to the breaker, never past the machine, and survives clearing a
+    /// live override.
+    #[test]
+    fn an_auto_tier_reservation_raises_the_breaker_up_to_the_machine() {
+        if std::env::var_os("XERJ_MAX_PROCESS_MEMORY_MB").is_some() {
+            return;
+        }
+        const MIB: u64 = 1024 * 1024;
+        let g = build(&Config::default());
+        assert!(g.auto_tier);
+        let before = g.memory_watermark_bytes();
+        let r = g.reserve_resident("test model", 64 * MIB);
+        let expected = (before + 64 * MIB).min(g.machine_memory_bytes);
+        assert_eq!(r.watermark_after, expected);
+        assert_eq!(g.memory_watermark_bytes(), expected);
+        g.set_memory_watermark_override(Some(before / 2));
+        g.set_memory_watermark_override(None);
+        assert_eq!(
+            g.memory_watermark_bytes(),
+            expected,
+            "default keeps the reservation"
+        );
+        let huge = g.reserve_resident("huge", u64::MAX / 4);
+        assert_eq!(huge.watermark_after, g.machine_memory_bytes);
+    }
+
+    /// #3277: an explicit cap is the operator's number. A node already over
+    /// it at boot gets one line naming both numbers and the variable.
+    #[test]
+    fn an_explicit_cap_is_not_moved_and_a_node_over_it_is_warned() {
+        if std::env::var_os("XERJ_MAX_PROCESS_MEMORY_MB").is_some()
+            || xerj_common::resource::current_rss_bytes().is_none()
+        {
+            return;
+        }
+        let mut cfg = Config::default();
+        cfg.limits.max_process_memory_mb = 1;
+        let g = build(&cfg);
+        assert!(!g.auto_tier);
+        let before = g.memory_watermark_bytes();
+        let r = g.reserve_resident("boot", 512 * 1024 * 1024);
+        assert_eq!(r.watermark_after, before);
+        let (warn, line) = r.line.expect("a node over a 1 MiB cap is warned");
+        assert!(warn);
+        assert!(line.contains("every write will get HTTP 429"), "{line}");
+        assert!(line.contains("XERJ_MAX_PROCESS_MEMORY_MB="), "{line}");
+        assert!(
+            line.contains(&format!("{}MB write breaker", before / (1024 * 1024))),
+            "{line}"
+        );
+    }
+
+    /// #2427: a refused read transient that would carry RSS past the hard
+    /// limit is a 429, not an allocation; one that fits passes; no known
+    /// limit never rejects.
+    #[test]
+    fn read_transient_over_the_hard_limit_is_a_429_2427() {
+        const MIB: u64 = 1024 * 1024;
+        let g = ResourceGovernor::with_rss_and_limit_for_test(900 * MIB, 1000 * MIB);
+        assert!(g.check_read_transient(100 * MIB, "stored-values").is_ok());
+        let err = g
+            .check_read_transient(100 * MIB + 1, "stored-values")
+            .unwrap_err();
+        assert_eq!(err.http_status(), 429);
+        assert!(matches!(err, XerjError::CircuitBreaking { .. }));
+        assert!(format!("{err}").contains("[stored-values]"), "{err}");
+        let unlimited = ResourceGovernor::with_rss_and_limit_for_test(900 * MIB, 0);
+        assert!(unlimited.check_read_transient(u64::MAX, "x").is_ok());
+    }
+
     #[test]
     fn memtable_budget_trips_on_refresh() {
         let mut cfg = Config::default();
@@ -3476,6 +4452,53 @@ mod tests {
         assert!(line.contains("Windows commit limit is 16384MB"));
         assert!(line.contains("pagefile"));
         assert!(line.contains("XERJ_MAX_PROCESS_MEMORY_MB"));
+    }
+
+    /// #2427: publish-time warming stops at the breaker's release level,
+    /// not only once the breaker is engaged. On the 1 GiB gate the ingest
+    /// node sat between the release level and the watermark with 200-580 MB
+    /// of warmed stored slices, and every flush pushed it back over.
+    #[test]
+    fn publish_warm_stops_at_release_level_before_breaker_engages() {
+        const MIB: u64 = 1024 * 1024;
+        let mut cfg = Config::default();
+        cfg.limits.max_total_memtable_mb = 0;
+        let mut g = build(&cfg);
+        g.memory_release_percent = 85;
+        g.commit_capped = false;
+        g.commit_starved.store(false, Ordering::Relaxed);
+        g.memory_tripped.store(false, Ordering::Relaxed);
+        g.memory_watermark_bytes
+            .store(2918 * MIB, Ordering::Relaxed);
+        let release = memory_release_bytes(2918 * MIB, 85);
+
+        // Well under the release level: warm as before.
+        g.refresh_memory_observing(1500 * MIB, 0, 0, None);
+        assert!(!g.memory_breaker_engaged());
+        assert!(g.publish_warm_allowed());
+
+        // Between release and watermark: the breaker is NOT engaged, writes
+        // are admitted, but warming would spend the remaining headroom.
+        g.refresh_memory_observing(release + 50 * MIB, 0, 0, None);
+        assert!(!g.memory_breaker_engaged(), "under the watermark");
+        assert!(g.check_ingest_admission().is_ok());
+        assert!(
+            !g.publish_warm_allowed(),
+            "warming must stop at the release level ({} MB), rss {} MB",
+            release / MIB,
+            (release + 50 * MIB) / MIB
+        );
+
+        // Engaged: still off.
+        g.refresh_memory_observing(2950 * MIB, 0, 0, None);
+        assert!(g.memory_breaker_engaged());
+        assert!(!g.publish_warm_allowed());
+
+        // A disabled watermark keeps the old behaviour.
+        g.memory_tripped.store(false, Ordering::Relaxed);
+        g.memory_watermark_bytes.store(0, Ordering::Relaxed);
+        g.rss_bytes.store(2950 * MIB, Ordering::Relaxed);
+        assert!(g.publish_warm_allowed());
     }
 
     /// RSS is under the watermark. Available commit is under the reserve.
@@ -3988,8 +5011,10 @@ mod tests {
         );
 
         // A big merge starts on a quiet node and reserves about half the
-        // limit: the merge budget is held.
-        let base = limit / 2;
+        // limit: the merge budget is held. The node is quiet enough that
+        // the reservation fits under the merge pool, which a lone merge
+        // now needs (or a full bounded wait).
+        let base = limit / 4;
         g.refresh(0, base, 0);
         let input = (limit / 2) / crate::merge_budget::MERGE_WORKING_SET_NUMERATOR;
         let merge = g
@@ -4004,7 +5029,7 @@ mod tests {
         // The merge allocates its working set: RSS goes past the hard limit.
         // Its working set plus a little other growth takes RSS past the hard
         // limit, while the non-merge part stays well under it.
-        let other = limit / 16;
+        let other = limit / 4 + limit / 16;
         g.refresh(0, base + held + other, 0);
         assert!(base + held + other >= limit);
         assert!(g.memory_breaker_engaged());
@@ -4345,15 +5370,21 @@ mod tests {
         assert_eq!(g.merges_in_flight(), 0);
         assert_eq!(g.merge_reserved_bytes(), 0);
 
-        // Breaker engaged: no background merge, a forced one may run alone.
+        // Not engaged: a lone forced merge starts whatever its estimate
+        // (#2917: the live checks hold the cap), not beside a full ledger.
+        let forced = g
+            .try_reserve_merge(wm, true)
+            .expect("forcemerge starts alone");
+        assert!(g.try_reserve_merge(1, true).is_none());
+        drop(forced);
+
+        // Breaker engaged: no background merge, and since #2917 no forced
+        // one either; `Index::force_merge` waits for the drain, bounded.
         g.refresh(0, wm, 0);
         assert!(g.memory_breaker_engaged());
         assert!(g.try_reserve_merge(1, false).is_none());
-        let forced = g
-            .try_reserve_merge(1, true)
-            .expect("forcemerge progresses alone");
         assert!(g.try_reserve_merge(1, true).is_none());
-        drop(forced);
+        assert_eq!(g.merges_in_flight(), 0);
     }
 
     /// #2427: a batch whose side-cars dwarf its segment file reserves on its
@@ -4422,11 +5453,17 @@ mod tests {
         assert!(wm >= g.merge_pool_ceiling_bytes());
         assert!(g.merge_must_yield(false));
         assert!(!g.merge_must_yield(true));
-        // Engaged at the limit: the same.
+        // #2917: a forced batch keeps running between the watermark and the
+        // process limit, where the breaker drains caches...
+        assert!(!g.merge_must_yield_for(true, 0));
+        // Engaged at the limit: the same for the background rule...
         g.refresh(0, limit, 0);
         assert!(g.memory_breaker_engaged());
         assert!(g.merge_must_yield(false));
         assert!(!g.merge_must_yield(true));
+        // ...but a forced batch stops at the limit itself (#2917).
+        assert!(g.merge_must_yield_for(true, 0));
+        assert!(!g.merge_write_exempt(true, 0));
 
         assert_eq!(g.merge_pressure_cap_bytes(), 0);
         assert_eq!(g.note_merge_yield(66 * MIB), 33 * MIB);
@@ -4500,6 +5537,57 @@ mod tests {
         drop(late);
     }
 
+    /// #2427 1 GB gate on `0eaa8af9`, ingest node (3.5 GB peak, 47 breaker
+    /// trips against a 3,072 MB cap): with nothing else merging, a batch
+    /// started whenever RSS was under the merge-pool ceiling, even when its
+    /// own reservation was larger than the room left. Now it waits while
+    /// it does not fit, the next batches are planned to the headroom, and
+    /// the wait clock is not restarted by RSS merely being under the
+    /// ceiling, so the bounded wait still guarantees it runs.
+    #[test]
+    fn a_lone_merge_whose_reservation_exceeds_the_headroom_waits_and_shrinks() {
+        let mut cfg = Config::default();
+        cfg.limits.max_total_memtable_mb = 0;
+        cfg.limits.memory_watermark_percent = 95;
+        let mut g = build(&cfg);
+        let ceiling = g.merge_pool_ceiling_bytes();
+        assert!(ceiling > 0, "this test needs a live RSS watermark");
+        let headroom = 64 * 1024 * 1024;
+        let rss = ceiling - headroom;
+        g.refresh(0, rss, 0);
+        assert!(!g.memory_breaker_engaged());
+
+        // Its reservation alone is more than the headroom: held back.
+        let big_input = headroom;
+        let big = crate::merge_budget::merge_reservation_bytes(big_input, 0);
+        assert!(big >= headroom);
+        assert!(g.try_reserve_merge(big_input, false).is_none());
+        let (cap, since) = {
+            let l = g.merge_ledger.lock().unwrap();
+            (l.pressure_cap, l.headroom_wait_since)
+        };
+        // The next batches are planned to fit what is left.
+        assert!(cap > 0 && cap < big_input);
+        assert!(crate::merge_budget::merge_reservation_bytes(cap, 0) < headroom);
+        assert!(since.is_some(), "the wait clock started");
+        // A retry under the ceiling keeps the same clock (it used to reset
+        // whenever RSS was under the ceiling).
+        assert!(g.try_reserve_merge(big_input, false).is_none());
+        assert_eq!(g.merge_ledger.lock().unwrap().headroom_wait_since, since);
+
+        // A batch planned under the narrowed cap fits and starts alone.
+        let small = g.try_reserve_merge(cap, false).expect("fits the headroom");
+        drop(small);
+        assert!(g.merge_ledger.lock().unwrap().headroom_wait_since.is_none());
+
+        // `_forcemerge` is never held back by this check.
+        drop(g.try_reserve_merge(big_input, true).expect("forced"));
+
+        // Progress: past the bound the oversized lone batch starts.
+        g.merge_headroom_max_wait = Duration::ZERO;
+        drop(g.try_reserve_merge(big_input, false).expect("bounded wait"));
+    }
+
     /// #2427: the merge output-write step (doc-values build, stored encode,
     /// FTS build) runs after the last yield checkpoint. It is charged to the
     /// merge ledger before it starts. A step that would take RSS to the hard
@@ -4551,15 +5639,76 @@ mod tests {
         // No reservation (no governor at launch): only the decision.
         assert!(!g.admit_merge_write(None, 0, too_big, false, false));
         assert!(g.admit_merge_write(None, 0, 1, false, false));
-        // A #2468 streak-exempt batch and `_forcemerge` still write.
+        // A #2468 streak-exempt batch still writes.
         assert!(g.admit_merge_write(None, 0, too_big, false, true));
-        assert!(g.admit_merge_write(Some(&mut reservation), held, too_big, true, false));
-        assert_eq!(reservation.bytes(), held + too_big);
-        assert_eq!(g.merge_reserved_bytes(), held + too_big);
+        // #2917: `_forcemerge` is refused too, against the hard line (the
+        // limit capped at the watermark), and the ledger does not change...
+        assert!(!g.admit_merge_write(Some(&mut reservation), held, too_big, true, false));
+        assert_eq!(reservation.bytes(), held + extra);
+        assert_eq!(g.merge_reserved_bytes(), before);
+        // ...but it may use the read reserve under that line.
+        let into_reserve = g.merge_pool_ceiling_bytes() - wm / 2 + 1;
+        assert!(wm / 2 + into_reserve < wm);
+        assert!(g.admit_merge_write(None, 0, into_reserve, true, false));
+        assert!(!g.admit_merge_write(None, 0, into_reserve, false, false));
+        assert!(g.admit_merge_write(Some(&mut reservation), held, extra + 1, true, false));
+        assert_eq!(reservation.bytes(), held + extra + 1);
+        assert_eq!(g.merge_reserved_bytes(), held + extra + 1);
 
         drop(reservation);
         assert_eq!(g.merge_reserved_bytes(), 0);
         assert_eq!(g.merges_in_flight(), 0);
+    }
+
+    /// #2427: in the 1 GB gate the search node rested between the merge-pool
+    /// ceiling and the watermark, so the breaker never engaged, the #2468
+    /// exemption never applied, and every write step was refused: 70 yields
+    /// of 1-10 MB batches and nothing merged. After the streak, a small
+    /// batch's write is checked against the hard limit and runs.
+    #[test]
+    fn a_small_batch_write_runs_after_a_streak_below_the_watermark() {
+        const MIB: u64 = 1024 * 1024;
+        let mut cfg = Config::default();
+        cfg.limits.max_total_memtable_mb = 0;
+        cfg.limits.memory_watermark_percent = 95;
+        let g = build(&cfg);
+        let wm = g.memory_watermark_bytes.load(Ordering::Relaxed);
+        let limit = g.process_memory_limit_bytes();
+        let ceiling = g.merge_pool_ceiling_bytes();
+        assert!(
+            ceiling < wm && wm < limit,
+            "this test needs ceiling < watermark < limit"
+        );
+        // Resting above the ceiling, below the watermark: not engaged.
+        let rss = ceiling + (wm - ceiling) / 2;
+        g.refresh(0, rss, 0);
+        assert!(!g.memory_breaker_engaged());
+        let small = 6 * MIB;
+        let large = crate::merge_budget::MERGE_YIELD_STREAK_MAX_INPUT_BYTES + 1;
+        // Fits under the hard limit, not under the ceiling.
+        let write = (limit - rss) / 2;
+        assert!(!g.merge_write_exempt(false, small));
+
+        // Before the streak: refused, as before.
+        assert!(!g.admit_merge_write_for(None, small, write, false, false, small));
+        for _ in 0..crate::merge_budget::MERGE_YIELD_STREAK_LIMIT {
+            g.note_merge_yield(small);
+        }
+        // The old exemption still does not apply below the watermark ...
+        assert!(!g.merge_write_exempt(false, small));
+        // ... but the small batch's write now runs, charged to the ledger.
+        let mut reservation = g.try_reserve_merge(small, true).expect("forced admission");
+        let held = reservation.bytes();
+        assert!(g.admit_merge_write_for(Some(&mut reservation), held, write, false, false, small));
+        assert_eq!(reservation.bytes(), held + write);
+        drop(reservation);
+        // A large batch, or a write that would reach the hard limit, is
+        // still refused.
+        assert!(!g.admit_merge_write_for(None, large, write, false, false, large));
+        assert!(!g.admit_merge_write_for(None, small, limit - rss, false, false, small));
+        // A completed batch ends the streak.
+        g.note_merge_completed(small);
+        assert!(!g.admit_merge_write_for(None, small, write, false, false, small));
     }
 
     /// #2427 x #2468: a small background batch that the yield-streak rule
@@ -4602,7 +5751,18 @@ mod tests {
         assert!(!g.merge_must_yield_for(false, small));
         assert!(g.merge_write_exempt(false, small));
         let exempt = g.merge_write_exempt(false, small);
-        let mut reservation = g.try_reserve_merge(small, true).expect("forced admission");
+        // A reservation taken before the breaker engaged (#2917: a forced
+        // admission no longer bypasses an engaged breaker).
+        let mut reservation = {
+            let bytes = crate::merge_budget::merge_reservation_bytes(small, 0);
+            let mut ledger = g.merge_ledger.lock().unwrap();
+            ledger.reserved += bytes;
+            ledger.in_flight += 1;
+            MergeReservation {
+                ledger: Arc::clone(&g.merge_ledger),
+                bytes,
+            }
+        };
         let held = reservation.bytes();
         assert!(g.admit_merge_write(Some(&mut reservation), held, write, false, exempt));
         // The exempt write is still charged to the ledger.
@@ -4613,10 +5773,11 @@ mod tests {
         let exempt = g.merge_write_exempt(false, large);
         assert!(!g.admit_merge_write(None, large, write, false, exempt));
 
-        // `_forcemerge` is never stopped by either rule, so it needs no
-        // exemption; its write runs on `forced` alone.
+        // `_forcemerge` needs no exemption: the streak rules do not apply to
+        // it. Since #2917 its write is checked against the hard line, and
+        // with RSS already at the watermark it is refused.
         assert!(!g.merge_write_exempt(true, small));
-        assert!(g.admit_merge_write(None, small, write, true, false));
+        assert!(!g.admit_merge_write(None, small, write, true, false));
 
         // A completed batch resets the streak: no exemption again.
         g.note_merge_completed(small);
@@ -4832,5 +5993,290 @@ mod tests {
         assert!(g.check_ingest_admission().is_err());
         g.refresh(0, raised * 98 / 100, 0);
         assert!(g.check_ingest_admission().is_err());
+    }
+
+    // ── #2427: flush build reservation ────────────────────────────────────
+
+    const MB: u64 = 1 << 20;
+
+    #[test]
+    fn lone_flush_build_is_admitted_even_past_the_watermark() {
+        let g = ResourceGovernor::with_analyze_headroom_for_test(64 * MB);
+        let r = g
+            .try_reserve_flush_build(1024 * MB)
+            .expect("lone build admitted");
+        assert_eq!(r.bytes(), 1024 * MB);
+        assert_eq!(g.flush_build_reserved(), (1024 * MB, 1));
+        drop(r);
+        assert_eq!(g.flush_build_reserved(), (0, 0));
+        assert_eq!(g.analyze_reserved_for_test(), 0);
+    }
+
+    #[test]
+    fn second_flush_build_waits_when_it_does_not_fit() {
+        let g = ResourceGovernor::with_analyze_headroom_for_test(1024 * MB);
+        let first = g.try_reserve_flush_build(800 * MB).expect("first build");
+        assert!(
+            g.try_reserve_flush_build(400 * MB).is_none(),
+            "800 + 400 MB over 1 GB of headroom must wait"
+        );
+        let small = g
+            .try_reserve_flush_build(64 * MB)
+            .expect("a build that fits is admitted");
+        drop(small);
+        drop(first);
+        let second = g
+            .try_reserve_flush_build(400 * MB)
+            .expect("fits once the first is done");
+        assert_eq!(g.flush_build_reserved(), (400 * MB, 1));
+        drop(second);
+    }
+
+    #[test]
+    fn flush_build_reservation_counts_against_ingest_admission() {
+        let g = ResourceGovernor::with_analyze_headroom_for_test(1024 * MB);
+        let build = g.try_reserve_flush_build(900 * MB).expect("build");
+        assert_eq!(g.analyze_reserved_for_test(), 900 * MB);
+        assert!(
+            g.reserve_analyze(300 * MB).is_err(),
+            "ingest must see the flush working set before it is allocated"
+        );
+        drop(build);
+        assert_eq!(g.analyze_reserved_for_test(), 0);
+        let analyze = g.reserve_analyze(300 * MB).expect("fits after the build");
+        drop(analyze);
+    }
+
+    #[test]
+    fn unlimited_watermark_tracks_builds_without_charging_admission() {
+        let g = ResourceGovernor::with_analyze_headroom_for_test(MB);
+        g.memory_watermark_bytes.store(0, Ordering::Relaxed);
+        let a = g.try_reserve_flush_build(500 * MB).expect("a");
+        let b = g
+            .try_reserve_flush_build(500 * MB)
+            .expect("no watermark, no wait");
+        assert_eq!(g.flush_build_reserved(), (1000 * MB, 2));
+        assert_eq!(g.analyze_reserved_for_test(), 0);
+        drop((a, b));
+        assert_eq!(g.flush_build_reserved(), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn waiting_flush_build_is_woken_by_the_release() {
+        let g = ResourceGovernor::with_analyze_headroom_for_test(1024 * MB);
+        let first = g.try_reserve_flush_build(800 * MB).expect("first build");
+        let waiter = {
+            let g = Arc::clone(&g);
+            tokio::spawn(async move { g.reserve_flush_build(400 * MB).await })
+        };
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(!waiter.is_finished(), "second build must wait for headroom");
+        drop(first);
+        let second = tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("woken after the release")
+            .expect("task");
+        assert_eq!(second.bytes(), 400 * MB);
+        assert_eq!(g.flush_build_reserved(), (400 * MB, 1));
+    }
+
+    /// #2427: the reservation covers at least the vector bytes ingest writes
+    /// into the source (`document_limit::semantic_vector_bytes`, which
+    /// follows `apply_semantic_embeddings_batch`), for one passage, for many
+    /// passages, and for multibyte text, and it grows with the text.
+    #[test]
+    fn semantic_embed_reservation_covers_the_persisted_vectors() {
+        let texts = [
+            "short".to_string(),
+            "word ".repeat(100),
+            "fn main() { let x = compute(42); }\n".repeat(400),
+            "語".repeat(5000),
+        ];
+        for dims in [64usize, 384, 1024] {
+            let mut last = 0;
+            for text in &texts {
+                let passages = xerj_ai::semantic_lexical::semantic_passage_offsets(text);
+                let persisted = xerj_common::document_limit::semantic_vector_bytes(
+                    "body",
+                    "body_vector",
+                    dims,
+                    &passages,
+                ) as u64;
+                let reserve = semantic_embed_reserve_bytes(text.len() as u64, dims as u64);
+                assert!(
+                    reserve >= persisted + text.len() as u64,
+                    "dims={dims} len={}: reserve {reserve} < persisted {persisted} + text",
+                    text.len()
+                );
+                assert!(
+                    semantic_embed_passages(text.len() as u64) >= passages.len() as u64,
+                    "passage bound below the chunker for len {}",
+                    text.len()
+                );
+                if text.len() > 1000 {
+                    assert!(reserve > last, "reservation must grow with the text");
+                }
+                last = reserve;
+            }
+        }
+        assert_eq!(semantic_embed_reserve_bytes(1 << 20, 0), 0);
+    }
+
+    /// #2427: the room window keeps the peak for one to two buckets, then
+    /// forgets it.
+    #[test]
+    fn hydration_room_window_holds_the_recent_peak() {
+        let t0 = Instant::now();
+        let mut w = HydrationRoomWindow::default();
+        assert_eq!(w.observe(100, t0), 100);
+        assert_eq!(w.observe(40, t0 + Duration::from_secs(1)), 100);
+        // Next bucket: the previous bucket's peak still counts.
+        assert_eq!(w.observe(30, t0 + HYDRATION_ROOM_BUCKET), 100);
+        // One more bucket: only the last bucket's 30 remains.
+        assert_eq!(w.observe(20, t0 + HYDRATION_ROOM_BUCKET * 2), 30);
+        // A gap of two buckets clears both.
+        assert_eq!(w.observe(10, t0 + HYDRATION_ROOM_BUCKET * 5), 10);
+    }
+
+    /// #2427: the hydration cache gets `watermark - peak(RSS - cache)`,
+    /// floored at `limit / 16`; no watermark removes the target.
+    #[test]
+    fn hydration_cache_target_follows_room_under_the_watermark() {
+        let mut cfg = Config::default();
+        cfg.limits.max_total_memtable_mb = 0;
+        cfg.limits.max_segment_hydration_cache_mb = 1024;
+        let g = build(&cfg);
+        let budget = g.segment_hydration_budget();
+        let limit = budget.limit();
+        assert!(limit > 0, "the config sizes a hydration cache");
+        let t0 = Instant::now();
+        let watermark = 3000 * MB;
+
+        use crate::segment_cache_budget::SegmentCacheCategory;
+
+        // Plenty of room: the target is the room, capped by the limit.
+        g.resize_hydration_cache(MB, watermark, t0);
+        assert_eq!(budget.ceiling(), limit.min(watermark - MB));
+
+        // 2,800 MB outside the cache leaves 200 MB (or the floor, if larger).
+        let floor = limit / HYDRATION_ROOM_FLOOR_DIVISOR;
+        assert!(
+            floor < 250 * MB,
+            "the default limit keeps the floor under 250 MB"
+        );
+        g.resize_hydration_cache(2800 * MB, watermark, t0);
+        assert_eq!(budget.ceiling(), (200 * MB).max(floor).min(limit));
+        let charge = budget.try_charge(SegmentCacheCategory::DocValues, 150 * MB);
+        assert!(charge.is_some(), "a charge inside the room fits");
+        assert!(
+            budget
+                .try_charge(SegmentCacheCategory::DocValues, 100 * MB)
+                .is_none(),
+            "a charge past the room is refused"
+        );
+        drop(charge);
+
+        // Past the watermark: the floor still lets hot segments cache.
+        g.resize_hydration_cache(watermark + 500 * MB, watermark, t0);
+        assert_eq!(budget.ceiling(), limit / HYDRATION_ROOM_FLOOR_DIVISOR);
+
+        // The peak holds inside the window even when RSS drops...
+        g.resize_hydration_cache(MB, watermark, t0 + Duration::from_secs(1));
+        assert_eq!(budget.ceiling(), limit / HYDRATION_ROOM_FLOOR_DIVISOR);
+        // ...and is forgotten after it.
+        g.resize_hydration_cache(MB, watermark, t0 + HYDRATION_ROOM_BUCKET * 3);
+        assert_eq!(budget.ceiling(), limit.min(watermark - MB));
+
+        // No watermark (breaker off): no target.
+        g.resize_hydration_cache(watermark * 2, 0, t0 + HYDRATION_ROOM_BUCKET * 4);
+        assert_eq!(budget.ceiling(), limit);
+    }
+
+    /// A standalone governor `headroom` below its watermark and `limit_room`
+    /// below its process limit, measured from the live RSS (#2427).
+    fn semantic_embed_governor(headroom: u64, limit_room: u64) -> ResourceGovernor {
+        let mut cfg = Config::default();
+        cfg.limits.max_total_memtable_mb = 0;
+        let mut g = build(&cfg);
+        let live = g.observed_process_memory();
+        g.memory_limit_bytes = live.saturating_add(limit_room);
+        g.memory_watermark_bytes
+            .store(live.saturating_add(headroom), Ordering::Relaxed);
+        g.rss_bytes.store(live, Ordering::Relaxed);
+        g
+    }
+
+    /// #2427: semantic groups share the analyze pool. A second group that
+    /// would cross the watermark next to a held one waits (`None`), a
+    /// group alone is admitted under the process limit even past the
+    /// watermark, nothing is admitted past the limit, a latched breaker
+    /// refuses with 429, and dropping a reservation returns its bytes.
+    #[test]
+    fn semantic_embed_reservation_is_admitted_against_the_analyze_pool() {
+        let g = semantic_embed_governor(1024 * MB, 4096 * MB);
+
+        let first = g
+            .try_reserve_semantic_embed(600 * MB)
+            .unwrap()
+            .expect("fits under the watermark");
+        assert_eq!(g.analyze_reserved_for_test(), 600 * MB);
+        assert!(
+            g.try_reserve_semantic_embed(600 * MB).unwrap().is_none(),
+            "a second group past the watermark must wait"
+        );
+        // Ingest admission sees the held group before its vectors exist.
+        assert!(g.reserve_analyze(600 * MB).is_err());
+        drop(first);
+        assert_eq!(g.analyze_reserved_for_test(), 0);
+
+        // Alone: larger than the watermark room, under the process limit.
+        let lone = g
+            .try_reserve_semantic_embed(2048 * MB)
+            .unwrap()
+            .expect("a lone group under the limit makes progress");
+        assert_eq!(g.analyze_reserved_for_test(), 2048 * MB);
+        drop(lone);
+        assert!(
+            g.try_reserve_semantic_embed(8192 * MB).unwrap().is_none(),
+            "never admitted past the process limit"
+        );
+        assert_eq!(g.analyze_reserved_for_test(), 0);
+
+        g.memory_tripped.store(true, Ordering::Relaxed);
+        let refused = g.try_reserve_semantic_embed(MB).unwrap_err();
+        assert_eq!(refused.http_status(), 429, "{refused}");
+        assert_eq!(g.analyze_reserved_for_test(), 0);
+    }
+
+    /// #2427: a waiting group starts once the group ahead of it releases,
+    /// and answers 429 when the wait runs out.
+    #[tokio::test(start_paused = true)]
+    async fn semantic_embed_reservation_waits_then_refuses() {
+        let g = Arc::new(semantic_embed_governor(1024 * MB, 1536 * MB));
+        let first = g.try_reserve_semantic_embed(700 * MB).unwrap().unwrap();
+        let waiter = {
+            let g = Arc::clone(&g);
+            tokio::spawn(async move {
+                g.reserve_semantic_embed(700 * MB, Duration::from_secs(5))
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!waiter.is_finished(), "must wait while the first is held");
+        drop(first);
+        let second = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("admitted after the release")
+            .expect("task")
+            .expect("reserved");
+        assert_eq!(g.analyze_reserved_for_test(), 700 * MB);
+
+        let refused = g
+            .reserve_semantic_embed(700 * MB, Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.http_status(), 429, "{refused}");
+        drop(second);
+        assert_eq!(g.analyze_reserved_for_test(), 0);
     }
 }

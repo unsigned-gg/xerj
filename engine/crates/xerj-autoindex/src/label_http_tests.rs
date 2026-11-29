@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -46,7 +46,7 @@ struct NodeState {
 
 impl LabelNode {
     fn start() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = crate::test_loopback::bind();
         listener.set_nonblocking(true).unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let state = Arc::new(Mutex::new(NodeState::default()));
@@ -128,7 +128,9 @@ fn serve(mut stream: TcpStream, state: &Mutex<NodeState>) {
     let method = parts.next().unwrap_or("").to_owned();
     let path = parts.next().unwrap_or("").to_owned();
 
-    let (status, response) = if method == "POST" && path == "/_decide" {
+    let (status, response) = if method == "GET" && path == "/" {
+        (200, crate::test_loopback::xerj_root())
+    } else if method == "POST" && path == "/_decide" {
         if state.lock().unwrap().fail_decide {
             (
                 500,
@@ -167,7 +169,7 @@ fn serve(mut stream: TcpStream, state: &Mutex<NodeState>) {
             }}),
         )
     } else {
-        // Ping, index/mapping PUTs, anything else a generated run needs to be
+        // Index/mapping PUTs and anything else a generated run needs to be
         // told "yes" about.
         (200, json!({"acknowledged": true}))
     };
@@ -392,6 +394,7 @@ fn cfg(root: &Path, state_dir: &Path, url: &str, label: &Path) -> IndexCfg {
         root: root.to_owned(),
         endpoint_url: None,
         stub_globs: Vec::new(),
+        default_stubs: true,
         url: url.to_owned(),
         api_key: None,
         api_key_file: None,
@@ -433,6 +436,7 @@ fn cfg(root: &Path, state_dir: &Path, url: &str, label: &Path) -> IndexCfg {
         debounce: std::time::Duration::from_millis(0),
         label: Some(label.to_owned()),
         exclude_rels: Vec::new(),
+        exclude: Vec::new(),
         skip_corpus_data: false,
     }
 }

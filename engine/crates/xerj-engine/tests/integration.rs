@@ -5774,6 +5774,53 @@ async fn test_knn_size_windows_into_k() {
     assert_eq!(res0.total.value, 4, "size=0 still reports the pool total");
 }
 
+/// #2431: on rc.97 one search spent 115 s in `mem_admit`, the per-document
+/// walk of the unflushed memtable, which never looked at the request
+/// deadline. A memtable-only index has no segment loop to stop it, so an
+/// already-expired request used to scan every buffered document and answer
+/// `timed_out: false`. The walk now checks the deadline like the segment loop.
+#[tokio::test]
+async fn test_memtable_scan_stops_at_the_search_deadline() {
+    let dir = TempDir::new().unwrap();
+    let engine = make_engine(&dir);
+    engine
+        .create_index("mem-deadline", Schema::empty())
+        .unwrap();
+    let idx = engine.get_index("mem-deadline").unwrap();
+    for n in 0..1500u64 {
+        idx.index_document(Some(format!("d{n}")), json!({"a": n % 7, "b": n}))
+            .await
+            .unwrap();
+    }
+    // A two-key sort is outside the bounded memtable sort path, so the
+    // memtable is offered to the per-document scan (no flush: no segments).
+    let body = json!({
+        "query": {"match_all": {}},
+        "sort": [{"a": "asc"}, {"b": "asc"}],
+        "size": 10
+    });
+
+    // Expired first, so no cached whole answer can stand in for the scan.
+    let mut expired = parse_request(&body).unwrap();
+    expired.timeout_ms = Some(0);
+    let partial = idx.search(&expired).await.unwrap();
+    assert!(
+        partial.timed_out,
+        "an expired deadline must stop the memtable scan and report timed_out"
+    );
+    let mut live = parse_request(&body).unwrap();
+    live.timeout_ms = Some(60_000);
+    let full = idx.search(&live).await.unwrap();
+    assert!(!full.timed_out, "a live deadline must not trip");
+    assert_eq!(full.total.value, 1500);
+    assert_eq!(full.hits.len(), 10);
+
+    // A timed-out answer is never cached: the next live request is whole.
+    let again = idx.search(&live).await.unwrap();
+    assert!(!again.timed_out);
+    assert_eq!(again.hits.len(), 10);
+}
+
 #[tokio::test]
 async fn test_public_vector_executor_signatures_remain_compatible() {
     let dir = TempDir::new().unwrap();
@@ -9903,4 +9950,52 @@ async fn nested_knn_postfilter_prefix_on_keyword_is_case_sensitive() {
          schemaless matcher folded case and wrongly kept: {:?}",
         knn.hits.iter().map(|h| &h.id).collect::<Vec<_>>()
     );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Issue #3174: ingest pipeline panics on a non-object document.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// `set` / `add_field` index into the document root with `doc[field] = ...`,
+/// and `serde_json` `IndexMut` panics on a non-object root. The release
+/// profile aborts on panic, so one malformed document killed the whole node
+/// instead of returning a 400. `process_through_pipeline` must refuse a
+/// non-object document before any stage runs, while object documents keep
+/// flowing through the pipeline unchanged.
+#[tokio::test]
+async fn pipeline_refuses_non_object_document() {
+    let dir = TempDir::new().unwrap();
+    let engine = make_engine(&dir);
+    assert!(
+        engine
+            .put_pipeline(
+                "set-pipe",
+                json!({ "stages": [{ "type": "set", "config": { "field": "tagged", "value": true } }] }),
+            )
+            .expect("put_pipeline")
+            .is_none(),
+        "pipeline stores"
+    );
+
+    for bad in [
+        json!([1, 2, 3]),
+        json!("just a string"),
+        json!(42),
+        json!(null),
+    ] {
+        let err = engine
+            .process_through_pipeline("set-pipe", vec![bad])
+            .expect_err("a non-object document must be refused, not run through the pipeline");
+        assert!(
+            err.to_string().contains("JSON object"),
+            "the refusal must name the required shape: {err}"
+        );
+    }
+
+    let results = engine
+        .process_through_pipeline("set-pipe", vec![json!({ "f": "v" })])
+        .expect("object documents still run through the pipeline");
+    assert_eq!(results.len(), 1, "one document in, one out");
+    assert_eq!(results[0].1["tagged"], true, "the set stage still applies");
+    assert_eq!(results[0].1["f"], "v");
 }

@@ -55,7 +55,7 @@ PAGES: dict[str, dict[str, str]] = {
         # The canonical description (seo_head.ORG_DESCRIPTION). seo_lint gates
         # duplicate descriptions, so /product, /for-agents and
         # /answers/what-is-xerj carry the same clause behind a short lead-in.
-        description="A new way for AI to search for data: one local Rust binary that indexes your code, docs, specs and logs, plus Corpus Hub packs, and returns cited answers.",
+        description="The search engine for AI agents, with a neurosymbolic model inside: millisecond search on your own CPU, local, MCP-ready, and answers with the evidence.",
     ),
     # `404.html` is what makes Cloudflare Pages return a real HTTP 404.  With
     # no top-level 404.html the project is treated as a single-page app and
@@ -81,12 +81,22 @@ PAGES: dict[str, dict[str, str]] = {
         # 4.6, 1 click). Every clause is on the page body: autoindex of a
         # folder, keyword/semantic/vector/hybrid search, the /_memory store,
         # "No SDK, no signup" in the lead.
-        title="XERJ for AI agents: one local binary for search and memory",
-        description="A new way for AI to search for data: one local binary that indexes any folder, searches by keyword or meaning and keeps agent memory. No signup, no SDK.",
+        title="XERJ for AI agents: search any folder, keep agent memory",
+        description="XERJ gives AI agents local folder search and memory in one binary. Keyword search is the default; neural embeddings are optional. No signup or SDK needed.",
     ),
     "playground.html": dict(
         label="Playground", kind="software",
         description="Live XERJ dashboards running on seeded data — click filters, drill down, read real queries. Leave a work email to unlock the interactive playground.",
+    ),
+    "xerj-query-1.html": dict(
+        label="XERJ Query-1", kind="webpage",
+        title="XERJ Query-1: prompts to verifiable search programs",
+        description="XERJ Query-1 compiles a plain question into a program the engine runs over your facts and shows step by step. Six capabilities, real examples, compared with RAG.",
+    ),
+    "donate.html": dict(
+        label="Donate", kind="webpage",
+        title="Donate to XERJ: fund GPU hours for the XERJ Query-1 model",
+        description="Donations buy rented GPU hours to train the XERJ Query-1 model. USDT (TRC20) wallet, what the money funds, what it bought so far, and how to help without money.",
     ),
     "playground/index.html": dict(
         label="Dashboards", kind="webpage",
@@ -99,8 +109,8 @@ PAGES: dict[str, dict[str, str]] = {
     ),
     "benchmarks/elasticsearch.html": dict(
         label="ES scorecard", kind="software",
-        title="XERJ vs Elasticsearch — reproducible benchmarks",
-        description="XERJ v1.0.0-rc.6 against Elasticsearch 8.13.4 across 88 measured cells — 55 win, 26 tie, 4 lose, 3 n/a — plus the four commands that reproduce every one.",
+        title="XERJ vs Elasticsearch benchmarks: 88 cells, reproducible",
+        description="XERJ v1.0.0-rc.6 against Elasticsearch 8.13.4 in 88 measured cells: 55 win, 26 tie, 4 lose, 3 n/a. Four commands reproduce every one of them.",
     ),
     # ── blog ────────────────────────────────────────────────────────────────
     # Every post's og_image is its cover from the field-log series
@@ -164,9 +174,9 @@ PAGES: dict[str, dict[str, str]] = {
     # as rc.79 + rc.80 + v1.1.0 and measured as one suite; the post says so.
     "blog/the-rc80-gates.html": dict(
         label="The rc.80 gates", kind="article",
-        title="The rc.80 gates: three passed outright, three failed, one split",
-        description="Ten features, eight measured gates: /_ask macro-F1 0.9975, xerj_map 20/30 to 0/30, calibration ECE 0.0088 pass; the judge, the flywheel and the decide head fail their bars, numbers published.",
-        published="2026-09-30", updated="2026-09-30",
+        title="The rc.80 gates: three passed, three failed, one split",
+        description="Eight measured gates for rc.80. /_ask macro-F1 0.9975, xerj_map 20/30 to 0/30 and ECE 0.0088 pass. The judge, flywheel and decide head fail, numbers shown.",
+        published="2026-09-30", updated="2026-10-28",
         og_image="og/blog-the-rc80-gates.png",
         og_image_alt="Cover: “The rc.80 gates” in display type beside the post’s square-matrix art, labelled with its figures. The art: ten gates built from squares in two rows: three yellow with check marks, three ink with crosses, one half yellow and three faint",
     ),
@@ -177,11 +187,11 @@ PAGES: dict[str, dict[str, str]] = {
     # registry itself on the corpus-hub branch (4 manifests + 1 recipe).
     "blog/the-corpus-hub.html": dict(
         label="The Corpus Hub", kind="article",
-        title="The Corpus Hub: pinned, licenced, signed, contributed by PR",
-        description="A public registry of corpora for AI agents: reference code pinned to SHAs, record packs ed25519-signed, every source licence-reviewed by a human. The measured use case (2.7× fewer output tokens), the tie we published anyway, and how to contribute yours by PR.",
+        title="XERJ Corpus Hub: signed, pinned corpora for AI agents",
+        description="The XERJ Corpus Hub is a public registry of corpora for AI agents: sources pinned to commit SHAs, licences recorded, record packs ed25519-signed.",
         published="2026-10-01",
         # 2026-10-20: one in-body link to asking a pinned repo without cloning.
-        updated="2026-10-20",
+        updated="2026-10-28",
         og_image="og/blog-the-corpus-hub.png",
         og_image_alt="Cover: “The Corpus Hub” in display type beside the post’s square-matrix art, labelled with its figures. The art: a 10 by 10 wall of square-matrix pack tiles in shades of ink, the first four solid yellow and the fifth framed",
     ),
@@ -233,6 +243,36 @@ PAGES: dict[str, dict[str, str]] = {
     # Tag census: 97 v1.0.0-rc.* tags through rc.98 (rc.79 never tagged),
     # so rc.99 is the 98th tagged release. The post says "just over 100
     # days since rc.1" and does not print a day count taken from the tag date.
+    # Milestone post, 2026-10-29. Every figure fact-checked live on 2026-10-29:
+    # 17,486 stars (gh api repos/xerj-org/xerj, 08:56 CDT); 12,434 stars on Oct 15-26
+    # CDT and 12,582 in the best 12 x 24 h window; 5,000th star 2026-10-15, 17,000th
+    # 2026-10-27 (stargazers API, scripts/seo/blog_covers/data/xerj-stargazers.json).
+    # Owner asked to lead with the contributors on PR #2649. Title says
+    # "contributors", not "developers": the list includes xerj-team, cursoragent
+    # and one agent email. Outside PRs: 342 merged from 96 authors with
+    # authorAssociation CONTRIBUTOR or NONE (GraphQL, 08:53 CDT), 75 of them CLA
+    # sign-ons; field reports 44 from 39 authors. 100 contributors = GitHub
+    # contributors?anon=1 (103 entries) minus xerj-org, noreply@xerj.org and
+    # dependabot; #1 Rust repo of the day and week = Trendshift badges for repo
+    # 116361 (GitHub Trending Rust #1 first on 2026-10-15); 7,226 = hub.xerj.org
+    # /contributors/. Owner's "almost 10k" hub figure was not used (live: 7,226).
+    # XERJ Query-1 launch post, 2026-11-05 (rc.101). published/updated pinned.
+    "blog/xerj-query-ai-model.html": dict(
+        label="XERJ Query-1", kind="article",
+        title="XERJ Query-1: a neurosymbolic model that compiles prompts to verifiable search queries",
+        description="XERJ Query-1 turns a question into a small program the engine runs on your facts. Measured on 160 questions, with retrieval benchmarks and a dated correction.",
+        published="2026-11-05", updated="2026-11-06",
+        og_image="og/blog-xerj-query-ai-model.png",
+        og_image_alt="Cover: “XERJ Query-1” beside three grids of 160 squares from our 160-question test: XERJ Query-1, given each question’s own records, 1 wrong and 35 declined; RAG with BM25 top-10 on Opus 5.5, 9 wrong; Opus 5.5 reading the whole store, 6 wrong. Filled squares are right answers, blue squares wrong answers, rings declined",
+    ),
+    "blog/100-contributors.html": dict(
+        label="Milestone", kind="article",
+        title="100 contributors behind 12,000 stars in 12 days",
+        description="Meet the 100 contributors behind XERJ, which gained over 12,000 GitHub stars in 12 days. What they built, what you get now, and what comes next.",
+        published="2026-10-29", updated="2026-10-29",
+        og_image="og/blog-100-contributors.png",
+        og_image_alt="Cover: 100 in huge display type above the word contributors, then 12,000 stars in 12 days on a yellow highlight and 17,486 GitHub stars today; beside it a yellow area chart of the running star count from July to October 2026 that climbs steeply from 5,000 stars on Oct 15 to 17,000 stars on Oct 27; on the right a 10 by 10 grid of the 100 contributors' GitHub avatars",
+    ),
     # Performance post, 2026-10-26: a standalone post (not a release post).
     # Owner asked for positive, improvement-first framing. Numbers are measured
     # (gate Run 6 vs rc.99 on the 1 GB corpus, and each fix's PR); the post
@@ -255,17 +295,17 @@ PAGES: dict[str, dict[str, str]] = {
     ),
     "blog/corpus-hub-v2.html": dict(
         label="Corpus Hub v2", kind="article",
-        title="Corpus Hub v2: ask a question, get the one pack that answers",
-        description="Hub v2 routes a plain question to one signed corpus, pulls only that pack (lz4: 4.4 MB) and answers locally: 1.7 to 2.3 s cold, under 60 ms warm.",
-        published="2026-10-19", updated="2026-10-20",
+        title="XERJ Corpus Hub v2: ask a question, get a local answer",
+        description="Corpus Hub v2 routes a plain question to one signed corpus, pulls only that pack (lz4: 4.4 MB) and answers locally: 1.7 to 2.3 s cold, under 60 ms warm.",
+        published="2026-10-19", updated="2026-10-28",
         og_image="og/blog-corpus-hub-v2.png",
         og_image_alt="Cover: “Corpus Hub v2” in display type beside the post’s square-matrix art, labelled with its figures. The art: a faint wall of 251 small tiles above 14 larger square-matrix tiles; a yellow route runs from the top into one yellow tile and down to a framed node",
     ),
     "blog/index.html": dict(
         label="Blog", kind="collection",
         title="XERJ.ai — Blog: the engineering log",
-        description="Faster autoindex and leaner indexes: the performance post, with each improvement explained. Also the rc.99 launch, Corpus Hub v2 and the exploit hub.",
-        updated="2026-10-26",
+        description="XERJ Query-1, a neurosymbolic model that compiles prompts to verifiable search queries. Also 100 contributors, faster autoindex, rc.99 and Corpus Hub v2.",
+        updated="2026-11-05",
     ),
     "demo/index.html": dict(
         label="Real-data demo", kind="software",
@@ -316,7 +356,8 @@ PAGES: dict[str, dict[str, str]] = {
     # All six shared one title and one description before this pass.
     "use-cases.html": dict(
         label="Use cases", kind="collection",
-        description="Seven enterprise retrieval workloads on one binary — no Logstash, no Beats, no separate vector database — each with a reproducible ES 8.13 benchmark.",
+        title="XERJ use cases: AI security audits and search, measured",
+        description="Published XERJ use cases cover source-code audits, log analytics and AI search. Read the measured results, limitations and reproduction steps.",
     ),
     "use-cases/ai-search-retrieval.html": dict(
         label="AI search & retrieval", kind="webpage", updated="2026-10-24",
@@ -347,6 +388,16 @@ PAGES: dict[str, dict[str, str]] = {
         label="AI code-security audit", kind="webpage", updated="2026-10-24",
         title="XERJ.ai — Use case: AI code-security audit",
         description="Index a codebase as security facts, compile the rule into a queryable invariant, then read only the violators — ~26,000 tokens to audit WordPress core.",
+    ),
+    "integrations/cohere.html": dict(
+        label="Cohere integration", kind="webpage", updated="2026-11-05",
+        title="XERJ.ai — Cohere models on XERJ, on your own hardware",
+        description="Cohere Rerank, Embed and Command on top of XERJ: hybrid search, live database sources and checked answers on one CPU server, with data kept on-prem.",
+    ),
+    "use-cases/enterprise-on-prem-cohere.html": dict(
+        label="Enterprise on-prem AI with Cohere", kind="webpage", updated="2026-11-05",
+        title="XERJ.ai — Use case: on-prem AI search with Cohere",
+        description="Worked example on public data: regulations, claims manuals and a live claims table on one CPU server, answers with evidence, Cohere Rerank and Command on top.",
     ),
     "use-cases/second-brain.html": dict(
         label="Second brain", kind="webpage", updated="2026-10-24",
@@ -385,7 +436,8 @@ PAGES: dict[str, dict[str, str]] = {
     ),
     "case-studies/wordpress-security-audit.html": dict(
         label="WordPress security audit", kind="article",
-        description="An AI agent audited WordPress core — 1,492 files, roughly 619k lines — for about 26,000 tokens instead of 5,200,000, with per-phase costs measured.",
+        title="WordPress security audit with selective source retrieval",
+        description="A documented WordPress audit used XERJ to select source files for review. The report publishes token accounting, missed cases and its negative result.",
     ),
     "case-studies/xerj-self-audit.html": dict(
         label="XERJ audits its own Rust", kind="article",
@@ -456,7 +508,7 @@ PAGES: dict[str, dict[str, str]] = {
     ),
     "docs/analyzers.html": dict(
         label="Analyzers", kind="techarticle",
-        description="How XERJ turns raw text into a token stream: the four built-in analyzers, what each one is correct for, and how default_analyzer picks between them.",
+        description="How XERJ turns raw text into a token stream: the built-in analyzers, why the default does not stem, and how to turn on English stemming for better BM25 relevance.",
     ),
     "docs/aggregations.html": dict(
         label="Aggregations", kind="techarticle",
@@ -594,8 +646,8 @@ PAGES: dict[str, dict[str, str]] = {
     # ── generated article hubs ─────────────────────────────────────────────
     "answers/index.html": dict(
         label="Answers", kind="collection",
-        title="XERJ answers — direct technical guidance",
-        description="Direct answers about XERJ search, indexing and agent workflows, with evidence links and practical guidance for AI builders.",
+        title="XERJ answers: how AI agents search files, code and logs",
+        description="Short, direct answers on how AI agents search local files, code, logs and PDFs with XERJ. Each one has the commands to run and links to its evidence.",
     ),
     "compare/index.html": dict(
         label="Comparisons", kind="collection",

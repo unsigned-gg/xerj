@@ -55,7 +55,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::Value;
-use xerj_common::localauth::{discover_local_admin_key_for_url, url_is_loopback};
+use xerj_common::localauth::{discover_local_admin_key_for_url_with_origin, url_is_loopback};
 use xerj_common::xccode::XcHttp;
 
 use crate::flock::{held_by, FileLock, LockError};
@@ -115,12 +115,16 @@ impl HubNode {
             None => match std::env::var("XERJ_API_KEY").ok().filter(|k| !k.is_empty()) {
                 Some(k) => Some(k),
                 None if url_is_loopback(&base) => {
-                    discover_local_admin_key_for_url(&base).map(|(k, path)| {
+                    discover_local_admin_key_for_url_with_origin(&base).map(|found| {
                         eprintln!(
-                            "xerj hub: no --api-key/XERJ_API_KEY given; using the admin key at {}",
-                            path.display()
-                        );
-                        k
+                        "xerj hub: no --api-key/XERJ_API_KEY given; using the admin key at {} ({})",
+                        found.path.display(),
+                        found.provenance()
+                    );
+                        if let Some(warning) = found.foreign_warning("--api-key or XERJ_API_KEY") {
+                            eprintln!("xerj hub: warning: {warning}");
+                        }
+                        found.key
                     })
                 }
                 None => None,
@@ -1044,10 +1048,12 @@ fn pick_free_port(start: u16, tries: u16) -> Option<u16> {
     None
 }
 
-/// Spawn `launcher` with `args`, detached: own process group (own session on
-/// Windows), stdin closed, stdout and stderr appended to `log`. The child
-/// outlives this process and never receives its Ctrl-C. Shared with the
-/// background pull in `ask`.
+/// Spawn `launcher` with `args`, detached: its own session on Unix (`setsid`:
+/// no controlling terminal, its own process group), a detached process in its
+/// own group and, when allowed, out of the job on Windows. stdin is closed and
+/// stdout and stderr are appended to `log`. The child outlives this process
+/// and the terminal it ran in, and never receives its Ctrl-C (#3267). Shared
+/// with the background pull in `ask`.
 pub(crate) fn spawn_detached(
     launcher: &NodeLauncher,
     args: &[String],
@@ -1056,37 +1062,22 @@ pub(crate) fn spawn_detached(
     if let Some(parent) = log.parent() {
         fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
-    let out = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log)
-        .with_context(|| format!("open {}", log.display()))?;
-    let err = out.try_clone()?;
-    let mut cmd = launcher.command();
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(out))
-        .stderr(Stdio::from(err));
-    detach(&mut cmd);
-    cmd.spawn()
-        .with_context(|| format!("spawn {}", launcher.exe.display()))
+    let open_log = || fs::OpenOptions::new().create(true).append(true).open(log);
+    xerj_common::localnode::spawn_detached_with(|| {
+        let out = open_log()?;
+        let err = out.try_clone()?;
+        let mut cmd = launcher.command();
+        cmd.args(args)
+            // The node records this role, so a user's client looking for "the
+            // local node" never picks the hub's private pack node (#3267).
+            .env(xerj_common::localnode::NODE_ROLE_ENV, "hub")
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(out))
+            .stderr(Stdio::from(err));
+        Ok(cmd)
+    })
+    .with_context(|| format!("spawn {} (log {})", launcher.exe.display(), log.display()))
 }
-
-#[cfg(unix)]
-fn detach(cmd: &mut Command) {
-    use std::os::unix::process::CommandExt;
-    cmd.process_group(0);
-}
-
-#[cfg(windows)]
-fn detach(cmd: &mut Command) {
-    use std::os::windows::process::CommandExt;
-    // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
-    cmd.creation_flags(0x0000_0008 | 0x0000_0200);
-}
-
-#[cfg(not(any(unix, windows)))]
-fn detach(_cmd: &mut Command) {}
 
 /// Serialises starting the node: an exclusive OS lock on `<hub>/node.lock`, held
 /// from "nothing is recorded" to "the node is recorded and answering". It belongs
@@ -1709,6 +1700,36 @@ mod tests {
     use std::sync::Mutex;
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
+    /// #3267: the hub's node (and background pulls) start in their own
+    /// session, not only their own process group, so closing the terminal
+    /// that ran `xerj ask` does not SIGHUP them; stdin is closed and the role
+    /// is recorded.
+    #[cfg(unix)]
+    #[test]
+    fn spawn_detached_starts_a_new_session_with_the_hub_role() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("logs").join("node.log");
+        let launcher = NodeLauncher {
+            exe: PathBuf::from("/bin/sh"),
+            pre_args: vec![
+                "-c".into(),
+                "ps -o sid= -p $$; ps -o pgid= -p $$; echo \"$XERJ_NODE_ROLE\"; \
+                 if read -r line; then echo stdin-open; else echo stdin-closed; fi"
+                    .into(),
+            ],
+        };
+        let mut child = spawn_detached(&launcher, &[], &log).unwrap();
+        let pid = child.id().to_string();
+        child.wait().unwrap();
+        let text = fs::read_to_string(&log).unwrap();
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        assert_eq!(
+            lines,
+            vec![pid.as_str(), pid.as_str(), "hub", "stdin-closed"],
+            "{text}"
+        );
+    }
+
     #[test]
     fn url_resolution_prefers_flag_then_env_then_default() {
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1755,7 +1776,8 @@ mod tests {
     fn fake_server(
         handler: impl Fn(&str) -> (&'static str, String) + Send + Sync + 'static,
     ) -> u16 {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener =
+            xerj_common::loopback_test::expect_loopback(TcpListener::bind("127.0.0.1:0"));
         let port = listener.local_addr().unwrap().port();
         let handler = std::sync::Arc::new(handler);
         std::thread::spawn(move || {
@@ -1808,8 +1830,7 @@ mod tests {
 
     /// A loopback port with nothing on it.
     fn silent_port() -> u16 {
-        TcpListener::bind("127.0.0.1:0")
-            .unwrap()
+        xerj_common::loopback_test::expect_loopback(TcpListener::bind("127.0.0.1:0"))
             .local_addr()
             .unwrap()
             .port()
@@ -1901,7 +1922,7 @@ mod tests {
 
     #[test]
     fn free_port_search_skips_a_busy_triple() {
-        let held = TcpListener::bind("127.0.0.1:0").unwrap();
+        let held = xerj_common::loopback_test::expect_loopback(TcpListener::bind("127.0.0.1:0"));
         let busy = held.local_addr().unwrap().port();
         let found = pick_free_port(busy, 50).expect("some free triple above");
         // Candidates step by three from the start, so a busy start is passed over.

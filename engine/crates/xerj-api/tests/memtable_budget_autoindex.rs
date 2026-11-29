@@ -47,6 +47,7 @@ fn index_cfg(root: &Path, state_dir: &Path, url: &str) -> IndexCfg {
         root: root.to_owned(),
         endpoint_url: None,
         stub_globs: Vec::new(),
+        default_stubs: true,
         url: url.to_owned(),
         api_key: None,
         api_key_file: None,
@@ -88,6 +89,7 @@ fn index_cfg(root: &Path, state_dir: &Path, url: &str) -> IndexCfg {
         label: None,
         debounce: Duration::from_millis(0),
         exclude_rels: Vec::new(),
+        exclude: Vec::new(),
         skip_corpus_data: false,
     }
 }
@@ -143,7 +145,9 @@ fn autoindex_completes_when_the_memtable_budget_fills_and_search_stays_fast() {
 
 async fn autoindex_budget_run() {
     let (app, engine, _dir) = boot();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = xerj_common::loopback_test::expect_loopback(
+        tokio::net::TcpListener::bind("127.0.0.1:0").await,
+    );
     let addr = listener.local_addr().unwrap();
     let served = app.clone();
     tokio::spawn(async move {

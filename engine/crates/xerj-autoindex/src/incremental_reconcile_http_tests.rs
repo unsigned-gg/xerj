@@ -8,7 +8,7 @@ use super::*;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -25,6 +25,12 @@ struct HttpState {
     search_bodies: Vec<Value>,
     data_bulk_requests: usize,
     fail_next_data_bulk: bool,
+    /// #2807: refuse the first `index` action of the next data bulk as over
+    /// the per-document byte limit, echoing its `_id` as the server does.
+    refuse_next_data_item_as_too_large: bool,
+    /// #2807: refuse any record longer than this many bytes, as the server
+    /// refuses a record that the vectors it adds push over its limit.
+    refuse_documents_over: Option<usize>,
     /// Apply the first half of the next data bulk's items and *then* report
     /// `errors: true`. This is the dangerous backend shape the legacy
     /// replacement transaction was hardened against (visibility changed, but
@@ -35,6 +41,10 @@ struct HttpState {
     /// #1971: answer semantic `exists` read-backs with no matches while
     /// retaining the published records and catalog for refusal/resume checks.
     hide_semantic_matches: bool,
+    /// #2669: answer the finalize-verify record windows (an `ax_file` terms
+    /// aggregation with no `exists` filter) with no buckets, so the record
+    /// count reads as zero while the published records stay in place.
+    hide_record_counts: bool,
     stop: bool,
     embedding_identity_sha256: String,
     saw_dataset_mapping_update: bool,
@@ -131,7 +141,7 @@ struct HttpEndpoint {
 
 impl HttpEndpoint {
     fn start() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = crate::test_loopback::bind();
         listener.set_nonblocking(true).unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let state = Arc::new(Mutex::new(HttpState {
@@ -274,7 +284,9 @@ fn handle_http(mut stream: TcpStream, state: &Arc<Mutex<HttpState>>) {
         .requests
         .push((method.to_owned(), path.to_owned()));
 
-    let (status, response) = if method == "GET" && path == "/v1/embedding/identity" {
+    let (status, response) = if method == "GET" && path == "/" {
+        (200, crate::test_loopback::xerj_root())
+    } else if method == "GET" && path == "/v1/embedding/identity" {
         let locked = state.lock().unwrap();
         if locked.fail_embedding_identity {
             (
@@ -587,6 +599,59 @@ fn bulk_http(body: &[u8], state: &Arc<Mutex<HttpState>>) -> (u16, Value) {
         let numbered = locked.fail_data_bulk_number == Some(locked.data_bulk_requests);
         if numbered {
             locked.fail_data_bulk_number = None;
+        }
+        if std::mem::take(&mut locked.refuse_next_data_item_as_too_large) {
+            let action: Value = serde_json::from_slice(lines[0]).unwrap();
+            let id = action["index"]["_id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            return (
+                200,
+                json!({
+                    "errors": true,
+                    "items": [{"index": {
+                        "_id": id,
+                        "status": 413,
+                        "error": {
+                            "type": "engine_exception",
+                            "reason": "document is 16590136 bytes, over the 8388608 byte limit for one indexed JSON document; it was not indexed. Split it into smaller documents",
+                            "status": 413
+                        }
+                    }}]
+                }),
+            );
+        }
+        if let Some(limit) = locked.refuse_documents_over {
+            // Pair each action with its source line; a `delete` has none.
+            let mut refused = None;
+            let mut rest = lines.iter();
+            while let Some(line) = rest.next() {
+                let action: Value = serde_json::from_slice(line).unwrap();
+                if action.get("delete").is_none()
+                    && rest.next().is_some_and(|source| source.len() > limit)
+                {
+                    refused = Some(action);
+                    break;
+                }
+            }
+            if let Some(action) = refused {
+                return (
+                    200,
+                    json!({
+                        "errors": true,
+                        "items": [{"index": {
+                            "_id": action["index"]["_id"],
+                            "status": 413,
+                            "error": {
+                                "type": "engine_exception",
+                                "reason": "document is 16590136 bytes, over the 8388608 byte limit for one indexed JSON document; it was not indexed. Split it into smaller documents",
+                                "status": 413
+                            }
+                        }}]
+                    }),
+                );
+            }
         }
         if std::mem::take(&mut locked.fail_next_data_bulk) || numbered {
             return (
@@ -1067,6 +1132,10 @@ fn search_http(path: &str, body: &[u8], state: &Arc<Mutex<HttpState>>) -> Value 
         .and_then(Value::as_object)
         .map(|aggs| {
             let mut body = serde_json::Map::new();
+            let semantic_window = query
+                .pointer("/query/bool/filter")
+                .and_then(Value::as_array)
+                .is_some_and(|filter| filter.iter().any(|clause| clause.get("exists").is_some()));
             for (name, spec) in aggs {
                 let Some(field) = spec
                     .get("terms")
@@ -1075,6 +1144,10 @@ fn search_http(path: &str, body: &[u8], state: &Arc<Mutex<HttpState>>) -> Value 
                 else {
                     continue;
                 };
+                if locked.hide_record_counts && field == "ax_file" && !semantic_window {
+                    body.insert(name.clone(), json!({"buckets": []}));
+                    continue;
+                }
                 let mut counts: std::collections::BTreeMap<&str, u64> =
                     std::collections::BTreeMap::new();
                 for (_, doc) in &matching {
@@ -1125,6 +1198,7 @@ fn cfg(root: &Path, state_dir: &Path, url: &str, semantic: bool) -> IndexCfg {
         root: root.to_owned(),
         endpoint_url: None,
         stub_globs: Vec::new(),
+        default_stubs: true,
         url: url.to_owned(),
         api_key: None,
         api_key_file: None,
@@ -1168,6 +1242,7 @@ fn cfg(root: &Path, state_dir: &Path, url: &str, semantic: bool) -> IndexCfg {
         label: None,
         debounce: std::time::Duration::from_millis(0),
         exclude_rels: Vec::new(),
+        exclude: Vec::new(),
         skip_corpus_data: false,
     }
 }
@@ -2340,6 +2415,53 @@ fn semantic_count_mismatch_reports_counts_and_datasets_and_resumes() {
 }
 
 #[test]
+fn record_count_mismatch_names_the_remove_that_rebuilds_the_folder() {
+    let _guard = HTTP_E2E_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let corpus = tempfile::tempdir().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
+    fs::write(
+        corpus.path().join("report.txt"),
+        "Quarterly report discusses durable subscription revenue and operating income.",
+    )
+    .unwrap();
+    let endpoint = HttpEndpoint::start();
+    endpoint.state.lock().unwrap().hide_record_counts = true;
+    let config = cfg(corpus.path(), state_dir.path(), &endpoint.url, false);
+
+    let error = run_index(config.clone()).expect_err("record read-back must refuse the run");
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("live record count disagrees with desired group"),
+        "{message}"
+    );
+    assert_eq!(journal_events(state_dir.path(), "sync_commit"), 0);
+    // The advice must name this folder exactly as the run identified it, and
+    // carry the non-default URL and the explicit state dir, or `remove`
+    // selects nothing and the next resume stops at the same check (#2669).
+    let root = corpus.path().canonicalize().unwrap();
+    let command = message
+        .split("To rebuild them, run `")
+        .nth(1)
+        .and_then(|rest| rest.split('`').next())
+        .unwrap_or_else(|| panic!("no repair command: {message}"));
+    assert!(
+        message.ends_with(&format!("`{command}`, then rerun this command")),
+        "{message}"
+    );
+    let argv = shell_words(command);
+    assert_eq!(argv[..3], ["xerj", "autoindex", "remove"]);
+    let remove = match cli::parse(argv[2..].to_vec()).expect("the repair command must parse") {
+        cli::Cmd::Remove(remove) => remove,
+        other => panic!("expected autoindex remove, got {other:?}"),
+    };
+    assert_eq!(remove.prefix, config.prefix);
+    assert_eq!(remove.root.as_deref(), Some(root.to_str().unwrap()));
+    assert_eq!(remove.url, endpoint.url);
+    assert_eq!(remove.state_dir.as_deref(), Some(state_dir.path()));
+    assert!(remove.yes);
+}
+
+#[test]
 fn pending_semantic_identity_drift_rejects_before_any_further_bulk() {
     let _guard = HTTP_E2E_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let _replay_guard = sync_executor::REPLAY_FAILPOINT_TEST_LOCK
@@ -3199,6 +3321,54 @@ fn a_file_shared_with_another_corpus_on_the_same_node_is_not_a_fatal_condition()
 /// a caller can actually observe: the documents that reach the endpoint carry
 /// their AST fields, and the run document and terminal line carry coverage
 /// counters that a wholly-junked corpus could not fake.
+/// #2439 on the generated route: a lockfile is published as one name card
+/// (title, size, path, content id) and none of its fields, while
+/// `--no-default-stubs` still indexes its content. Before the fix the plan
+/// said `stub` and durable preparation re-sniffed the blob as JSON, so the
+/// lockfile's packages reached the index either way.
+#[test]
+fn a_lockfile_is_published_as_a_name_card_unless_opted_out() {
+    let _guard = HTTP_E2E_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _replay_guard = sync_executor::REPLAY_FAILPOINT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let lock = r#"{"name":"web","lockfileVersion":3,"packages":{"node_modules/left-pad":{"version":"1.3.0","resolved":"https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz"}}}"#;
+    for default_stubs in [true, false] {
+        let corpus = tempfile::tempdir().unwrap();
+        let state_dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(corpus.path().join("web")).unwrap();
+        fs::write(corpus.path().join("web/package-lock.json"), lock).unwrap();
+        fs::write(
+            corpus.path().join("notes.md"),
+            "# Notes\n\nThe web folder holds a lockfile and nothing else.\n",
+        )
+        .unwrap();
+        let endpoint = HttpEndpoint::start();
+        let mut config = cfg(corpus.path(), state_dir.path(), &endpoint.url, false);
+        config.default_stubs = default_stubs;
+        run_index_report(config).unwrap();
+        let docs = endpoint.data_docs();
+        let lock_docs: Vec<&Value> = docs
+            .iter()
+            .filter(|doc| doc["ax_path"] == "web/package-lock.json")
+            .collect();
+        let flat = serde_json::to_string(&lock_docs).unwrap();
+        if default_stubs {
+            assert_eq!(lock_docs.len(), 1, "one name card: {docs:?}");
+            let card = lock_docs[0];
+            assert_eq!(card["title"], "package-lock.json", "{card}");
+            assert_eq!(card["bytes"], lock.len() as u64, "{card}");
+            assert!(card["ax_file"].as_str().is_some_and(|id| !id.is_empty()));
+            assert!(!flat.contains("left-pad"), "contents stay out: {flat}");
+        } else {
+            assert!(
+                flat.contains("left-pad"),
+                "opt-out indexes contents: {flat}"
+            );
+        }
+    }
+}
+
 #[test]
 fn code_files_index_with_ast_fields_and_the_run_reports_code_coverage() {
     let _guard = HTTP_E2E_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -5341,6 +5511,10 @@ fn the_generated_path_reports_indexing_as_indexing_not_as_a_stalled_scan() {
             // behind the finished `finalize-catalog` ticker — a line that only
             // climbed `since_progress_s`, i.e. looked exactly like a hang.
             "finalize-catalog-readback",
+            // #2929: the bulk, refresh and counts after the read-back are a
+            // phase of their own, so a slow one is not a 100% read-back
+            // reported as stalled.
+            "finalize-catalog-commit",
             "finalize-refresh",
             "finalize-verify"
         ],
@@ -5915,6 +6089,65 @@ impl Rng {
     fn below(&mut self, n: u64) -> u64 {
         self.next() % n
     }
+}
+
+#[test]
+fn a_watch_edit_can_join_an_existing_content_group() {
+    watch_edit_joins_existing_content(false);
+}
+
+#[test]
+fn joining_an_existing_content_group_resumes_after_a_publish_failure() {
+    watch_edit_joins_existing_content(true);
+}
+
+fn watch_edit_joins_existing_content(fail_publish: bool) {
+    let _guard = HTTP_E2E_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let corpus = tempfile::tempdir().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
+    let root = corpus.path().canonicalize().unwrap();
+    fs::write(root.join("a.csv"), "id,value\n1,alpha\n").unwrap();
+    fs::write(root.join("b.csv"), "id,value\n2,beta\n").unwrap();
+    let endpoint = HttpEndpoint::start();
+    let config = cfg(&root, state_dir.path(), &endpoint.url, false);
+    let mut carry = crate::watch::Carry::default();
+    crate::watch::one_pass(&config, &root, &mut carry, &crate::watch::ChangeSet::full())
+        .0
+        .unwrap();
+
+    fs::copy(root.join("b.csv"), root.join("a.csv")).unwrap();
+    endpoint.state.lock().unwrap().fail_next_data_bulk = fail_publish;
+    let burst = crate::watch::ChangeSet::from_paths(&[root.join("a.csv")]);
+    let (outcome, _) = crate::watch::one_pass(&config, &root, &mut carry, &burst);
+    if fail_publish {
+        assert!(
+            outcome.is_err(),
+            "the injected publish failure must be observed"
+        );
+        let mut restarted = crate::watch::Carry::default();
+        assert_eq!(
+            crate::watch::one_pass(
+                &config,
+                &root,
+                &mut restarted,
+                &crate::watch::ChangeSet::full(),
+            )
+            .0
+            .unwrap()
+            .0,
+            0
+        );
+    } else {
+        assert_eq!(outcome.unwrap().0, 0);
+    }
+    let docs = endpoint.data_docs();
+    assert_eq!(docs.len(), 1, "converged content must have one data record");
+    assert_eq!(docs[0]["value"], "beta");
+    assert_eq!(paths(&docs), vec!["a.csv"]);
+    assert_eq!(docs[0]["ax_paths"], serde_json::json!(["a.csv", "b.csv"]));
+    let (reference, _reference_state) = fresh_full_index(&root);
+    assert_eq!(published(&endpoint), published(&reference));
+    a_rerun_changes_nothing(&config, &endpoint, "edit joining existing content");
 }
 
 #[test]
@@ -7243,6 +7476,22 @@ mod delete_gate {
             after.iter().all(|path| !path.ends_with("rows.csv")),
             "the confirmed plan removes the csv: {after:?}"
         );
+
+        // A repeated confirmed exclusion, then excluding everything, must not
+        // be mistaken for a lost destination merely because the journal keeps
+        // the old per-file completion records.
+        let mut repeat = graph_cfg();
+        repeat.budget_plan = Some("code-and-docs".into());
+        repeat.drop_indexed = true;
+        assert_eq!(run_index(repeat).unwrap(), 0);
+        assert_eq!(paths(&endpoint.data_docs()), after);
+        fs::write(corpus.path().join(".xerjignore"), "*\n").unwrap();
+        assert_eq!(run_index(graph_cfg()).unwrap(), 0);
+        assert!(
+            paths(&endpoint.data_docs()).is_empty(),
+            "all source-file records were deliberately excluded: {:?}",
+            paths(&endpoint.data_docs())
+        );
     }
 
     fn base() -> CommittedManifest {
@@ -7378,5 +7627,533 @@ fn a_file_that_changes_size_during_snapshot_seal_is_skipped() {
             .iter()
             .any(|doc| doc.get("value").and_then(Value::as_str) == Some("after")),
         "the rerun indexes the bytes the file settled on"
+    );
+}
+
+/// #2577: a `--no-graph` run whose options differ from the committed
+/// generation is refused before anything is copied, and the refusal names the
+/// option. It used to seal the whole corpus and then report the durable state
+/// as "not internally consistent", which it was not: the original options
+/// still continue the corpus.
+#[test]
+fn changed_option_is_refused_before_sealing_and_named() {
+    let _guard = HTTP_E2E_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _replay_guard = sync_executor::REPLAY_FAILPOINT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let corpus = tempfile::tempdir().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
+    fs::write(corpus.path().join("a.csv"), "id,value\n1,alpha\n").unwrap();
+    let endpoint = HttpEndpoint::start();
+    let config = cfg(corpus.path(), state_dir.path(), &endpoint.url, false);
+    assert_eq!(run_index(config.clone()).unwrap(), 0);
+
+    let mut sample = config.clone();
+    sample.sample += 1;
+    let mut symlinks = config.clone();
+    symlinks.follow_symlinks = true;
+    let cases = [
+        (sample, "build fingerprints them differently (--sample"),
+        (symlinks, "--follow-symlinks was off and is now on"),
+    ];
+    for (round, (changed, named)) in cases.into_iter().enumerate() {
+        // Both reconcile arms: an unchanged folder and an edited one.
+        for edit in [false, true] {
+            if edit {
+                fs::write(
+                    corpus.path().join("a.csv"),
+                    format!("id,value\n1,alpha\n2,edit{round}\n"),
+                )
+                .unwrap();
+            }
+            let snapshots = snapshot_names(state_dir.path());
+            let bulks = endpoint.data_bulk_requests();
+            let begins = journal_events(state_dir.path(), "sync_begin");
+            let error = format!("{:#}", run_index(changed.clone()).unwrap_err());
+            let context = format!("edit={edit}: {error}");
+            assert!(
+                error.contains("execution configuration changed since the committed generation"),
+                "{context}"
+            );
+            assert!(error.contains(named), "{context}");
+            assert!(error.contains("Nothing was copied"), "{context}");
+            assert!(!error.contains("not internally consistent"), "{context}");
+            assert_eq!(snapshot_names(state_dir.path()), snapshots, "{context}");
+            assert_eq!(endpoint.data_bulk_requests(), bulks, "{context}");
+            assert_eq!(
+                journal_events(state_dir.path(), "sync_begin"),
+                begins,
+                "{context}"
+            );
+        }
+        // The committed state was never damaged: the original options
+        // continue it and publish the edit.
+        let commits = journal_events(state_dir.path(), "sync_commit");
+        assert_eq!(run_index(config.clone()).unwrap(), 0);
+        assert_eq!(journal_events(state_dir.path(), "sync_commit"), commits + 1);
+    }
+    assert_eq!(endpoint.data_docs().len(), 2);
+}
+
+/// #2684: the `--dry-run` preview of a `--no-graph` rerun must refuse a
+/// changed option the way the real run does. It used to print the plan (or
+/// "already describes this folder") and exit 0 for a run that the real
+/// command then refused, although this route's `--max-minutes` note points
+/// callers at `--dry-run` to check a plan first.
+#[test]
+fn dry_run_refuses_a_changed_option_like_the_real_run() {
+    let _guard = HTTP_E2E_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _replay_guard = sync_executor::REPLAY_FAILPOINT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let corpus = tempfile::tempdir().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
+    fs::write(corpus.path().join("a.csv"), "id,value\n1,alpha\n").unwrap();
+    let endpoint = HttpEndpoint::start();
+    let config = cfg(corpus.path(), state_dir.path(), &endpoint.url, false);
+    assert_eq!(run_index(config.clone()).unwrap(), 0);
+    let bulks = endpoint.data_bulk_requests();
+    let snapshots = snapshot_names(state_dir.path());
+    let journal_before = fs::read(state_dir.path().join("journal.ndjson")).unwrap();
+
+    let mut sample = config.clone();
+    sample.sample += 1;
+    sample.dry_run = true;
+    let mut symlinks = config.clone();
+    symlinks.follow_symlinks = true;
+    symlinks.dry_run = true;
+    let cases = [
+        (sample, "build fingerprints them differently (--sample"),
+        (symlinks, "--follow-symlinks was off and is now on"),
+    ];
+    for (changed, named) in cases {
+        // Both preview arms: an unchanged folder and an edited one.
+        for edit in [false, true] {
+            let rows = if edit {
+                "1,alpha\n2,edit\n"
+            } else {
+                "1,alpha\n"
+            };
+            fs::write(corpus.path().join("a.csv"), format!("id,value\n{rows}")).unwrap();
+            let error = format!("{:#}", run_index(changed.clone()).unwrap_err());
+            let context = format!("edit={edit}: {error}");
+            assert!(
+                error.contains("execution configuration changed since the committed generation"),
+                "{context}"
+            );
+            assert!(error.contains(named), "{context}");
+            assert_eq!(endpoint.data_bulk_requests(), bulks, "{context}");
+            assert_eq!(snapshot_names(state_dir.path()), snapshots, "{context}");
+            assert_eq!(
+                fs::read(state_dir.path().join("journal.ndjson")).unwrap(),
+                journal_before,
+                "{context}"
+            );
+        }
+    }
+
+    // The preview with the committed options still works on both arms.
+    let mut dry = config.clone();
+    dry.dry_run = true;
+    assert_eq!(run_index(dry.clone()).unwrap(), 0);
+    fs::write(corpus.path().join("a.csv"), "id,value\n1,alpha\n").unwrap();
+    assert_eq!(run_index(dry).unwrap(), 0);
+    assert_eq!(endpoint.data_bulk_requests(), bulks);
+    assert_eq!(journal_events(state_dir.path(), "sync_commit"), 1);
+}
+
+/// #2720: a workbook rerun whose edit gives it a part the frozen datasets do
+/// not have cannot join them. That file is set aside with the rebuild command
+/// and every other file is still indexed; it used to abort the whole run with
+/// "frozen assignment has 0 matches for group", as if the journal were corrupt.
+fn sheet_edit_is_set_aside(edited: &[(&str, Vec<Vec<String>>)], part: &str) {
+    let _guard = HTTP_E2E_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _replay_guard = sync_executor::REPLAY_FAILPOINT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let corpus = tempfile::tempdir().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
+    let endpoint = HttpEndpoint::start();
+    let config = cfg(corpus.path(), state_dir.path(), &endpoint.url, false);
+    let book = corpus.path().join("book.xlsx");
+    let write = |sheets: &[(&str, Vec<Vec<String>>)]| {
+        let rows: Vec<Vec<Vec<&str>>> = sheets
+            .iter()
+            .map(|(_, rows)| {
+                rows.iter()
+                    .map(|row| row.iter().map(String::as_str).collect())
+                    .collect()
+            })
+            .collect();
+        let slices: Vec<Vec<&[&str]>> = rows
+            .iter()
+            .map(|rows| rows.iter().map(Vec::as_slice).collect())
+            .collect();
+        let named: Vec<(&str, &[&[&str]])> = sheets
+            .iter()
+            .zip(&slices)
+            .map(|((name, _), rows)| (*name, rows.as_slice()))
+            .collect();
+        crate::phase_a_grouping_tests::write_xlsx(&book, &named);
+    };
+    fs::write(corpus.path().join("a.csv"), "id,value\n1,alpha\n").unwrap();
+    write(&[("Sales", sales_rows(false))]);
+    assert_eq!(run_index(config.clone()).unwrap(), 0);
+    assert_eq!(journal_events(state_dir.path(), "sync_commit"), 1);
+
+    write(edited);
+    fs::write(corpus.path().join("a.csv"), "id,value\n1,alpha\n2,beta\n").unwrap();
+    let code = run_index(config.clone()).unwrap_or_else(|error| panic!("{error:#}"));
+    assert_eq!(code, 3, "a set-aside file is completed-with-junk");
+    assert_eq!(journal_events(state_dir.path(), "sync_commit"), 2);
+
+    let catalog = endpoint.catalog_docs();
+    let junk: Vec<&Value> = catalog
+        .iter()
+        .filter(|doc| doc["doc_kind"] == "file" && doc["status"] == "junk")
+        .collect();
+    assert_eq!(junk.len(), 1, "{junk:#?}");
+    assert_eq!(
+        junk[0]["path"].as_str().or(junk[0]["rel"].as_str()),
+        Some("book.xlsx")
+    );
+    let reason = junk[0]["reason"].as_str().unwrap();
+    for needle in [
+        format!("part {part:?} of this file is new or changed shape"),
+        "This file was not indexed; every other file in this pass still is".to_string(),
+        "rebuild".to_string(),
+    ] {
+        assert!(
+            reason.contains(&needle),
+            "{needle:?} missing from: {reason}"
+        );
+    }
+    let docs = serde_json::to_string(&endpoint.data_docs()).unwrap();
+    assert!(docs.contains("beta"), "the edited CSV is still indexed");
+    assert!(
+        !docs.contains("region 59"),
+        "the set-aside workbook's old document is dropped with this generation"
+    );
+}
+
+/// 60 rows of text and numbers with no header: a document, not a table.
+fn sales_rows(header: bool) -> Vec<Vec<String>> {
+    let mut rows = Vec::new();
+    if header {
+        rows.push(vec!["region".to_string(), "amount".to_string()]);
+    }
+    rows.extend((0..60).map(|i| vec![format!("region {i}"), (i * 10).to_string()]));
+    rows
+}
+
+/// A header row turns the sheet from a document into a table.
+#[test]
+fn a_sheet_that_changes_shape_is_set_aside_not_fatal() {
+    sheet_edit_is_set_aside(&[("Sales", sales_rows(true))], "Sales");
+}
+
+/// A new table sheet has no frozen dataset either.
+#[test]
+fn a_new_sheet_in_an_indexed_workbook_is_set_aside_not_fatal() {
+    let q4 = vec![
+        vec!["region".to_string(), "amount".to_string()],
+        vec!["north".to_string(), "5".to_string()],
+    ];
+    sheet_edit_is_set_aside(&[("Sales", sales_rows(false)), ("Q4", q4)], "Q4");
+}
+
+/// #2740: a views folder holds dozens of similar templates. Sixteen or more
+/// form an XML dataset of their own (`dataset::MIN_DATASET_RECORDS`), where
+/// the strict XML reader junked every one at its first `<%` or unclosed tag
+/// and dropped the text after it. Twenty ERB views and twenty HTML partials
+/// must index cleanly, end of file included.
+#[test]
+fn a_folder_of_templates_and_html_fragments_is_indexed_not_junked() {
+    let _guard = HTTP_E2E_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _replay_guard = sync_executor::REPLAY_FAILPOINT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let corpus = tempfile::tempdir().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(corpus.path().join("views")).unwrap();
+    fs::create_dir_all(corpus.path().join("partials")).unwrap();
+    for i in 1..=20 {
+        fs::write(
+            corpus.path().join(format!("views/view{i}.erb")),
+            format!(
+                "<div class=\"profile\">\n  <% if @user && @user.admin? %>\n    \
+                 <%= link_to \"Admin\", admin_path %>\n  <% end %>\n</div>\n\
+                 <p>lateerb{i}</p>\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            corpus.path().join(format!("partials/card{i}.html")),
+            format!(
+                "<div class=\"card\" *ngIf=\"items.length > 0 && !loading\">\n  \
+                 <input [(ngModel)]=\"query\">\n  <span>{{{{ label }}}}</span>\n</div>\n\
+                 <p>latehtml{i}</p>\n"
+            ),
+        )
+        .unwrap();
+    }
+    let endpoint = HttpEndpoint::start();
+    let config = cfg(corpus.path(), state_dir.path(), &endpoint.url, false);
+
+    let (code, summary) = run_index_report(config).unwrap();
+    let summary = summary.expect("the run commits a generation");
+    assert_eq!(summary["junk_records_total"], 0, "{summary}");
+    assert_eq!(summary["files_junk"], 0, "{summary}");
+    assert_eq!(code, 0, "{summary}");
+    let docs: Vec<String> = endpoint.data_docs().iter().map(Value::to_string).collect();
+    for needle in ["lateerb7", "latehtml7"] {
+        assert!(
+            docs.iter().any(|d| d.contains(needle)),
+            "{needle} is not in any indexed record"
+        );
+    }
+}
+
+/// #2807 on the generated (`--no-graph`) path, which `xerj corpus index` uses.
+/// That path seals the generation before it sends, so a file the server
+/// refuses for size cannot be set aside there. The abort must at least name
+/// the file and a way out that works; it used to say only "prepared bulk
+/// contained 1 rejected items".
+#[test]
+fn a_record_refused_for_size_on_the_generated_path_names_its_file() {
+    let _guard = HTTP_E2E_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _replay_guard = sync_executor::REPLAY_FAILPOINT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let corpus = tempfile::tempdir().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
+    fs::write(corpus.path().join("a.csv"), "id,value\n1,alpha\n").unwrap();
+    let endpoint = HttpEndpoint::start();
+    endpoint
+        .state
+        .lock()
+        .unwrap()
+        .refuse_next_data_item_as_too_large = true;
+    let config = cfg(corpus.path(), state_dir.path(), &endpoint.url, false);
+
+    let error = format!("{:#}", run_index(config).unwrap_err());
+    assert!(
+        error.contains("from a.csv"),
+        "the file must be named: {error}"
+    );
+    assert!(error.contains("16590136 bytes"), "{error}");
+    assert!(
+        error.contains("--no-semantic") && error.contains("--exclude"),
+        "the abort must give a way out that works: {error}"
+    );
+    assert!(!error.contains("prepared bulk contained"), "{error}");
+}
+
+/// #2807: the server adds the semantic vectors to a record before it checks
+/// the per-document limit, so a 2 MB generated `.d.ts` grows past it. The
+/// generated (`--no-graph`) path, which `xerj corpus index` uses, seals before
+/// it sends, so a refusal there stopped every rerun of the same generation.
+/// Preparation now sizes each record as the server will see it and sets the
+/// one that would not fit aside as a junk record: the run completes with
+/// junk, the file's other records are indexed, and reruns complete too.
+#[test]
+fn a_record_too_large_once_vectors_are_added_is_set_aside_before_sealing() {
+    let _guard = HTTP_E2E_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _replay_guard = sync_executor::REPLAY_FAILPOINT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let corpus = tempfile::tempdir().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
+    fs::write(corpus.path().join("a.csv"), "id,value\n1,alpha\n").unwrap();
+    fs::create_dir(corpus.path().join("src")).unwrap();
+    let mut generated = String::from("declare namespace Generated {\n");
+    let mut n = 0;
+    while generated.len() < 2_000_000 {
+        generated.push_str(&format!(
+            "  interface Shape{n} {{ id: number; label: string; parent?: Shape{}; tags: string[] }}\n",
+            n.max(1) - 1
+        ));
+        n += 1;
+    }
+    generated.push_str("}\n");
+    fs::write(corpus.path().join("src/generated.d.ts"), generated).unwrap();
+    let endpoint = HttpEndpoint::start();
+    // Stands in for the server: the whole-file record is about 2.6 MB as
+    // sent, and the vectors take it past 8 MiB. Every other record is small.
+    endpoint.state.lock().unwrap().refuse_documents_over = Some(1 << 20);
+    let config = cfg(corpus.path(), state_dir.path(), &endpoint.url, true);
+
+    let (code, summary) =
+        run_index_report(config.clone()).unwrap_or_else(|error| panic!("{error:#}"));
+    let summary = summary.expect("the generation commits");
+    assert_eq!(code, 3, "completed-with-junk: {summary}");
+    assert_eq!(summary["junk_records_total"], 1, "{summary}");
+    let docs = serde_json::to_string(&endpoint.data_docs()).unwrap();
+    assert!(docs.contains("alpha"), "the other file is indexed");
+    assert!(
+        docs.contains("Shape1"),
+        "the file's symbol records are indexed"
+    );
+    let file_doc = endpoint
+        .catalog_docs()
+        .into_iter()
+        .find(|doc| doc["doc_kind"] == "file" && doc["path"] == "src/generated.d.ts")
+        .expect("the file keeps its catalog document");
+    assert_eq!(file_doc["junk"], 1, "{file_doc}");
+
+    // The rerun replays nothing stuck: it completes, and an edit lands.
+    fs::write(corpus.path().join("a.csv"), "id,value\n1,beta\n").unwrap();
+    let code = run_index(config).unwrap_or_else(|error| panic!("{error:#}"));
+    assert_eq!(code, 3);
+    let docs = serde_json::to_string(&endpoint.data_docs()).unwrap();
+    assert!(docs.contains("beta"), "the edit is indexed");
+    assert_eq!(journal_events(state_dir.path(), "sync_commit"), 2);
+}
+
+/// #3279 on the incremental (`--no-graph`) path: an edit that leaves one
+/// dataset with 0 live documents is an ordinary generation. The rerun must
+/// not fail verification or ask for `--fresh`, the emptied rows are gone, and
+/// the sibling dataset is untouched.
+#[test]
+fn an_edit_that_empties_a_dataset_reconciles_without_fresh() {
+    let _guard = HTTP_E2E_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _replay_guard = sync_executor::REPLAY_FAILPOINT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    for (label, emptied) in [("header only", "id,value\n"), ("empty file", "")] {
+        let corpus = tempfile::tempdir().unwrap();
+        let state_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            corpus.path().join("people.csv"),
+            "name,age,city\nann,31,oslo\nbob,42,rome\n",
+        )
+        .unwrap();
+        fs::write(
+            corpus.path().join("notes.csv"),
+            "id,value\n1,before\n2,also\n",
+        )
+        .unwrap();
+        let endpoint = HttpEndpoint::start();
+        let config = cfg(corpus.path(), state_dir.path(), &endpoint.url, false);
+        assert_eq!(run_index(config.clone()).unwrap(), 0, "{label}: first run");
+        assert_eq!(endpoint.data_docs().len(), 4, "{label}: four rows live");
+
+        fs::write(corpus.path().join("notes.csv"), emptied).unwrap();
+        let (code, _) = run_index_report(config.clone()).unwrap_or_else(|error| {
+            panic!("{label}: an edit that empties a dataset must not fail verify: {error:#}")
+        });
+        assert_ne!(code, 1, "{label}");
+        let live = endpoint.data_docs();
+        assert!(
+            live.iter().all(|doc| doc.get("value").is_none()),
+            "{label}: the emptied rows are gone: {live:?}"
+        );
+        assert_eq!(
+            live.iter().filter(|doc| doc.get("name").is_some()).count(),
+            2,
+            "{label}: the other dataset is untouched: {live:?}"
+        );
+        let (code, _) = run_index_report(config)
+            .unwrap_or_else(|error| panic!("{label}: second rerun after emptying: {error:#}"));
+        assert_ne!(code, 1, "{label}: second rerun");
+    }
+}
+
+/// #3449 end-to-end durability & convergence test:
+/// - fresh `--no-graph` multi-file run with windowed workers (`workers = 4`)
+///   commits cleanly with every document searchable;
+/// - simulating power loss that drops the trailing unsynced `Committed` lines
+///   from `journal.ndjson` on an interrupted run still converges cleanly on
+///   resume with zero duplicate or missing documents;
+/// - incremental rerun (edit + add + delete) reuses unchanged snapshot files
+///   and reflects exact live state.
+#[test]
+fn no_graph_batch_synced_snapshot_and_unsynced_committed_converge_end_to_end() {
+    let _guard = HTTP_E2E_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let corpus = tempfile::tempdir().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
+    const FILES: usize = 16;
+    for i in 0..FILES {
+        fs::write(
+            corpus.path().join(format!("note-{i:02}.md")),
+            format!("# Note {i}\n\n## Section {i}\n\nalpha beta gamma body for note {i}\n"),
+        )
+        .unwrap();
+    }
+
+    // 1. Interrupt mid-run so some operations reach Committed and others stay
+    //    Started/unstarted.
+    let endpoint = HttpEndpoint::start();
+    endpoint.state.lock().unwrap().data_bulk_delay_ms = 20;
+    endpoint.state.lock().unwrap().fail_data_bulk_number = Some(7);
+    let mut config = cfg(corpus.path(), state_dir.path(), &endpoint.url, false);
+    config.workers = 4;
+    config.scan_workers = 2;
+    run_index(config.clone()).expect_err("7th bulk intentionally fails");
+    assert_eq!(journal_events(state_dir.path(), "sync_commit"), 0);
+    assert!(
+        journal_events_of_state(state_dir.path(), "committed") >= 1,
+        "at least one operation must have been recorded Committed before stop"
+    );
+
+    // 2. Simulate power loss dropping the trailing unsynced `Committed` line
+    //    (leaving a torn tail mid-line) from `journal.ndjson`.
+    let jpath = state_dir.path().join("journal.ndjson");
+    let raw = fs::read_to_string(&jpath).unwrap();
+    let last_committed_offset = raw
+        .rfind("\"state\":\"committed\"")
+        .expect("journal must contain at least one committed operation");
+    let line_start = raw[..last_committed_offset]
+        .rfind('\n')
+        .map_or(0, |pos| pos + 1);
+    let torn_len = (line_start + 15).min(raw.len());
+    let file = fs::OpenOptions::new().write(true).open(&jpath).unwrap();
+    file.set_len(torn_len as u64).unwrap();
+    file.sync_data().unwrap();
+    drop(file);
+
+    // 3. Resume must repair the torn tail, convergently redo the dropped
+    //    operation (still `Started`), and commit generation 1 cleanly.
+    endpoint.state.lock().unwrap().data_bulk_delay_ms = 0;
+    assert_eq!(run_index(config.clone()).unwrap(), 0);
+    assert_eq!(journal_events(state_dir.path(), "sync_commit"), 1);
+    started_precedes_committed(state_dir.path());
+    let docs = endpoint.data_docs();
+    assert_eq!(
+        paths(&docs).len(),
+        FILES,
+        "all {FILES} files must be indexed exactly once after torn-Committed resume"
+    );
+
+    // 4. Incremental generation 2: edit 1 file, add 1 file, delete 1 file
+    //    (exercises batch sync with partial hardlink reuse + new files).
+    fs::write(
+        corpus.path().join("note-00.md"),
+        "# Note 0 Revised\n\nupdated content for note 0\n",
+    )
+    .unwrap();
+    fs::write(
+        corpus.path().join("note-new.md"),
+        "# Note New\n\nfresh file added in gen 2\n",
+    )
+    .unwrap();
+    fs::remove_file(corpus.path().join("note-15.md")).unwrap();
+
+    assert_eq!(run_index(config).unwrap(), 0);
+    assert_eq!(journal_events(state_dir.path(), "sync_commit"), 2);
+    let docs_g2 = endpoint.data_docs();
+    let live_paths = paths(&docs_g2);
+    assert_eq!(live_paths.len(), FILES);
+    assert!(live_paths.iter().any(|p| p == "note-new.md"));
+    assert!(!live_paths.iter().any(|p| p == "note-15.md"));
+    assert!(
+        docs_g2.iter().any(|doc| {
+            doc.get("ax_path").and_then(Value::as_str) == Some("note-00.md")
+                && doc
+                    .get("body")
+                    .and_then(Value::as_str)
+                    .is_some_and(|b| b.contains("updated content for note 0"))
+        }),
+        "edited file content must be live in gen 2"
     );
 }

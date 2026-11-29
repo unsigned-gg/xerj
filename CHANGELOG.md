@@ -7,16 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
-
 - **The built-in neural embedder has a process-wide in-flight gate.** New
   `[embedding] neural_max_inflight_calls` (default: detected cores, range
   `1..=1024`) caps how many embedding windows run through the model at once
   across all concurrent `_bulk` requests. Query-time embeds are not gated.
-  A window that cannot get a slot
-  within `timeout_ms` is refused with a retryable admission error, which
-  `_bulk` answers as item status 429 `resource_exhausted`. The proxy path is
-  unchanged.
+  A window that cannot get a slot within `timeout_ms` is refused with a
+  retryable admission error, which `_bulk` answers as item status 429
+  `resource_exhausted`. The proxy path is unchanged.
 - **`_bulk` has an embedding deadline.** New
   `[embedding] bulk_embed_deadline_ms` (default `120000`, `0` turns it off).
   The budget is per index group within a bulk and applies to neural, proxy
@@ -31,15 +28,2184 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   neural inference time per window), `xerj_embed_passages_per_second`
   (smoothed neural throughput) and `xerj_bulks_in_flight` (bulk requests
   holding a pool permit). The two new keys raise the user-facing settings
-  count from 137 to 139.
+  count from 139 to 141.
+- **Fork additions (`unsigned-gg/xerj`):**
+  - Wire optional joined `service-xerj` Cortex mesh presence loop (`engine/crates/xerj-server/src/mesh.rs`, `CORTEX_MESH_URL`, `CORTEX_MESH_CRED_DIR`, `CORTEX_MESH_ROLE=service-xerj`) into `xerj-server`: heartbeat `/v1/mesh/heartbeat`, drain `/v1/mesh/recv`, ack `/v1/mesh/ack`, and emit rate-limited `kind: ack` receipts with live engine `status`, `index_count`, and `total_docs`.
+  - Vendor `lsc-core` and `lsc` from `unsigned-gg/lsc` (`v0.2.0`) under `engine/crates/lsc-core` and `engine/crates/lsc` as path dependencies with `version.workspace = true`, and wire `engine/crates/xtask` to lower `projectfile.yaml` offline via `lsc-core`.
+  - Preserve `engine/crates/xerj-sandbox` (Landlock V2 / Seatbelt sandboxing ported from `unsigned-gg/sbx`).
+- **A refused thread no longer aborts the node at the last ten std spawn sites (#1122, #3750).** Creating or restoring a database source at the thread or memory limit used to abort the node (`Builder::spawn(..).expect(..)`). Now the source shows `state: error` with a message, and the node stays up. Hybrid search legs, the `.seg`/`.sidx` and batch fsync helpers, the trash reaper, three child reapers, the autoindex search helpers and the per-folder skill watches now start through `xerj_common::thread_spawn`. When a thread is refused, the work runs on the calling thread, is left to the boot sweep, or is reported, depending on the site. Under the memory gate, hybrid legs run one after another. `engine/clippy.toml` makes the four std spawns a clippy error so they cannot come back.
 
-- Wire optional joined `service-xerj` Cortex mesh presence loop (`engine/crates/xerj-server/src/mesh.rs`, `CORTEX_MESH_URL`, `CORTEX_MESH_CRED_DIR`, `CORTEX_MESH_ROLE=service-xerj`) into `xerj-server`: heartbeat `/v1/mesh/heartbeat`, drain `/v1/mesh/recv`, ack `/v1/mesh/ack`, and emit rate-limited `kind: ack` receipts with live engine `status`, `index_count`, and `total_docs`.
-- Vendor `lsc-core` and `lsc` from `unsigned-gg/lsc` (`v0.2.0`) under
-  `engine/crates/lsc-core` and `engine/crates/lsc` as path dependencies with
-  `version.workspace = true`, and wire `engine/crates/xtask` to lower
-  `projectfile.yaml` offline via `lsc-core` (`projectfile-check`,
-  `stages-check`, `stages-gen`, `toolchain-check`, `receipt-check`, `xwork`, and
-  the `SPEC-0004` `XT-1..XT-11` gates) (#1461).
+## [1.0.0-rc.105] - 2026-11-23
+
+<!-- notes-exempt: #3341 #3343 (CLA signatures, .contributors only) -->
+<!-- notes-exempt: #3346 (release-notes gate script, CI only) -->
+<!-- notes-exempt: #3325 #3452 #3494 #3516 #3532 #3534 (test-only: flaky-test fixes, YAML and parity tests, no product code) -->
+<!-- notes-exempt: #3309 (benchmark harnesses and the analyzers docs page, no binary change) #3319 (site SEO date tooling) #3348 (docs and a docs count test) #3371 (field report document) #3403 (MCP catalog size benchmark and script) #3411 (release packaging script for the .mcpb bundle) -->
+
+**rc.105: 93 merged pull requests since rc.104.** BM25 now uses the real
+length of long fields, Chinese folders get a CJK analyzer, searches stop
+waiting on disk syncs while bulk writes run, object sub-fields and
+filtered aggregations take the fast paths, keyword fields get normalizers,
+and many requests now behave as in Elasticsearch, including several that
+used to answer 200 and now answer 400. Read the upgrade notes before you
+upgrade a node that serves traffic.
+
+### Highlights
+
+- **Long documents no longer outrank the answer (#3007).** SearchTome
+  medicine, `multi_match` on title + content: R@1 56.60 → 64.78, R@3
+  76.77 → 81.74 (paired randomization p < 0.001).
+- **Chinese folders under `xerj autoindex` (#3377).** On a 29-file PRC
+  statute corpus, 20 law questions: R@1 0.45 → 0.95, R@3 0.60 → 1.00.
+- **Searches during bulk writes (refs #3324 #3331).** p99 over all reads
+  204-265 ms → 40-85 ms; writer throughput 34-50k → 53-66k docs/s (3 runs
+  each, load 25-50).
+- **Object sub-fields on postings (#3464).** `multi_match` on `*` over 200k
+  documents: p50 539-661 ms → 3.9-5.1 ms, now with BM25 scores.
+- **Filtered aggregations from doc values (#3476, #3510).** A `size: 0`
+  aggregation under a filter-only `bool`: 1111-1631 ms → 13.4-17.2 ms. A
+  filtered `date_histogram` on 300k documents that answered 429 now
+  answers in 143-182 ms right after a cache clear.
+- **`term` on an array keyword (#3412).** 8 clients on a 992,000-document,
+  496-segment index: p50 1940 ms → 9.3 ms, 3.9 → 115.5 queries/s.
+- **Hybrid search reads `_source` for the page only (#3018).** `hybrid`
+  size 10 on 3,000 documents: 7.20 → 4.31 ms (median of six rounds).
+
+### Upgrade notes
+
+- **Downgrade needs a snapshot or a reindex.** Segments that rc.105 writes
+  store BM25 field lengths on a new scale (#3007). rc.104 opens a data
+  directory that rc.105 wrote without any error, but ranking and scores
+  change silently. To go back to rc.104, restore a snapshot taken on rc.104
+  or reindex from the source. The upgrade itself
+  is in place: segments written before keep their old lengths, and object
+  sub-fields in old segments answer from stored documents, until a merge
+  rewrites them or you reindex.
+- **Data directories, provenance and the opt-in model flag are as in
+  rc.101-rc.104.** The rc.105 binaries are built from the same private tree
+  as rc.101-rc.104: public `main` at this cut (`b2ef194f` plus this release
+  commit) plus the XERJ-Query engine lanes plus the **Proprietary** model
+  crates `xerj-infer`, `xerj-serve` and `xerj-exec`. They keep the rc.101
+  storage defaults (ZPS4 postings, row-dictionary stored text, on-disk
+  format 4, or 5 once a writer uses the ZPA postings family), so a data
+  directory that rc.101, rc.102, rc.103 or rc.104 wrote opens in place, with
+  no reindex. A binary built from public `main` at this cut writes format 3
+  and refuses a format-4 or format-5 directory (`DATA_DIR_FORMAT_VERSION` in
+  `engine/crates/xerj-storage/src/index_store.rs`); upgrade an rc.101-rc.104
+  node with the release binaries. `/_facts` answers 404
+  `xerj_query_not_enabled` unless `--facts-model-dir <DIR>` is set, and
+  `/_facts` and `xerj_facts_ask` exist only in the release binaries, not in
+  a build from this repository (#3380).
+- **New segments are bigger.** Each `object` leaf now has its own postings
+  (#3464). On the 200k-document test index with one object field the index
+  grew from 50 MB to 62 MB (+24%). The growth comes from the text and
+  keywords under objects.
+- **Explicit `cjk` indices: reindex for the new tokens.** The `cjk`
+  tokenizer now splits non-CJK runs on word boundaries and drops
+  punctuation (`revenue,` is `revenue`; `，` is no longer a token) (#3377).
+  Documents indexed before keep the tokens they were written with, so
+  reindex an index with an explicit `cjk` analyzer. Indices that
+  `xerj autoindex` built keep their analyzer until they are reindexed.
+- **Keyword sub-fields match whole values, as in Elasticsearch.**
+  `multi_match "fruit"` no longer matches `meta.tag: "Fruit"` (#3464).
+  `match title.raw: "World"` no longer hits `"Hello World"` (#3488). A
+  `match` on a sub-field that is not mapped (`title.raw` when only
+  `title.keyword` exists) now finds nothing; after a flush it used to
+  search the parent `title` (#3515).
+- **Normalizers are supported (#3529).** A `keyword` field can name the
+  built-in `lowercase` normalizer or a `custom` one built from
+  `lowercase`, `uppercase`, `asciifolding` and `trim`. Still a 400
+  `mapper_parsing_exception`: an unknown name, any other filter, char
+  filters, a normalizer on a non-keyword field, and changing a field's
+  normalizer on put-mapping. rc.104 accepted a `normalizer` name on a
+  field and ignored it; an index created that way keeps its case-sensitive
+  behaviour after the upgrade. Reindex into a new index to get normalized
+  values.
+- **`dynamic: false` and `dynamic: strict` are honoured (#3514).**
+  `strict` refuses a document with an undeclared field (400
+  `strict_dynamic_mapping_exception`) on `_bulk`, `_doc`, `_create` and
+  `_update`. Under `false`, a new field stays in `_source` but is not in
+  `GET _mapping` and cannot be searched or aggregated. The setting is read
+  from the stored mapping when an index opens, so an existing index with
+  such a mapping changes on upgrade.
+- **Requests that answered 200 and now answer 400**, as in Elasticsearch:
+  - a `pit` search on `/{index}/_search`, or an `_msearch` item with a
+    `pit` that names an index (#3398);
+  - a `collapse.inner_hits` block with no `name` (#3321);
+  - a value of the wrong type for a boolean, ip or date field in `term`,
+    `terms`, or `match` / `multi_match` / `query_string` without `lenient`
+    (#3511); with `lenient: false`, or a `prefix*` field pattern without
+    `lenient: true`, a value that does not parse for a field (#3463);
+  - `function_score` `field_value_factor` with no `missing` when a scored
+    document has no value (#3512); set `missing` to keep the old ranking;
+  - a document that `dynamic: strict` refuses (#3514, above);
+  - `geotile_grid` / `geohash_grid` that would return more cells than
+    `search.max_buckets` (#3400); they dropped cells silently before.
+- **New 429s near the memory limit.** `_forcemerge` (#2917), a cold kNN
+  segment read (PR #3328) and the semantic embedding step of a `_bulk`
+  group (PR #3338) now answer 429 `circuit_breaking_exception` when they
+  would cross the limit, where they used to allocate anyway (refs #2427).
+- **Scores and order can change.** A filter-only `bool`, and a boost over
+  one, scores 0.0 in every state, as in ES (#3508, #3524). `term` on a text
+  field also matches analysed tokens now, as `terms` does (#3259, PR
+  #3315). `function_score` ties break by `_seq_no` (#3506). New segments
+  use the #3007 field lengths.
+- **Other behaviour changes.** `_msearch` items that stop at their
+  deadline say `timed_out: true` (#2497). A second SIGINT or SIGTERM
+  exits at once (130 / 143), and the
+  first one is bounded by `--shutdown-timeout` (default 30 s) (#3418). The
+  Helm chart's `NOTES.txt` reads `/data/admin.key` (#3461). `xerj
+  autoindex` `txt-lines` blocks keep blank lines; existing indexes keep
+  their old blocks until the file changes or you run with `--fresh`
+  (#3333).
+
+### Added
+
+- **Keyword normalizers
+  ([#3529](https://github.com/xerj-org/xerj/issues/3529)).** A `keyword`
+  field (top-level, object leaf or multi-field such as `title.raw`) can name
+  the built-in `lowercase` normalizer or a `custom` one under
+  `analysis.normalizer` built from `lowercase`, `uppercase`, `asciifolding`
+  and `trim`. The normalized value is what the field indexes, so `terms`
+  aggregations return it, and `term`, `terms`, `match`, `prefix`,
+  `wildcard`, `fuzzy` and `range` normalize their value, as in
+  Elasticsearch: with `lowercase` + `asciifolding`, `term foo: "BAR"`
+  finds `"BÀR"` and `"bar"`. `_source` keeps the original. Answers are the
+  same before and after `_flush` and after a merge. A `dynamic_templates`
+  entry that maps new strings to a keyword with a normalizer is applied to
+  new top-level fields. `_analyze` accepts `normalizer`, and `field` on a
+  normalized keyword. Still refused with a 400 and the reason: an unknown
+  name, a filter that is not per-character (`Custom normalizer [n] may not
+  use filter [stemmer]`), char filters and the other ES normalizer filters
+  (`cjk_width`, `elision`, ...), a normalizer on a non-keyword field, and
+  changing a field's normalizer on put-mapping. This replaces the #3513
+  refusal below for the supported normalizers. Indices created before keep
+  their mapping as it was.
+
+- **`xerj ask <folder> "question"` (first slice of #1800, PR #3440).**
+  The command starts
+  or reuses a node, indexes the folder with the normal `xerj autoindex`
+  pipeline, and answers with `xerj search` passages and `file:line`
+  citations; no config file, no separate index step. `--no-reindex`
+  answers a follow-up without another autoindex pass. Measured on a
+  506 MB code folder (16,308 files admitted): 430.1 s cold on a fresh
+  node, 8.9 s for a re-ask with no change, 0.49 s with `--no-reindex`
+  (load 43-62).
+
+- **`xerj trace <session.jsonl>` (#1789, PR #3442).** Reads any
+  agent-harness JSONL, lists the hub answers in the session with the tool
+  call each belongs to, and checks their evidence receipts. With `--repo
+  <checkout>`, every hit and citation is re-read at its pinned commit and
+  checked byte for byte; `--json` for scripts. A first part of #1789,
+  which stays open.
+
+- **`explain: true` on native search adds a per-field score breakdown
+  (partial #1798, PR #3416).** Each hit of `POST /v1/indices/{name}/search` gets
+  `_score_breakdown` with the score each field contributed, how they
+  combine, and any unattributed rest. The numbers are the same before and
+  after `_flush`.
+
+- **`xerj mcp --http` and `xerj_references` (#3066, #2756, first part of
+  #1791, PR #3337).** `xerj mcp --http` serves the MCP tools over
+  Streamable HTTP at
+  `http://127.0.0.1:9330/mcp`, read-only unless `--allow-writes`. A
+  non-loopback bind refuses to start without a bearer token
+  (`XERJ_MCP_TOKEN` or `--token-file`), and a non-loopback `Origin` gets
+  403 unless allowed. stdio stays the default. `xerj_references` returns
+  every indexed line that names an exact identifier, with definitions
+  listed apart. `xerj init` prints the URL-client setup. The MCP server
+  lists 25 tools with a hub key and 22 without.
+
+- **Agent memory: validity windows and as-of recall (#1792, PR #3334).**
+  Memory store takes optional `valid_from` / `valid_to`; `_recall` takes
+  `as_of` (default now) in every recall mode. Storing the same `id` again
+  with `valid_to` retracts a fact. A namespace that never stored a bound
+  recalls as before. The same PR adds `xerj eval`, which scores the
+  `xerj search` body against a qrels file (partial #1798, which stays
+  open).
+
+- **`_msearch?batch_timeout=<time>` (the batch-search half of #2497, PR
+  #3327).** One deadline for
+  the whole `_msearch`; items it does not reach answer `timed_out: true`
+  without running. `_msearch` items now carry the engine's `timed_out`
+  instead of a fixed `false`. MCP `xerj_batch_search` and
+  `xerj batch-search` send `batch_timeout=25000ms`, so a slow item fails
+  alone as `search_incomplete` instead of losing the whole batch: 20
+  `regexp` items over 250k docs went from 0 of 20 answered (client timeout
+  at 30 s) to 8 complete, 1 partial and 11 marked timed out at 25.01 s.
+
+- **MCP search tools name the embedder (#2513, PR #3312).** `xerj_search`,
+  `xerj_semantic_search`, `xerj_hybrid_search` and `xerj search --json`
+  carry `_xerj.embed_mode` from the node's `GET /v1/embedding/identity`,
+  and add a `lexical_embedder` hint when a natural-language question ran
+  on a lexical node. Each release now gets a frozen
+  `mcp-tools-<version>.json` (#3286), and `xerj init` prints setups for
+  desktop agents that take an `mcpServers` block (#2965).
+
+### Changed
+
+- **`*` field patterns now also search number, boolean, date and ip fields
+  (#3463).** Native `q`, `multi_match` with `fields: ["*"]` or `"prefix*"`,
+  and a `query_string` with no field now match a value that parses for a
+  field's type, as Elasticsearch does under the lenient parsing that `*`
+  turns on. `q: "42"` hits a `long` 42 and a `double` 42.0, `"true"` hits a
+  `boolean`, `"10.0.0.0/8"` hits an `ip`, and `"2024-01-15"` hits a `date`
+  anywhere in that day. A field that the value does not parse for is skipped
+  with no error. The typed match scores a constant 1.0 (times its boost). In
+  a query that mixes words and numbers, the words keep their BM25 scores.
+  Since #3492, a bare number on a date field is read through the field's
+  `format`, as ES does. Under the default
+  `strict_date_optional_time||epoch_millis`, four digits are a year and any
+  other integer is epoch millis. A `long` stored as `42.0` is found by `42`.
+  A date match now uses the segment's doc values, so a query that mixes words
+  and a date or number keeps BM25 for its words there too. Since #3511, when
+  `lenient` is off (a `prefix*` pattern without `lenient: true`, or
+  `lenient: false`), a value that does not parse is a 400, as in ES.
+
+- **Object sub-fields get their own full-text index (#3464).** Each leaf of an
+  `object` mapping (`meta.note`, `meta.tag`) is now indexed under its dotted
+  path with its own analyzer. Before, only a JSON blob of the whole object was
+  indexed under the parent name. Native `q`, `multi_match` on `*`, a
+  field-less `query_string`, and a direct `match` on `meta.note` therefore run
+  on the postings with BM25 on new segments. Before, they read every stored
+  document and ranked by match count. An array of objects counts every
+  element. A `keyword` sub-field now matches by whole value, as in
+  Elasticsearch: `multi_match "fruit"` no longer matches `meta.tag: "Fruit"`.
+  Segments written by older builds keep answering from their stored
+  documents, and the next merge rebuilds them with the new layout.
+  Two fixes on the way: a `bool` `should` clause on an object sub-field no
+  longer drops its matches after `_flush`, and unflushed documents now match
+  a sub-field inside an array of objects (`meta: [{note: …}]`).
+  Measured on 200k documents with one object field (PR #3482, load 24-45):
+  `multi_match` on `*` p50 539-661 ms → 3.9-5.1 ms, a field-less
+  `query_string` 526-745 ms → 4.1-4.6 ms, `match meta.note` 489-605 ms →
+  2.0-2.2 ms. The index grew from 50 MB to 62 MB (+24%), the cost of the
+  leaf postings.
+
+- **`search.max_buckets` counts the buckets a search returns, not the
+  distinct keys a `terms` aggregation sees (#3362, PRs #3383 #3389).** A top-10 over a field
+  with more than 65,536 distinct values (user IDs, IPs) is served with exact
+  counts, as in Elasticsearch: over 100,000 distinct keys, `terms size:10`
+  answers 200 with `sum_other_doc_count` 99,991. Only a request whose kept
+  buckets (`size`, nested sub-aggregations, composite pages, histograms) are
+  more than the limit fails with HTTP 400 `too_many_buckets_exception`. This
+  applies on one index and across indices. Earlier builds kept the first
+  65,536 keys in document order with a wrong `sum_other_doc_count`, and an
+  intermediate main build refused every such request with 400. The
+  `search.max_buckets` cluster setting now also raises or lowers the engine's
+  own cap (histogram gap fill, `multi_terms`); clearing it restores
+  `limits.max_buckets` from the node config.
+
+- **BM25 now normalises long fields by their real length (#3007).** The
+  per-document field-length byte saturated at 1,690 tokens, so every longer
+  field was scored as if it were 1,690 tokens long while the average used the
+  true lengths, and long pages outranked the page that answered the query.
+  New segments store the length on Lucene's `SmallFloat.intToByte4` scale
+  (exact below 24 tokens, reaches 2^31). Measured on SearchTome medicine
+  (121 pages, 1,993 queries, `multi_match` on title + content, k=3): R@1
+  56.60 → 64.78, R@3 76.77 → 81.74 (paired randomization p < 0.001). BEIR
+  nDCG@10, plain `multi_match`: SciFact 0.6572 → 0.6537 (p = 0.14),
+  NFCorpus 0.3016 → 0.3020; `xerj eval` (the `xerj search` body): SciFact
+  0.6550 → 0.6552, NFCorpus 0.3058 → 0.3087 (p = 0.006). Segments written
+  before this release keep their old lengths until they are reindexed; a
+  binary older than this one refuses the new norms files instead of
+  misreading them.
+
+- **`xerj autoindex` analyzes Chinese-dominant text with CJK bigrams and folds
+  Traditional Han to Simplified (#3377).** When at least 20% of the sampled
+  letters in a dataset's text fields are Han/kana/Hangul, the index declares
+  the new `xerj_cjk` analyzer (`cjk` bigrams + Traditional→Simplified folding
+  from Unihan `kSimplifiedVariant`); text with kana gets plain `cjk`, and
+  English keeps `stemmer`. `xerj search`, `xerj eval` and the MCP
+  `xerj_search` drop the per-run CJK phrase clauses (#2580) on such indices.
+  The `cjk` tokenizer now splits non-CJK runs on word boundaries and drops
+  punctuation (`revenue,` is `revenue`; `，` is no longer a token). On the
+  issue's 29-file PRC statute corpus (20 law questions, passage holding the
+  answer in the top k): R@1 0.45 → 0.95, R@3 0.60 → 1.00; the same
+  questions converted to Traditional: R@1 0.65 → 0.90, R@3 0.80 → 0.95.
+  English results are unchanged (SearchTome medicine: identical ranks).
+  An explicit `cjk` mapping keeps ES's unfolded behaviour. Existing indices
+  keep their analyzer until reindexed.
+
+- **Hybrid queries read `_source` for the returned page only (#3018, PRs #3366 #3392).** The
+  BM25 and kNN legs now return ids, scores and `seq_no`s, fusion moves hits
+  instead of copying them, and only the `size` page documents are read
+  afterwards, as the version each leg scored. If a page document was
+  rewritten, deleted or merged away in the meantime, the request runs again
+  the old way. Pages are unchanged: ids, order, scores and `_source` matched
+  base on every compared page (3,120 pages, two fixtures). Median of six
+  alternating rounds, client wall p50, one node, 768-d vectors, load average
+  11-62: `hybrid` size 10 went from 7.20 to 4.31 ms on 3,000 documents (kNN
+  leg on the exact scan) and from 8.80 to 6.29 ms (a rerun gave 7.74 to
+  5.19 ms) on 5,000 documents (kNN leg on HNSW). With
+  `_source.excludes: [vec]` the 3,000-document case went from 5.09 to
+  3.35 ms; the 5,000-document case stayed within noise (13.7% slower in one
+  run, 8.9% faster in the next). `XERJ_HYBRID_DEFER_SOURCE=0` restores the
+  old reads.
+
+- **Merges and flushes encode fields that are sometimes a scalar and
+  sometimes an array in less memory (#3311, refs #2427 #1122).** The
+  stored-section encoder now keeps a `_source` column as row JSON text when
+  any row is an array or object, not only when every row is (#3266). Fields
+  such as `"t1"` / `["t1","t2"]` or `0.5` / `[0.5, ...]` were parsed into one
+  `serde_json::Value` tree per row for the whole encode. The encoded bytes
+  are unchanged (same length and hash on both builds). Measured on one
+  6,000-document encode with a 1024-d vector, text, keyword, long and three
+  mixed fields (121.5 MB input): peak heap 725.3 MB before, 398.9 MB after.
+  On a 12,000-document `_forcemerge` with `XERJ_MAX_PROCESS_MEMORY_MB=1200`,
+  peak RSS went from 936-943 MB to 791-820 MB; under the automatic cap the
+  peak did not move (1,014-1,056 MB both ways). Inputs without mixed fields
+  see no difference.
+
+- **Unflushed documents score BM25 for `multi_match`, `match_phrase`,
+  `bool`, `query_string` and `simple_query_string` (#3329, #3349, PRs
+  #3350 #3363).** These scored a flat 1.0 per matched field until `_flush`,
+  so an index that was not flushed came back in doc-id order. They now
+  score the same before and after a flush (13 query shapes each, memtable
+  vs flushed vs merged). BEIR SciFact through `xerj eval`, 5,183 docs not
+  flushed: nDCG@10 0.1933 → 0.6230. A keyword `term` leaf still takes the
+  doc scan before a flush (follow-up). The `xerj search` body on a prose,
+  markdown or log index no longer adds the code-corpus coverage clauses
+  (#3007): `xerj eval` SciFact nDCG@10 0.6229 → 0.6550, NFCorpus 0.2980 →
+  0.3058 (paired randomization, p = 0.002 and 0.008). Code corpora keep
+  the old body.
+
+- **`xerj search` and `xerj code` ranking for agents (#2580, #2513, #1788,
+  PRs #3336 #3367).** A run of two or more CJK characters gets a phrase
+  clause (`雷同`: target rank 3 → 1). On a code corpus, a question that
+  reads as words ranks README, docs, demo and markdown files at half score
+  behind source; one-token lookups are unchanged. `xerj code` adds an
+  identifier lane (snake/camel/Pascal spellings of 2-6 words) and an
+  exact-ID lane: held-out identifier questions 0.2556 → 0.4856, 56 wins /
+  0 losses (p = 0.0001). The proposed name lane was dropped because it
+  cost +135% `took` p50. Client side only; ES `_search` is unchanged.
+
+- **`term` on a multi-valued keyword is answered from the FTS dictionary
+  (#3412, #3455, #3456, PRs #3443 #3459).** A keyword that is an array in
+  any document of a segment has no doc-values column, so every segment
+  decoded its stored section. On 992,000 documents in 496 segments: warm
+  `term` miss 1698 ms → 1.2 ms, `_count` 1934 ms → 0.6 ms, 8 clients p50
+  1940 ms → 9.3 ms (3.9 → 115.5 queries/s, load 6-11). FTS readers stay
+  resident when stored scans fill the cache budget, so a `bool` of two
+  terms stays at 13.5-14.8 ms instead of 200-207 ms after one stored scan.
+  `term` on autoindex's `ax_paths` on a 1.1 GB index: 13.4-14.0 s → 5.2 ms.
+
+- **More `size: 0` aggregations come from doc values (#3444, #3466,
+  #3467, #3476, #3510, PRs #3451 #3474 #3475 #3499 #3522).** A filter-only
+  `bool` of fast leaves, a numeric `term` filter, a filtered
+  `date_histogram`, and indices with overwritten rows still waiting for a
+  merge now use the columnar path instead of copying every `_source`.
+  Requests that answered 429 at the 512 MB query cap now answer 200:
+  filter-only `bool` + `terms` 1111-1631 ms → 13.4-17.2 ms (load 23-34);
+  filtered `date_histogram` on 300k docs 143-182 ms right after a cache
+  clear, 8-31 ms warm (load 37-65); 4 clients on an overwritten index
+  went from 18,369 of 18,369 requests answering 429 to 6,739 of 6,739
+  answering 200, p99 15-114 ms. Response hashes match the brute path.
+
+- **GET and `_mget` on a cold segment decode one row (#3498, PR #3503).**
+  They decoded the segment's whole stored section per call. 100k docs in
+  2 segments: cold GET p50 87.1-88.1 ms → 37.9-43.6 ms, cold `_mget` of 50
+  ids 79.3-113.3 ms → 39.4-50.1 ms. A burst that starts cold is 20-40%
+  slower in wall time (106-153 ms against 79-109 ms) while the first warm
+  runs.
+
+- **`bool` under concurrent writes stops decoding every match (#3331, PR
+  #3335).** When the doc-values count is exact, each segment's residual
+  pass stops at its own best page. Mixed read/write run, 300k preload,
+  60 s × 3: `bool` p50 2518 → 197 ms median, requests per run 9 → 59
+  (load 30-83). Flush fsyncs are batched outside the finalize gate (no
+  end-to-end win measured yet).
+
+- **Memory governor (refs #2427, #3480, PRs #3408 #3481).** The hydration
+  cache is sized to the room left under the watermark, and from 80% of the
+  watermark freed pages go back to the OS at most every 250 ms, on its own
+  thread so the memory sampler is not held. On the 1 GB gate: peak RSS
+  4,535 → 3,848 MB, samples over the cap 32.7% → 11.4%. #2427 stays open:
+  the node still goes over the 3,072 MB cap.
+
+- **`_refresh` publishes shards concurrently (#2929, PR #3354).** With
+  10 ms injected per fsync, finalize-catalog-commit on 449 files went from
+  4.59-5.39 s to 1.28-1.45 s. Not measured on Windows; #2929 stays open.
+
+- **`xerj autoindex` syncs a snapshot in one batch (#3449, PR #3457).**
+  Each file paid two `fsync`s while sealing a snapshot and two `fdatasync`s
+  in the journal; now staged files are synced in one batch before
+  `manifest.json`, and the `Committed` journal record is not synced on its
+  own. Durability at `manifest.json` and the final rename is unchanged.
+
+- Version `1.0.0-rc.105`; landing footer stamps follow.
+
+### Fixed
+
+- **A field mapping that names a `normalizer` XERJ does not build is
+  refused ([#3513](https://github.com/xerj-org/xerj/issues/3513)).** rc.104
+  accepted any `normalizer` name on a keyword field or multi-field and then
+  ignored it, so `match tag: "fruit"` found nothing for `"Fruit"`. The
+  normalizers listed under Added (#3529) now work; any other name answers
+  400 `mapper_parsing_exception` on create-index and put-mapping and
+  creates nothing. Indices that already exist keep opening, with the
+  behaviour they had.
+
+- **`function_score` with `field_value_factor` returns the same tied page on
+  every path ([#3506](https://github.com/xerj-org/xerj/issues/3506)).** The
+  doc-values path picked tied hits by segment row, which is not arrival
+  order, so `size: 3` over six equal-scoring docs returned ids 1 2 4 after a
+  `_bulk` and 2 3 4 after one PUT per doc, where the stored scan (and ES)
+  return 1 2 3. Ties now break by `_seq_no`. On a 42-segment 200k-doc index
+  the old path returned a different top 64 from the stored scan; it now
+  returns the same one. The first request after a new segment or
+  `_cache/clear` pays to build that segment's `_seq_no` map once (about
+  115-180 ms more on 200k docs, shared box at load ~60; still 5-9x faster
+  than the stored scan). A field missing from the mapping is also no longer
+  scored as missing on the doc-values path when the schema keeps unmapped
+  keys in `_source` (`runtime` dynamic mode). (Refs #3500)
+
+- **A filter-only `bool` scores 0.0 before a flush too
+  ([#3508](https://github.com/xerj-org/xerj/issues/3508)).** A `bool` with
+  only `filter` and `must_not` clauses scored 1.0 while its docs sat in the
+  memtable, 0.0 once flushed, and 1.0 for every doc once one new doc was in
+  the memtable, so ordering changed at `_flush`. Every hit now scores 0.0, as
+  in Elasticsearch.
+
+- **A strict value of the wrong type on a boolean, ip or date field is a 400
+  ([#3511](https://github.com/xerj-org/xerj/issues/3511)).** `term`/`terms`,
+  and `match`, `multi_match` and `query_string` unless `lenient` is on,
+  answered 0 hits for `b: "abc"`, `ip: "abc"` or `d: "abc"`. They now answer
+  400 with the Elasticsearch root cause (`query_shard_exception` for boolean
+  and ip, `parse_exception` for date), as numeric fields have since #1284. A
+  `*` field list with an explicit `lenient: false` gets the same check.
+  `lenient: true`, and `*` or a field-less `query_string` without `lenient`,
+  still skip the field.
+
+- **`field_value_factor` with no `missing` fails on a doc without the field
+  ([#3512](https://github.com/xerj-org/xerj/issues/3512)).** Such a doc
+  scored 0.0. The search now answers 400 `illegal_argument_exception`
+  `Missing value for field [f]`, as Elasticsearch does, when a scored doc has
+  no value (an unmapped field counts). Set `missing` to keep the old ranking.
+  Counts (`size: 0`) and field-sorted pages are not scored and do not fail.
+
+- **A flush near the memory watermark no longer waits for the allocator purge
+  ([#3493](https://github.com/xerj-org/xerj/issues/3493)).** From 70% of the
+  watermark, a finished flush build returned its freed pages to the OS
+  inline. That held the flush, and every shard of a pressure drain, for p90
+  64-133 ms and up to 282 ms per call. The purge now runs on its own thread
+  (`xerj-flush-purge`). The flush path spends under 0.12 ms there at p90, and
+  the trigger and the memory breaker are unchanged. (Refs #2427)
+
+- **`match` on a keyword multi-field is a whole-value term match
+  ([#3488](https://github.com/xerj-org/xerj/issues/3488)).** `title.raw`
+  under a `text` title, the dynamic `title.keyword`, and `obj.name.raw` are
+  not analysed, as in Elasticsearch. Before, `match title.raw: "Hello World"`
+  found nothing until `_flush` and then also hit `"hello"`; `match title.raw:
+  "World"` hit `"Hello World"`. `multi_match` over such a field is fixed the
+  same way. A top-level `keyword` field already behaved this way.
+
+- **`xerj_code_on_an_empty_ledger_names_catalog_prefixes` no longer counts the
+  node probe as a catalog read
+  ([#3468](https://github.com/xerj-org/xerj/issues/3468)).** Each `xerj code`
+  call first probes the node with a bare TCP connection, and the test's
+  stand-in server records that connection as an empty request. The test
+  compared the total request count, so under CPU contention the second call's
+  probe landed before the count and failed it (55 of 60 runs pinned to two
+  CPUs). It now counts only requests that name `autoindex-catalog`: one after
+  the empty-ledger call, still one after the non-empty-ledger call. Test-only
+  change.
+
+- **A `match_all` page no longer decodes a whole segment for each hit
+  (#3470).** The doc-values page executors (plain `match_all`, `dis_max`,
+  `boosting`, `pinned`, scoring `bool` on keyword fields,
+  `function_score` with `field_value_factor`) read each winning document by
+  decoding its segment's whole stored section, once per hit, when the
+  segment cache had no room to keep it. The zero-hit `unknown_value` hint runs
+  `match_all` with `size: 256`. On a 504k-doc autoindex index that took 47-52 s
+  per hint at load 28-43, and 820 s at load 45-112. Each segment is now read
+  once per page, and a segment that is not cached reads only the winning rows.
+  The hint sample now takes 0.7-0.9 s and `match_all size: 250` 0.6-1.4 s.
+  Results are unchanged.
+
+- **Native `q` and `multi_match` on `*` find documents again (#3413).**
+  `multi_match` with `fields: ["*"]`, which is what the native search `q`
+  parameter sends, matched nothing, so every `q` search returned 0 hits. A
+  `*` or `title*` field pattern in `multi_match`, and the unqualified terms of
+  a `query_string` with no `default_field`, now resolve to the mapped `text`
+  and `keyword` fields the pattern names, as in Elasticsearch. Numeric,
+  boolean, date and ip fields are not searched through a pattern. A
+  field-less `query_string` now ranks by BM25 (a per-term `dis_max` over those
+  fields) instead of counting matched terms, before and after `_flush`. A
+  `query_string` with a `default_field` no longer matches other fields in
+  unflushed documents. Because the pattern resolves against the mapping, a
+  field-less or `fields: ["*"]` `query_string` no longer matches through an
+  `index: false` field, a gap listed when `index` on the mapping started to be
+  honoured (`more_like_this` without `fields` still reaches it). A
+  `multi_match` over text and keyword fields now highlights its matches; it
+  highlighted nothing before. With
+  `explain: true`, a field-less clause reports
+  `combine: "other"` only because its terms take the best field, and an
+  opaque field-less `query_string` reports `"sum"`.
+
+- **`_forcemerge` respects the process memory cap and survives a dropped
+  client (#2917, PRs #3395 #3407).** A forced merge was exempt from every memory rule. It now
+  waits out an engaged breaker before it starts, stops (inputs kept) when RSS
+  reaches the process limit or before an input decode that would reach it,
+  and its output write is refused when it would end past the watermark. After
+  two retries it answers HTTP 429 `circuit_breaking_exception` with the
+  numbers, and the index keeps every segment and document. A dropped client
+  no longer cancels the merge half way, leaving an unpublished output on
+  disk: like Elasticsearch, the merge continues and completes. The merge also
+  holds less: the "never worse" LZ4 check sizes a large input chunk by chunk
+  instead of compressing all of it (about 0.6x the merged JSON), the survivor
+  scan borrows each input's rows instead of copying them, and the
+  publish-time warm charges its decode's transient. Measured on 84,600 docs
+  with a 1024-d `dense_vector` (736 MB, 9 segments, load 1-30): peak RSS
+  during `_forcemerge` 4,751 / 4,919 MB before, 4,204 / 4,285 MB after at an
+  8 GiB cap; at a 4 GiB cap main peaked at 4,248 MB (past the cap) and now
+  answers 429 at 4,014 MB; at 5 GiB both complete, peak 4,192 MB before and
+  3,484-4,620 MB after.
+
+- **A `_forcemerge` that is still merging no longer gets a 429 (#3414).**
+  The 429 from #2917 counted every pass in which one batch stopped at the
+  memory limit, even when the same pass merged other batches. A large index
+  that merged part of its batches per pass got a 429 on its third pass, half
+  merged. Only passes in a row that merge nothing now count towards it.
+
+- **Every node a client starts now leads its own session (#3267, PR #3390).** The hub's
+  pack node, background `xerj hub pull`s and the server `xerj brain` boots
+  were only put in their own process group, so they stayed in the
+  terminal's session and could still get SIGHUP (with SIGCONT, once their
+  group was orphaned) when that terminal closed. They now use the same
+  `setsid` spawn as `xerj --detach` and MCP/CLI auto-start: no controlling
+  terminal, stdin closed, output to a log. On Windows they also leave the
+  parent's job when it allows that. When auto-start is off, the MCP
+  "start one with" hint now prints `xerj --detach --insecure --data-dir
+  ~/xerj-data`. A foreground node started from an agent's tool call dies
+  with that call's shell. Flag names are unchanged. The behaviour is
+  written up in [docs/LOCAL_NODE.md](docs/LOCAL_NODE.md).
+
+- **An MCP or CLI call no longer waits 120 s for a node that is shutting
+  down (#3267, PR #3390).** After SIGTERM a node closes its port and then flushes, for
+  ~11 s in one run. An auto-start in that window found `node.lock` held by a
+  live pid and waited for that pid to answer. It never would, so the wait ran
+  the full 120 s and the call failed. The client now starts the node as soon
+  as the old pid exits. A lock holder stopped with SIGSTOP is reported at
+  once with `kill -CONT <pid>`. Unit test: 60.08 s timeout before, 1.5 s
+  after.
+
+- **`xerj autoindex --no-graph` migrates a pre-generation journal in place
+  (#3281).** Re-indexing a folder whose state directory still holds a resume
+  journal from an older release (or from a default graph run) used to stop
+  with "legacy nonempty plan that cannot become generation authority" and a
+  rebuild under a new `--state-dir` and `--prefix`, even with `--fresh`; the
+  field report recovered only by deleting `journal.ndjson` by hand and running
+  `xerj autoindex remove`. The run now keeps the journal as
+  `journal.ndjson.legacy-<ts>`, removes this folder's `<prefix>-*` indices and
+  catalog rows as `remove` does, and rebuilds them from the folder as the first
+  generation, exiting 0. That also clears the `semantic_text` to `text` mapper
+  conflict a `--no-semantic` rerun met on the older prose index. Searches on
+  the prefix see the indices empty until the rebuild finishes. `--dry-run`
+  still only reports.
+
+- **`profile: true` requests always run fresh again (#3315, #3020, PR #3382).** Since
+  #3315 a repeated identical profile request was answered from the
+  whole-response cache, with the first run's timings. Profile requests now
+  never use that cache, as in ES. `profile.shards[*].request_cache` is kept
+  and always reads `"bypass"` on a profile response.
+
+- **Searches no longer wait on WAL and snapshot fsyncs while bulk writes run
+  (refs #3324 #3331 #3351, PRs #3352 #3385).** Three code paths held the collection-publication
+  bracket (every search on the index waits while it is open) across disk
+  waits. A flush kept its bracket open through post-publish maintenance
+  (snapshot fsync, WAL rotate and prune). `_bulk` opened its bracket before
+  appending to the WAL, so it waited inside the bracket for a WAL shard
+  lock that WAL maintenance and the batched fsync held across fsyncs. The
+  flush bracket now closes when the segment is published, and `_bulk`
+  appends to the WAL before opening the bracket. WAL maintenance and the
+  `wal_batch_ms` fsync now fsync without holding the shard lock: the next
+  generation's file is created and synced first, and only the rename runs
+  under the lock. The same fsyncs still happen, so durability does not
+  change. A WAL write error no longer poisons the index. Measured over 3
+  runs each, 60 s, 300k preload plus a closed-loop 5,000-doc auto-id writer,
+  ext4: p99 over all reads went from 204-265 ms to 40-85 ms (load 25-50).
+  With a `dd` fdatasync neighbour on the same disk it went from 260-305 ms
+  to 45-60 ms, and the longest all-op stall from 2.3-4.2 s to 0.7-1.5 s
+  (load 14-46). Writer throughput went from 34-50k to 53-66k docs/s.
+  Holds and waits of 1 s or more (`XERJ_STALL_TRACE_MS` sets the threshold)
+  are now logged at WARN with the holder's call site.
+  A merge also disarms its inputs (five fsyncs) before it opens the
+  bracket, option 1 of the two on #3351, which stays open for option 2:
+  bracket held per merge, median 2243-2566 ms → 363-875 ms over 3 runs
+  each (load 38-67).
+
+- **A `range` bound under `format: date_optional_time` (or
+  `date_optional_time_nanos`) whose year is too far from 1970 for epoch
+  milliseconds is an `illegal_argument_exception`**, as in Elasticsearch
+  8.18: `lte: 522000000` (the year 522000000) answers 400 with root cause
+  `illegal_argument_exception`, "date[...] is too far in the future to be
+  represented in a long milliseconds variable" (or "past"). It was a
+  `parse_exception`. Only a bare year is covered: a value that does not
+  parse at all and the strict formats keep `parse_exception`, as in
+  Elasticsearch, and so, unlike Elasticsearch, do such a year followed by a
+  month (`522000000-01-01`) and a `uuuu` pattern. (PR #3454, thanks
+  @jelbirt.)
+
+- **Short Chinese, Japanese, and Korean document bodies are searchable
+  after autoindexing (#3330).** Autoindex now maps these bodies as text
+  even when they lack whitespace. Re-index previously affected folders
+  with a fresh prefix and state directory.
+
+- **A point-in-time search that also names an index is refused with a
+  400**, as Elasticsearch 8.13 refuses it (`action_request_validation_exception`,
+  "[indices] cannot be used with point in time. Do not specify any index with
+  point in time."). `POST /{index}/_search` with a `pit`, and an `_msearch`
+  item with a `pit` whose header or `/{index}/_msearch` path names an index,
+  searched the PIT's indices and ignored the named ones. One such `_msearch`
+  item fails the whole request, and the reason lists every such item.
+  `/_search` and `_msearch` items that name no index run as before.
+  (PR #3398, thanks @jelbirt.)
+
+- **A collapsed `_search` or `_msearch` whose `collapse.inner_hits` block has
+  no `name` is refused with a 400**, as Elasticsearch 8.13 refuses it
+  (`x_content_parse_exception` caused by `illegal_argument_exception`
+  "inner_hits must have a [name]..."). `_search` ran the search and listed
+  the group's hits under a made-up `inner_hits` key; `_msearch` ran it
+  ungrouped. Every entry of an `inner_hits` array is checked; one unnamed
+  block fails a whole `_msearch`. (PR #3321, thanks @jelbirt.)
+
+- **`dynamic: false` and `dynamic: strict` work as in Elasticsearch
+  (#3514, PR #3552).** The mapping root's setting was stored but never
+  applied. Under `false`, `term r: 3` on an undeclared field found 1 doc,
+  `exists r` 6 and `terms r` 6 buckets; all now find nothing and the field
+  is not in `GET _mapping`, in the memtable and after `_flush`. Under
+  `strict`, `PUT {z: 1}` answered 201 and now answers 400
+  `strict_dynamic_mapping_exception` with ES's sentence. An object's own
+  `dynamic` overrides its parent's. Not covered yet (follow-up): an
+  object-level `false` under a `true` root, `dynamic: runtime` (mapped
+  like `true`), and masking in `filter` / `filters` / `adjacency_matrix`
+  aggs and `fields`.
+
+- **Full-text queries on an unmapped sub-field find nothing (#3515, PRs
+  #3527 #3534).** `match title.raw` where `title` is dynamic `text` with
+  only `.keyword` returned 0 hits before `_flush` and searched the parent
+  `title` after it; `constant_score` and other doc-scan routes did so on
+  both sides. Every route now returns no hits, as ES does. Thanks
+  @wasabihu.
+
+- **Filter-context scores match ES in every state (#3524, PR #3567).**
+  `bool{filter, boost: 2}` scored 2.0 (ES: 0.0); a no-`must` `bool` whose
+  `should` did not match scored 1.0 (ES: 0.0); a memtable doc under
+  `constant_score{boost: 3.5}` scored 1.0 on a sorted page while segment
+  docs scored 3.5. A page's order no longer changes at `_flush`. A numeric
+  `range` filter with `should` clauses and no `must` now uses the FTS path
+  on segments: at a range that admits 20% of 200k docs, p50 81.4 ms →
+  9.1 ms (load 2.8-3.7), same hit totals.
+
+- **One-letter `match` and range-filter `bool`s keep their hits after
+  `_flush` (#3507, PR #3518).** `bool{must:[match t: "a"], filter:[range]}`
+  returned 3 hits from the memtable and 0 after `_flush`, and
+  `must_not: match "a"` excluded nothing. Two more flushed-path `bool`
+  bugs found by a new randomized parity test are fixed too (a skipped
+  filter left `should` required). All four probe shapes now give ES's
+  counts in both states.
+
+- **A count shortcut no longer cuts the stored scan short when scores
+  differ (#3497, #3509, PRs #3502 #3521).** `bool{should:[term, range]}`
+  took its count from doc values and kept earlier, lower-scoring docs:
+  over 90 segments `size: 1` returned `d00001` where the full order starts
+  with `d00003`. The scan now stops early only when a per-clause score
+  bound proves the rest cannot win (WAND/MaxScore style). `bool should
+  [term, range]` runs in 12.8-19.5 ms; the first correct version took
+  291-458 ms (load 28-52).
+
+- **A multi-index `terms` aggregation picks the global top terms (#2935,
+  PR #3361).** Each index cut to `size` before the merge, so `size: 1`
+  over two indices returned two buckets, `[1, 2]`, where the true top is
+  `3` with 18 docs. Each index now sends bounded candidates to a
+  coordinator. Built on @parijat1222q's #2957; thank you.
+
+- **Multi-index `value_count` is an integer and geo grids count returned
+  cells (#3399, #3400, PR #3404).** `value_count` over two indices returned
+  `105.0`; it returns `105`. `geotile_grid` and `geohash_grid` stopped
+  adding cells at `search.max_buckets` and dropped the rest silently; they
+  now apply the cap after the `size` cut and answer 400
+  `too_many_buckets_exception` past it, as #3362 does for `terms`.
+
+- **CJK hits are highlighted (#3322, PR #3326).** A Han, kana or Hangul
+  neighbour now ends a word for the highlighter, so `北京` inside
+  `我喜欢北京的天气` is tagged; before, CJK fields had no highlight. Latin
+  rules are unchanged. The same PR stops a node answering `503
+  node_starting_exception` after `/health/ready` was already 200 (#3323).
+
+- **A node stops on one SIGINT or SIGTERM in bounded time (#3418, PR
+  #3441).** A SIGINT during startup could be dropped (a node served on for
+  94 s after it), and a second signal was swallowed. The handler is now
+  installed before the engine opens; the first signal gets one budget,
+  `--shutdown-timeout` / `XERJ_SHUTDOWN_TIMEOUT_SECS` (default 30 s); a
+  second signal exits at once with 130 (SIGINT) or 143 (SIGTERM); a forced
+  exit fsyncs pending WAL batches first. Second SIGINT 1 s after the first:
+  30.1 s → 1.0 s to exit.
+
+- **Object storage flushes no longer hang (#3353, PR #3384).** tokio
+  1.52.0's `spawn_blocking` could leave a task waiting with an idle thread,
+  and `object_storage_e2e` hung at the 300 s flush budget in 10 of 50 runs.
+  `Cargo.lock` moves to tokio 1.53.2: 0 of 50 hang.
+
+- **`xerj search` on a code file puts the matching symbol before the file
+  record (#3378, PR #3387).** The whole-file record matched every word, so
+  a question about what a function does landed on it; the CLI now runs one
+  bounded extra pass for that file's symbols (the MCP `xerj_search` does
+  not get it yet, follow-up). Installers re-run while an MCP client keeps
+  `xerj.exe` running now rename the running file aside, or print `already
+  up to date` when nothing changed (#3379).
+
+- **The console's empty Corpus page names the served data directory
+  (#2409, PR #3313).** `GET /_xerj-console/api/v1/knowledge` returns
+  `data_dir` (owner and admin sessions only) and `data_dir_hint`, and the
+  empty state shows them, so a node started on a new data directory says
+  where it is looking.
+
+- **The autoindex status line keeps legacy dataset counts in a mixed
+  catalog (#3059, PR #3154).** A catalog with one untagged dataset and one
+  from an older run returned no datasets, so the summary dropped the
+  dataset count. Untagged docs are kept when no doc matches the latest
+  run. Thanks @Ganesh2325.
+
+- **Helm `NOTES.txt` reads the admin key from the real data directory
+  (#3461, PR #3485).** The notes said `/var/lib/xerj/admin.key`; the key is
+  at `/data/admin.key`. One value, `persistence.mountPath` (default
+  `/data`), now sets `--data-dir`, the volume mount and the notes.
+
+## [1.0.0-rc.104] - 2026-11-18
+
+**rc.104: rc.103 on every platform.** rc.104 is the rc.103 code with the
+macOS and Windows builds that rc.103 could not ship. No pull request merged
+to `main` between the rc.103 cut (`0de7653b`) and this one, so the engine,
+the model crates, the model bundle and the serve rule are exactly those of
+rc.103; the only source change is the version string. Everything in the
+rc.103 section below (the rc.101 field-report fixes #3287 #3289 #3290 #3291
+#3292, the 2026-11-18 fix sweep, the contributor ES-compatibility wave)
+ships in rc.104 on all platforms.
+
+### Upgrade notes
+
+- **All platforms, marked latest.** rc.104 ships eight targets: Linux x86_64
+  and aarch64 (glibc and musl, `.deb` for both glibc targets), macOS x86_64
+  and aarch64, and Windows x86_64 and aarch64, plus the rc.102 model bundle
+  under the rc.104 name. It supersedes v1.0.0-rc.103, which was published
+  Linux-only; GitHub releases on this repository are immutable once
+  published, so the macOS and Windows builds could not be added to rc.103.
+  `releases/latest` and the installer move from v1.0.0-rc.101 to rc.104.
+- **Data directories, provenance and the opt-in model flag** are as stated
+  for rc.103 below: on-disk format 4 (an rc.101, rc.102 or rc.103 data
+  directory opens unchanged); binaries built from a private tree (public
+  `main` plus the XERJ-Query engine lanes plus the **Proprietary** model
+  crates `xerj-infer`, `xerj-serve` and `xerj-exec`); `/_facts` answers 404
+  `xerj_query_not_enabled` unless `--facts-model-dir <DIR>` is set.
+
+### Changed
+
+- Version `1.0.0-rc.104`; landing footer stamps follow.
+
+## [1.0.0-rc.103] - 2026-11-18
+
+<!-- notes-exempt: #2956 #2974 #3004 #3027 #3041 #3045 #3046 #3068 #3072 #3107 #3110 #3112 #3124 #3132 #3139 #3144 #3147 #3150 #3151 #3242 (CLA signatures and the .contributors list only) -->
+<!-- notes-exempt: #3251 (README hero only, no shipped-binary change) -->
+<!-- notes-exempt: #3001 (research scoring script for ask-plan macro-F1, not in the binary) -->
+
+**rc.103: the rc.101 field-report fixes, the 2026-11-18 fix sweep, and a wave
+of Elasticsearch-compatibility fixes from contributors.** Five lanes answer
+the rc.101 field reports (#3287, #3289, #3290, #3291, #3292): a stopped local
+node starts again on its own, a zero-hit search says why, `xerj def` checks
+hits against the files on disk, `DELETE` of an index no longer fails while
+its files are held, and `match_phrase` matches dotted identifiers under the
+`code` analyzer. The fix sweep (#3263, #3264, #3265, #3266) adds a token
+budget to memory recall, stubs lockfiles by default, makes small-index kNN
+and hybrid search faster, and lowers `_forcemerge` memory on vector indices.
+The model, its bundle and its serve rule are those of rc.102.
+
+### Upgrade notes
+
+- **Linux only, not marked latest.** rc.103 ships Linux binaries (x86_64 and
+  aarch64, glibc and musl, `.deb` for both glibc targets) and the rc.102
+  model bundle under the rc.103 name. macOS and Windows builds need the
+  release workflow, which cannot run for this release; macOS and Windows
+  users stay on v1.0.0-rc.101, which `releases/latest` and the installer
+  keep serving.
+- **Data directories.** rc.103 keeps the rc.101 storage defaults (ZPS4
+  postings, row-dictionary stored text, on-disk format 4), so an rc.101 or
+  rc.102 data directory opens unchanged. The storage and ingest lanes are
+  still not on public `main` (carried forward from rc.101 and rc.102): a
+  build from public `main` writes format 3 and refuses a format-4 directory.
+- **Provenance.** The rc.103 binaries are built from a private tree: public
+  `main` at `5a449f4b` plus the XERJ-Query engine lanes plus the model crates
+  `xerj-infer`, `xerj-serve` and `xerj-exec`, which are licensed
+  **Proprietary** and ship as binary + model bundle only. The Apache-2.0
+  LICENSE covers the engine source on `main`.
+- **XERJ-Query stays opt-in.** The flag is `--facts-model-dir <DIR>` (or
+  `XERJ_FACTS_MODEL_DIR`); without it every `/_facts` path answers 404
+  `xerj_query_not_enabled`.
+- **`DELETE /<index>` moves the directory to `<data-dir>/_trash/` first**
+  and removes it there; a removal that fails is retried in the background
+  and at the next boot (#3292). An index cannot be named `_trash`.
+- **Hybrid search legs run in parallel** on the multi-thread runtime (#3265).
+  `XERJ_HYBRID_PARALLEL_LEGS=0` restores the single-thread join.
+- **MCP search tools drop embedding arrays from `_source`** and say so in
+  `_xerj.hints` (`vectors_omitted`); `include_vectors: true` keeps them
+  (#3289). Detection is by shape: an array of at least 8 numbers with a
+  fraction, so a long float time series is dropped too unless asked for.
+- **`xerj_memory_recall` is budgeted** at 8,000 words by default, like the
+  search tools (#3263).
+- **Lockfiles are stubbed by default** in `xerj autoindex`
+  (`--no-default-stubs` turns full extraction back on) (#3264).
+
+### Added
+
+- **A stopped local node starts again on its own** (#3290, refs #3267, which
+  stays open for macOS/Windows verification and the installer wording). The
+  server writes `<data-dir>/node.launch.json` after it binds; when a loopback
+  client (`xerj mcp` node-backed tools, `xerj search`, `def`, `code`,
+  `batch-search`, `autoindex map`) finds the port closed, it starts the node
+  that last served it, detached, and waits for a real answer before the call.
+  `XERJ_NO_AUTOSTART=1` or `xerj mcp --no-autostart` turns it off; a
+  non-loopback URL is never started. `xerj --detach …` starts a node in the
+  background and prints its url, data dir, log and stop command. Not run on
+  macOS or Windows.
+- `xerj status [--prefix p] [--json]` (#3291): when a prefix was indexed, the
+  commit then and now, the changed files and a verdict. `xerj_map` adds
+  `index_runs` with the same commits.
+- Code extraction for assembly (`.s`, `.S`, `.asm`: labels, exported
+  functions, macros and constants), GDScript (`.gd`) and K&R C definitions
+  without a return type (#3291).
+- `_reindex` accepts several source indices and wildcards (#2921).
+- `scripts/release-sha256sums.sh` builds one `SHA256SUMS` from a release's
+  per-asset `.sha256` files, and the release workflow publishes it (#3287).
+- A zero-dependency Node.js semantic and hybrid search recipe (#3067).
+- `xerj-autoindex`: detect OpenSpec (`openspec/`) and `github/spec-kit` (`.specify/`, `specs/<feature>/spec.md`) layouts and route specs, constitutions, and ADRs into a dedicated `<prefix>-specs` corpus by default (#2966).
+- `xerj-autoindex`: add `--worktree shared|isolated` so parallel agents in linked Git worktrees either share one main-checkout index (`ax-<repo>`) or keep an isolated per-worktree index (`ax-<repo>-<worktree>`) without lock contention or prefix collisions (#2967).
+- Configurable, deterministic plain-text writing review primitive in
+  `xerj-common` (#2970, refs #2765): phrase, length, repetition, hedging and
+  syntactic source-citation checks with stable line notes. This is a library
+  foundation; recipe-runner and MCP integration remain pending #2762.
+
+### Changed
+
+- **Small-index kNN and hybrid search** (#3265, fixes #3006 and #3016, refs
+  #3018). An unfiltered kNN over at most 10,000 KiB of stored f32 vectors
+  (3,333 vectors of 768 dims) scans exactly instead of walking the graph;
+  only the requested page is hydrated, not the whole `k` pool; a single ES
+  top-level `knn` clause no longer raises the engine page to `k` when nothing
+  re-ranks afterwards; the two hybrid legs run on their own threads. RRF
+  refuses a non-numeric or negative leg `weight` and an invalid `k` with 400
+  (they were silently 1.0 and 60), and accepts `rank_constant` as the ES name
+  for `k`. Measured in #3265 on public `main` (721 docs, 768-d, `query.knn`
+  k=300, size 10): server `took` 29 ms to 0-1 ms; not re-measured on the
+  rc.103 binaries.
+- `xerj_memory_recall` takes `max_tokens` and is budgeted by default at 8,000
+  words, like the search tools (#3263, carries #2958).
+- `xerj autoindex` stubs the eight common lockfiles by default
+  (`--no-default-stubs` restores full extraction), and an explicit `--stub`
+  is now honoured on the `--no-graph` route too (#3264, fixes #2439). The
+  catalog commit after the read-back is its own progress phase,
+  `finalize-catalog-commit`, and names a request that takes 5 s or more;
+  progress lines count terminal cells, so CJK paths keep their width; an
+  empty `autoindex map` names the node's data directory; sitemap dates come
+  from one `git log` walk (fixes #3226). The Windows stall behind #2929 is
+  not reproduced and stays open.
+- `--exclude` applies during the walk (#3287, fixes #3280): excluded files are
+  never stat'ed and `<dir>/**` prunes the directory. Measured in #3287 on
+  Linux tmpfs with 200k excluded files: 1.67 s to 0.48 s. A large excluded
+  directory with no `<dir>/**` glob is still read in full. Not measured on
+  Windows, where #3280 was reported.
+- Hub packs: one shared member and unpacked-size cap for the builder, the
+  catalogue and the client, which names the real count and the cap (#3287,
+  fixes #3283).
+- Benchmark recipes switch the query cache off and report its hits (#3255,
+  refs #3020).
+- With no `search.max_buckets` set, the node's `limits.max_buckets` (default
+  65536) now also caps the total buckets a `_search` or `_msearch` response
+  keeps across its whole aggregation tree, as Elasticsearch's default does.
+  Before, it capped each aggregation on its own, so a response could keep
+  more buckets in total.
+
+### Fixed
+
+- **`DELETE /<index>` no longer answers 500 while the index's files are still
+  held** (#3292, fixes #3274). The index is unregistered first, merges stop,
+  the delete waits up to 3 s for other handles, then the directory is renamed
+  to `<data-dir>/_trash/<name>-<uuid>` and removed there; a failed removal is
+  retried for about 10 minutes and swept at boot. Measured in #3292: DELETE
+  200 in 422 ms after a SIGKILLed autoindex, `_trash` empty after. The NFS
+  case is covered by a test, not reproduced live.
+- **`match_phrase` on a dotted identifier under the `code` analyzer** returned
+  0 hits after a flush (#3292, fixes #3285). `PhraseQuery` takes per-term
+  positions, so tokens the analyzer stacks at one position match there.
+  `request.client.host` and `client.host` now match before and after flush.
+- `record_count` and a `match_all` total differed by the file-card anchors;
+  `xerj_map` and `xerj autoindex map` now report `count_units` and a per-index
+  `files` count (#3292, fixes #3275).
+- **Headless first launch aborted with exit 134** when stderr could not be
+  written (`2>/dev/full`, a closed fd) (#3290, fixes #3276). Prints are
+  fallible, closed fds 0-2 point at `/dev/null`, and the setup link is also
+  written to `<data-dir>/owner-claim.txt` (mode 0600).
+- The auto memory tier adds the memory the node holds at boot to its write
+  breaker (#3290). Partial fix of #3277, which stays open: the facts-model
+  preload does not reserve its own RSS yet.
+- `xerj def` and MCP `xerj_def` check hits against the files when the index
+  is stale (#3291, fixes #3268): a moved declaration is re-anchored
+  (`reanchored: true`), a deleted one is dropped, and a definition not yet
+  indexed is found by parsing the changed files read-only (`unindexed: true`).
+  Assembly (fixes #3270) and GDScript (fixes #3271) are indexed as code.
+- **A zero-hit search says why** (#3289, fixes #3269): MCP `xerj_search` adds
+  `zero_hits_reason` (`no_index` or `no_match`) and a hint naming the closest
+  prefix; the CLI's missing-prefix line ends with `closest: <p>`.
+- A `query` string holding a JSON object is read as DSL, and hybrid,
+  semantic and vector search keep `_source` (#3289, fixes #3272). When a node
+  refuses `?savings=false`, the CLI retries once without it and says what the
+  node is (#3289, fixes #3273). A bad `xerj_batch_search` item fails on its
+  own with the keys it accepts (#3289); the Windows `_msearch` timeout in
+  #2497 is not reproduced and stays open.
+- The installer checks every tool it needs up front and exits 2 naming all
+  missing ones, resumes the model bundle download with a 30 s stall timeout,
+  and `get.ps1` prints the full path to `xerj.exe` (#3287, fixes #3278).
+  `get.ps1` was not run (no PowerShell on the build host). A refused
+  download names the HTTP status and prints a manual install (#3062); the
+  rest of #2460 stays open.
+- A full data-dir drive is named in one sentence (drive, used %, flood stage,
+  how much to free, the `--data-dir` fix): first stderr line of autoindex,
+  `disk_hint` in the budget JSON and `xerj_index_budget`, and a node WARN
+  when flood stage engages (#3287, fixes #3282).
+- `xerj index` retries memory-breaker rejections and exits 1 when documents
+  are lost (#2991). It used to drop the batch and exit 0.
+- Cluster: a replica that misses a write the primary applied leaves the
+  in-sync set (#2993).
+- `PUT /_bulk` and `PUT /{index}/_bulk` are accepted (#3037, fixes #3036).
+- Auth secrets are redacted from debug and serialized config output (#3149,
+  fixes #3057).
+- Large scalar string fields in extracted JSON are capped at
+  `NESTED_JSON_FIELD_MAX` (#3115, fixes #3058).
+- `xerj feedback` keeps `--title` and `--filed-alongside` in its
+  ready-to-run commands (#3106, fixes #3061).
+- Fused BM25 file and symbol hits report the fused `hits.total` and relation
+  (#3071, fixes #3060).
+- Autoindex: quarantining changed content replaces its junk status (#3026);
+  the remove that rebuilds a folder after a record-count abort is named
+  (#2907, fixes #2669); a first run is pointed at the existing data dir
+  (#2953, fixes #2941); `.luau` is Lua code end to end (#2955, fixes #2940);
+  `xerj code` accepts dot-leading repo names such as `.tmux` (#2952, fixes
+  #2939).
+- Elasticsearch-compatibility fixes from contributors, each matching ES 8:
+  clear-scroll that frees nothing answers 404 (#2914); `?create=true` on the
+  three template PUTs (#2930) and ES's names on template GET and DELETE
+  (#2931); date min/max keep their format across indices (#2943); stats
+  (#2948) and composite pages (#2949) reduce over every participating index;
+  integer `_search` URL params are bounded (#2960); closing a PIT id no node
+  issued is refused (#2961); `exists` on `_source` is refused (#2962);
+  `extended_stats` `sigma` is validated (#2963); search parameters ES 8
+  refuses are refused (#2964); a negative `track_total_hits` reads as in ES 8
+  and the query cache is keyed per tracking mode (#2973); `indices_boost`
+  keys resolve before searching (#2977); `weighted_avg` fails on a
+  multi-valued weight (#2981); a `fields` format on a type that cannot format
+  is refused (#2986); percentile aggregations on a non-numeric field are
+  refused (#2989); `search.allow_expensive_queries` is honoured (#2996); a
+  `buckets_path` that reaches no number is refused (#2997); regex
+  include/exclude on a non-string `terms` field (#3008), a `reverse_nested`
+  path that is not a parent (#3009), collapse with `search_after` unless
+  sorted on the collapse field (#3010), match queries and aggregations on a
+  lookup runtime field (#3011) and a script on `matrix_stats` (#3012) are
+  refused with ES's errors.
+- **`_forcemerge` on a vector index no longer holds a parsed copy of every
+  vector (#3266; partial fix of #2917, which stays open because forced
+  merges are still exempt from the yield rules; refs #2427).** The stored-section encoder and decoder kept
+  array and object fields (a 1024-d `dense_vector` in `_source`) as one
+  `serde_json::Value` per number for the whole segment. They now keep those
+  columns as row JSON text, and at the same zstd level the encoded and
+  decoded bytes are identical to before (tested). The
+  explicit-forcemerge long-effort zstd candidate drops from level 19 to 12
+  above 16 MiB per column and to 9 above 128 MiB, keeping long-distance
+  matching. On a 12,000-doc, 101.7 MB, 1024-d index merged from 2 segments to
+  1: peak RSS 1,770 MB → 885 MB and 144 s → 15 s at the auto cap; at a
+  1,200 MB cap 2,318 MB (7 breaker engages) → 776 MB (none). The merged
+  segment is 1.8% larger (89.4 → 91.0 MB). Those numbers were measured on
+  public `main`. In the rc.103 binaries a JSON column of 256 KiB or more is
+  written as row blocks when they come out smaller than LZ4 over the whole
+  column (the rc.101 storage default; `XERJ_STORED_ROW_BLOCKS=0` turns it
+  off), and the row text is cut into those blocks without parsing it. The
+  rc.103 binaries were not re-measured.
+- **Cluster: each index routes documents with its own shard count (#2992).** The shard
+  router used one hash width for the whole cluster, set to the widest plan, so
+  creating an index with more shards (for example after a fourth node joined)
+  re-bucketed every older index: acknowledged ids answered 404 and new writes
+  landed on a shard the older index's plan does not have. The width is now
+  per index, derived from that index's own plan. A write to a planned shard
+  that has no primary is refused with 503 `shard_not_assigned_exception`
+  instead of being stored on the node that received it. Documents already
+  misplaced on a running cluster are not moved by this fix.
+- A newly elected cluster leader now appends a no-op entry of its own term
+  (Raft §5.4.2, §8), so a log tail left uncommitted by the previous leader
+  commits right after the election instead of waiting for the next client
+  write; before this, a metadata write interrupted by an election stayed at
+  commit=0 and timed out. A leader that cannot persist the no-op steps down.
+  The rc.101 "Fixed" note that claimed this was premature: no such code
+  shipped in rc.101, and the fix lands here (#2987). The same bug was a main
+  cause of the `log_catchup` CI flake; those tests now re-propose a write only
+  when a leader change dropped it.
+- `xerj autoindex` and `xerj feedback` check the node identity before querying
+  the autoindex catalog, so an unrelated HTTP service on the default port
+  does not trigger catalog retries. Feedback still drafts a report when catalog
+  autofill is unavailable and now warns when its endpoint ignores `XERJ_URL`.
+  Use `--url` to select the node explicitly ([#2942](https://github.com/xerj-org/xerj/issues/2942)).
+- `xerj-sources` refuses a percent-encoded password in a source URL without
+  echoing it, and turns truncated `R`, `T` and `D` wire frames into errors
+  instead of panicking (#3013).
+- `xerj autoindex <path> --facts <namespace>` resets its local `VersionState`
+  journal when the target namespace on the node is absent or empty (`GET
+  /_facts/<ns>` returns `404` or `records: 0`), so re-indexing into a recreated
+  node writes the rows instead of skipping them as unchanged, and escapes tabs,
+  newlines and backslashes in `doc_id` when writing and replaying `.journal`
+  files (#3130).
+- Incremental autoindex and watch passes (#3069) accept an edited file that becomes
+  identical to another indexed file. The existing content group keeps its
+  identity and gains the path as an alias; the superseded group is retired
+  instead of failing with conflicting content and path identities.
+- `search.max_buckets` set through `PUT _cluster/settings` (#3073) now caps the
+  aggregation buckets of `_search` and `_msearch`, as in Elasticsearch 8. It
+  was stored and returned by `GET _cluster/settings` but never read, so
+  `_search` kept answering 200. The buckets the response keeps are counted
+  across the whole aggregation tree, nested buckets included, with at most
+  `size` counted for `terms`, `significant_terms`, `significant_text`,
+  `multi_terms`, `composite` and the geo grids. A count over the limit is a
+  400 `too_many_buckets_exception` carrying `max_buckets`; transient wins over
+  persistent. A composite `size` over the limit (10 when not given) is
+  refused, and an `_msearch` item over it fails on its own. The node's
+  per-aggregation cap from `limits.max_buckets` still applies too, so a
+  setting above it does not raise that cap. `_async_search`,
+  `_search/template` and `_msearch/template` do not read the setting yet.
+- The CSV extractor now caps one record at 16 MiB of decoded bytes (issue [#3201](https://github.com/xerj-org/xerj/issues/3201)). A quoted field may span newlines, so a single record could previously be as large as the whole input stream: the parser buffered it all before returning it. An oversize record is now counted as junk and extraction stops there, with the records before it still indexed; an oversize header row junks the file instead of failing it, so one hostile file cannot abort the whole autoindex run.
+
+## [1.0.0-rc.102] - 2026-11-06
+
+<!-- notes-exempt: #2971 #2972 #2976 #2978 #2980 #2990 #3032 #3034 (site, blog, donation and README/AGENTS pages only, no shipped-binary change) -->
+<!-- notes-exempt: #3031 (CI test-only: the /get privacy test clock) -->
+
+**rc.102: the XERJ Query-1 serve rule R8, a guard against counts the counting
+path cannot express, and the rc.102 public window.** The model bundle that
+ships with this release, `candidate_a_s47_r8`, holds the same weights as
+rc.101's `candidate_a_s47` (every weight file has the same sha256) and changes
+only how answers are served: rule R8 (details under Changed). On XERJ Score v2
+(credit measured against Opus 5.5 = 100), on the four development families
+`teacher_dev`, `bench_select`, `s1b_dev` and `d1_select` (400 items each,
+1,600 in all), seed 47 moves from **90.29 to 94.69** (+4.40, 95% interval
++3.32 to +5.64, paired world-cluster bootstrap); seeds 11 and 29 move +3.95
+and +4.17. These are development items, and R8 was chosen from a diagnosis of
+those same items, so 94.69 is an in-sample number, not a held-out one. Wrong
+answers rise on every seed: 9 to 10 of 1,600 on seed 47, 12 to 15 on seed 11.
+The one held-out read is the fresh_v1 set, read once on 2026-11-04 and
+re-scored under R8 without a second read: Net 0.3333 to 0.3481, right 112 to
+118, wrong 11 to 12. Robustness to new wordings and fresh-set counting are not
+separately measured. The engine serves the evaluated rule exactly: on the
+merged rc.102 tree the engine's rows for all 1,600 development items give the
+same served outcome as the evaluation's Python rows (1,600 of 1,600; 284 rows
+differ only in the raw status, `UNKNOWN` versus `UNSUPPORTED`, and both are
+declines). Without `--facts-model-dir` a node is the node rc.101 was.
+
+### Upgrade notes
+
+- **Cluster: upgrade every member before restarting the ring.** The leader
+  no-op is a new Raft log entry type (`"Noop"`). A member still on an older
+  build cannot decode it and will not accept the log of a new-build leader,
+  so a mixed-version cluster must not run with a new-build leader. Stop and
+  upgrade all members, then start them. Once a new build has written a
+  no-op, an older build fails to open that data directory's Raft log
+  ("decode raft entry"), so there is no downgrade in place.
+- **The rc.102 bundle needs an rc.102 binary.** rc.101 refuses its
+  `bundle.json` (unknown rule `decline_v2_r8`, model state `unavailable`).
+  The rc.102 binary still loads the rc.101 bundle and serves it under
+  `decline_v2` with partner agreement, byte for byte as before.
+- **Counting no longer waits for a partner under R8.** With the rc.102
+  bundle a count is served when the question routes to counting, the hard
+  checks pass and the engine answers; the partner model does not run, and
+  `partner_agreement` is `null` instead of `true`. Read `final_status` and
+  `final_answer` as before.
+- **Data directories.** rc.102 keeps rc.101's storage defaults (ZPS4
+  postings, row-dictionary stored text, on-disk format 4), so an rc.101 data
+  directory opens unchanged. The one-way upgrade from rc.100 described under
+  rc.101 still applies to a directory rc.100 last wrote. Not done in this
+  window, and carried forward: rc.101 said its storage and ingest lanes would
+  reach public `main` before rc.102. They have not; they are in the private
+  build tree only, and a build from public `main` still writes format 3 and
+  refuses a format-4 directory.
+- **Provenance.** The rc.102 binaries are built from a private tree: public
+  `main` at `34a2f244` (this window's merges) plus the XERJ-Query engine lanes
+  plus the model crates `xerj-infer`, `xerj-serve` and `xerj-exec`, which are
+  licensed **Proprietary** and ship as binary + model bundle only. Those
+  crates are not Apache-2.0 and are not in the public repository; the
+  Apache-2.0 LICENSE covers the engine source on `main`.
+- **XERJ-Query stays opt-in.** The flag is `--facts-model-dir <DIR>` (or
+  `XERJ_FACTS_MODEL_DIR`); without it every `/_facts` path answers 404
+  `xerj_query_not_enabled`.
+
+### Added
+
+- `xerj autoindex <path> --facts <namespace>` writes table rows as XERJ Query-1
+  facts: SQLite files, SQL dumps, CSV/TSV and XLSX (#2988). Each row is one subject
+  whose `subject_id` is the key column (`id`, `<table>_id`, … or `--key`), each
+  other column one typed fact quoting the row, so counting questions engage
+  without hand-written facts. Re-runs write only changed rows (withdraw the old
+  version, write the new one) and withdraw removed rows; unchanged rows are a
+  no-op. Measured on rc.101: 1,000 rows → 6,000 facts in 0.36 s; "How many
+  people have office Berlin?" → 366 via `path: counting` with partner
+  agreement (gold 366). The mapping is a per-row-change function
+  (`facts_rows::RowFactMapper::map_change`) so streamed sources can reuse it.
+- Live Postgres sources inside the node (#2984): `xerj connect
+  postgres://…` snapshots the chosen tables in a consistent snapshot, then
+  applies every insert, update, delete and truncate through logical
+  replication, survives restarts and resumes from its acknowledged LSN.
+  HTTP `GET /_xerj/sources`, `GET|PUT|DELETE /_xerj/sources/{name}`; MCP tool
+  `xerj_sources` (the MCP lists 21 tools without the hub key, 24 with it).
+  Measured in that PR on an x86_64 laptop (32 threads) against Postgres 16 on
+  the same host: a 1,000,000-row table snapshotted at 54,776 rows/s;
+  commit-to-readable p50 16.9 ms, p95 26.6 ms over 6,000 samples at 991
+  commits/s; after a `kill -9` mid-stream, 27,696 rows = 27,696 docs with 0
+  missing, extra, stale or duplicate. See `docs/LIVE_SOURCES.md`.
+- `xerj autoindex` indexes zip, tar, tar.gz/tgz and tar.zst archives, one
+  level deep, refusing absolute and `..` member paths, links and special
+  files, with byte, member and expansion-ratio caps (#2982). `xerj sources
+  [--json]` and `docs/SOURCES.md` list every way to get data in.
+- Cohere Rerank as a second `_search` reranking provider, `"rerank":
+  {"provider": "cohere"}`, off until an operator sets a key; the endpoint is
+  configurable so document text can stay on a private Cohere deployment
+  (#2985). See `docs/RERANK.md`.
+- Cohere examples (#2983): an embedder config for Cohere's OpenAI-compatible
+  route, a stdlib Command RAG example whose citations resolve to file and
+  page, and the XERJ tools as a Cohere Chat v2 tool schema. Replay-tested
+  against a mock Cohere API; no live Cohere run yet.
+- The rc.101 documentation set and `/get --with-model` (#2969): the
+  `/_facts` API, model bundle and quickstart pages, and an installer flag that
+  fetches the model bundle with the binary and checks its sha256.
+
+### Changed
+
+- **Serve rule R8 (opt-in per bundle; the rc.102 bundle opts in).**
+  `bundle.json` may name `facts.rule = "decline_v2_r8"` and
+  `counting.signal = "H"`. Under `decline_v2_r8` the facts path serves the
+  raw program's answer where `decline_v2` would have declined it with policy
+  code `D2C_COUNT_COMPARISON` or `D2D_TYPE_DATE`; every other code declines as
+  before. Under signal `H` a count is served on its own hard checks, without
+  the partner model. A bundle that names neither keeps `decline_v2` and
+  signal `A`. The rule and its numbers are summarised at the top of this
+  section.
+- XERJ Query-1 launch claims corrected across the site, README and docs after
+  a review of 1,370 statements on 13 surfaces (#3023): latency is answer time
+  against Messages API time, never CLI start-up; the accuracy headline names
+  its scope (each question's own records given, development-set questions);
+  corpora are named next to numbers.
+- The `/_facts` wait loop in `landing/llms.txt` and `docs/MODEL_QUICKSTART.md`
+  stops on `unavailable` and `xerj_query_not_enabled` instead of polling
+  forever (#3028). This is the docs half of issue #3021; the start-up half
+  stays open.
+
+### Fixed
+
+- A count the counting op-set cannot express is no longer served (partial
+  fix of issue [#3015](https://github.com/xerj-org/xerj/issues/3015)). rc.101
+  served "How many people are in Berlin or Munich?" (Berlin x2, Munich x1) as
+  a verified count of 1, because both models dropped the `or` and agreed on
+  the program for Munich alone. When the serve rule would serve a count and
+  the question joins alternatives with `or` (`either … or`, `nor`) or asks
+  for a sum or a total of a quantity ("total height"), the answer is now a
+  decline on the counting path: `final_status: "UNKNOWN"`, `reason_code:
+  "COUNT_CONNECTIVE_UNSUPPORTED"`, a reason naming the connective, and the
+  withheld program's sha as `withheld_program_sha256`. An `or` that only makes
+  a threshold inclusive ("12 lines or more", "on or after 1990-01-01") is a
+  count the op-set expresses and is still served. The guard matters more
+  under R8, which drops the partner check: on the rc.102 release binary with
+  the rc.102 bundle, both "How many people are in Berlin or Munich?" and "How
+  many people have office Berlin or Munich?" reached the serve point with a
+  one-city program (the withheld shas are those of "office Munich" and
+  "office Berlin") and are declined; "How many people have office Berlin?"
+  is still served as 2. Regression tests: the three Berlin-or-Munich probes
+  (`xerj-serve` unit tests, and an HTTP test over the real models). What
+  stays open on #3015: returning the counted member ids.
+- `_search` with `profile: true` reports measured phase timings, in
+  nanoseconds, instead of 0/1 ns placeholders (#3029, issue #3005). Only
+  phases are measured: a non-zero breakdown timer is its phase total (an
+  upper bound), `*_count` fields are not measured, and the new field
+  `profile.xerj_timing` says so.
+- Tied kNN neighbours are ranked by score, then `seq_no`, then `_id` on every
+  executor (#3030, issue #3017), so a kNN or hybrid ranking with ties is the
+  same in the indexing process and after a restart. On a synthetic 5,000-doc
+  set with 2,500 distinct 384-d vectors and 160 queries, indexing process
+  versus restart went from 234 of 320 identical rankings to 320 of 320.
+- The proxy embedder accepts embedding responses without a per-item `index`
+  (Cohere's OpenAI-compatible route omits it), so `semantic_text` writes
+  through such a route no longer fail with `response parse` (#2983).
+- The aarch64 Linux release assets are built with a 64 KiB jemalloc page
+  again (`JEMALLOC_SYS_WITH_LG_PAGE=16`, issue #1663). The rc.101
+  aarch64-unknown-linux-gnu, aarch64-unknown-linux-musl and arm64 `.deb`
+  assets were built natively without it (4 KiB page), so they abort at start
+  on 16 KiB- and 64 KiB-page aarch64 kernels.
+
+### Known limitations of counting on rc.102
+
+Unchanged from rc.101 except where stated. Counting engages only when every
+fact of the counted subjects carries a stable `subject_id`. The op-set is set
+counts ("how many X have Y", optionally "distinct <field>", with inclusive
+thresholds); a disjunction, a sum or a total of a quantity is now declined
+with a reason (above) instead of served narrower. A served count still tallies
+the members of the matched set and does not check the noun of the question:
+"How many devices do the Berlin offices have in total?" over `office = Berlin`
+facts with no `devices` relation is served as a count of people. Counting
+answers carry no evidence ids and name the program only by its sha.
+
+## [1.0.0-rc.101] - 2026-11-05
+
+<!-- notes-exempt: #2499 #2504 #2505 #2508 #2523 #2529 #2546 #2569 #2570 #2582 #2589 #2614 #2633 #2636 #2641 #2647 #2689 #2707 #2749 #2787 #2795 #2797 #2806 #2843 #2850 #2853 #2862 #2866 #2890 #2897 #2909 #2920 #2922 #2934 (CLA signatures) -->
+<!-- notes-exempt: #2543 #2544 #2552 #2620 #2628 #2648 #2702 #2706 #2790 #2842 #2848 #2851 #2856 #2858 #2867 #2880 #2902 #2911 #2923 (agent field reports / feedback docs) -->
+<!-- notes-exempt: #1811 #2293 #2331 #2446 #2495 #2525 #2590 #2622 #2649 #2742 #2770 #2785 #2794 #2804 #2837 #2927 #2946 (site, blog, docs and translation pages only) -->
+<!-- notes-exempt: #2384 #2448 #2509 (benchmark harnesses and hub corpus definitions, no shipped-binary change) -->
+<!-- notes-exempt: #2588 #2639 #2739 #2832 #2924 (CI, CLA tooling and test-only) -->
+<!-- notes-exempt: #2695 (server.json + Docker pin to rc.100, release infra) -->
+
+**rc.101: XERJ-Query — the engine answers facts and counting questions from a
+model that runs on CPU, off by default.** This release ships XERJ-Query compiled
+into the binary and serves it over `/_facts` on a node started with
+`--facts-model-dir <DIR>`: write facts to a namespace, ask a natural-language
+question, and read a *verified* answer with its cited evidence and the exact
+program that produced it. Counting questions ("how many … over …?") are answered
+by an exact executor, served only when two independently-seeded models agree on
+the program. The model ships as a separate release asset, a swappable
+`xerj-model-bundle-v1` directory (FP16 weights, served on CPU with an int8-guard
+encoding of the same weights — no GPU, nothing leaves the machine). On the honest
+XERJ Score v2 (credit measured against Opus 5.5 = 100 on the facts + counting
+evaluation) the shipped bundle, `candidate_a_s47`, scores **90.29** on the
+standard eval — not the fresh/sealed set; robustness to new wordings and
+fresh-set counting are not separately measured for this bundle. The engine serves
+the evaluated bundle exactly: a byte-for-byte reproduction of its answers across
+all 2,387 evaluation items. Without the flag a node is the node rc.100 was: no
+`/_facts` route, no model load, the same MCP tool list.
+
+### Upgrade notes — read before starting rc.101 on an existing data directory
+
+- **ONE-WAY DATA-DIRECTORY UPGRADE.** rc.101 writes new segments as ZPS4 postings
+  and stores text columns as row-dictionary blocks **by default**. The first
+  flush moves the data directory to on-disk format **4**; rc.100 and every
+  earlier build read only format 3 and refuse such a directory at open ("written
+  by a newer xerj"). A data directory that rc.101 has written to **cannot be
+  opened by rc.100 again** — take a backup or snapshot before the first start if
+  you may need to roll back. To keep writing format 3 postings, set
+  `XERJ_FTS_POST_CODEC=packed` before the first rc.101 start (and
+  `XERJ_STORED_ROW_BLOCKS=0` to keep the old stored-text layout); the opt-in
+  positions-off text fields (`index_options: docs|freqs`) move the directory to
+  format 5. These defaults will be on public `main` before rc.102, so a later
+  public release opens rc.101 directories.
+- **Provenance.** The rc.101 binaries are built from a private tree: public
+  `main` at `3f6aefa8` plus the XERJ-Query engine lanes (storage, ingest, facts
+  wiring) plus the model crates `xerj-infer`, `xerj-serve` and `xerj-exec`,
+  which are licensed **Proprietary** and ship as binary + model bundle only.
+  Those three crates are not Apache-2.0 and are not in the public repository; the
+  Apache-2.0 LICENSE covers the engine source on `main`. The engine lanes
+  (non-proprietary) land on public `main` by pull request before rc.102.
+- **XERJ-Query is opt-in.** Nothing changes for a node started as before. The
+  flag is `--facts-model-dir <DIR>`; see the first entry under Added.
+
+
+### Added
+
+- XERJ-Query is opt-in. It ships compiled in and stays off until the server
+  is started with `--facts-model-dir <DIR>` (or `XERJ_FACTS_MODEL_DIR`; the
+  flag wins). Off, a node behaves as rc.100 did: every `/_facts` path answers
+  404 `xerj_query_not_enabled` naming the flag, no model loads and no facts
+  thread starts, the MCP tool list has no `xerj_facts_ask` (the published
+  schema is that default list), and memory namespaces and brains ending in
+  `-facts` are ordinary names again. On, everything below applies; `xerj mcp`
+  lists `xerj_facts_ask` when the node it proxies answers `GET /_facts`
+  (`XERJ_MCP_FACTS=on|off` decides instead).
+- Facts in the default build: `/_facts`, the `xerj_facts_ask` MCP tool, and
+  `_ask` with `decline_v2` as the default rule (`verify: served` remains).
+  Read `final_status` and `final_answer`: under `decline_v2` the plain `status`
+  and `answer` are the unchecked program's. Every `_ask` response now carries a
+  `path` field, `facts` or `counting`, and a counting answer reports its
+  `program_sha256` and whether the partner model agreed. The `/_facts` status
+  no longer carries a `"spike": true` flag and reports the node's counting
+  state. Without a model directory XERJ-Query is off (see the entry above).
+- Exact counting answers in the default build. When the node is started with a
+  model bundle that carries a counting role (see "Model bundles" below), a
+  counting question is answered by an exact executor — the RC4 counting path
+  (stack v6) in `xerj-infer` and `xerj_serve::counting` — and served only when
+  the question routed to counting, its hard checks passed, and a partner model
+  produced the same program; otherwise the fact path answers under `decline_v2`.
+  The `xerj ask` CLI gains the matching count operation. `COUNTING_OFF` now
+  applies only when the bundle has no counting role, or its counting model is
+  absent or fails its load checks; in that case facts keeps serving and only
+  counting questions decline.
+  **Known limitations of counting on rc.101 (measured on user-written facts):**
+  counting engages only when every fact of the counted subjects carries a
+  stable `subject_id` (one per subject, on every fact about it); without it the
+  count is `INCOMPLETE` and the answer is `UNKNOWN` with `path: "facts"`. The
+  op-set is set counts ("how many X have Y", optionally "distinct <field>");
+  sums, totals and numeric thresholds decline. A served count tallies the
+  members of the matched set and does not check the noun of the question:
+  "How many devices do the Berlin offices have in total?" over `office = Berlin`
+  facts with no `devices` relation is served as a verified count of people
+  (`path: "counting"`, `partner_agreement: true`, the same `program_sha256` as
+  "how many people have office Berlin"). Counting answers carry no evidence ids
+  by design, and the response names the program only by `program_sha256`. Ask
+  for the member type you mean and read a count as a member count.
+- Model bundles. `--facts-model-dir` (or `XERJ_FACTS_MODEL_DIR`) may point at a bundle directory
+  (`bundle.json`, schema `xerj-model-bundle-v1`) that holds a `facts` role and
+  optional `counting/served` and `counting/partner` roles, each a directory
+  with its own `manifest.json` and weights. A directory with no `bundle.json`
+  stays a plain facts export, as before. Replacing a single role is a directory
+  rename while the node is stopped, with no change to `bundle.json` or code;
+  load checks refuse a role whose weights or tokenizer hash does not match its
+  manifest, a served/partner pair that disagree, or an unknown rule name.
+  Serving precision is per role in `bundle.json` (`XERJ_FACTS_PRECISION` still
+  overrides facts); weights may be stored F32 or F16 and both widen to f32 at
+  load, so no serving path depends on how a model was trained. See
+  [`docs/MODEL_BUNDLE.md`](docs/MODEL_BUNDLE.md).
+- `xerj-pagedir`, page-pointer directories with self-checking reads. With
+  `XERJ_AUTOINDEX_SOURCE_REF=1` and `XERJ_SOURCE_REF_DIR` set on client and
+  server, long JSONL fields stay in the original file; an edited file gives an
+  error, never wrong text. Off by default.
+- Opt-in hub answer evidence receipts (Refs #1789, #1786): Rust callers can
+  bind exact UTF-8 excerpts to pinned source bytes and export SHA-256/JCS
+  trace reports. MCP ask/def accepts trace identities through `evidence`;
+  unavailable source bytes or calibration explicitly abstain and escalate.
+  Default answer and hit wire fields are unchanged.
+
+- A pure Rust cyber scope guard (Refs #2767, #2769) with exact hostname/IP
+  allowlists, normalized CIDRs, inclusive authorization windows, explicit
+  repository-text taint refusal, and scope echoes. This is a shared planning
+  primitive, not a network scanner or a   wired cyber recipe.
+- Opt-in advisory Claude Code search hints with `xerj init --hooks` on macOS/Linux
+  (Refs #2642): Grep/Glob and repeated Read can suggest a cited search scoped to
+  the indexed folder and configured loopback node, with a per-session quota.
+  `--hooks --remove` preserves other hooks and session memory.
+
+- The same advisory search hints for Gemini CLI with `xerj init --hooks --host
+  gemini` on macOS/Linux (Refs #2642). It writes an `AfterTool` group to
+  `.gemini/settings.json`, because `BeforeTool` has no field that reaches the
+  model, and a millisecond `timeout` as that host expects. Matched tools are
+  `grep_search`, `search_file_content`, `glob` and `read_file`, anchored so MCP
+  tool names are not caught. Setup is refused when the host has hooks disabled.
+  Quotas, counters and backups are per host, and either host can be configured
+  or removed without touching the other.
+
+- Opt-in Claude Code session handoff with `xerj init --memory` on macOS/Linux
+  (Refs #2645). SessionEnd queues a background redacting import and lexical
+  autoindex; SessionStart returns bounded, cited historical excerpts from a
+  project memory namespace, with an offline cache. `--memory --remove` removes
+  only the owned hooks and retains data. Ordinary init and manual session
+  import are unchanged; Codex lifecycle hooks are not included in this first version.
+  Each queued delivery is isolated: terminal input refusals are retained in a
+  private rejected queue with recovery reasons, while transient failures retry.
+  Memory excerpts and displayed briefs filter Unicode controls and format marks.
+
+- A second Claude plugin in the xerj marketplace, `xerj-knowledge`, for
+  document search rather than code: a skill and `/xerj-knowledge:index` and
+  `/xerj-knowledge:find` commands that search local folders, notes, PDFs,
+  Office files and mail exports and cite the file and page. Same `xerj mcp`
+  server; the existing `xerj` plugin is unchanged. Untested in Claude Cowork
+  so far. (#2646)
+- A Nix flake: `nix run github:xerj-org/xerj` builds and runs `xerj` from
+  source, `nix build` produces it, and `nix develop` opens a shell with the
+  Rust toolchain. The package builds the engine and embeds the Console assets
+  with no network access during the build. (#2479)
+- `xerj autoindex map --html <FILE>` and `--md <FILE>` export an offline
+  report with datasets, format counts, top symbols, graph file hubs,
+  catalog exclusions and suggested searches. `--redact-paths` hides file
+  paths and skip reasons. Existing files are never overwritten; ordinary
+  map and JSON output retain their behavior (#2643).
+
+- `xerj autoindex --exclude <glob>` leaves matching paths out of the index
+  without editing an ignore file or deleting anything. Repeatable, same glob
+  syntax as `--stub` — a pattern without `/` matches a file name at any depth,
+  one with `/` is anchored at the root. The run reports how many paths it left
+  out (#2483).
+
+- Offline `xerj sessions import --format claude-mem` exports a claude-mem
+  store's prompts, observations and session summaries through the existing
+  text redactor (#2874). It reads `claude-mem.db` read-only in one snapshot,
+  including rows still in a running worker's WAL, joins each row to its Claude
+  Code session UUID, and marks the model-written observations and summaries
+  `is_summary: true`.
+
+- Offline `xerj sessions import --format mempalace` exports a MemPalace
+  palace's drawers verbatim, with their wing, room and hall, through the
+  existing text redactor (#2874). It reads the `sqlite_exact` backend
+  read-only in one snapshot without creating side files on a clean store,
+  skips registry and sentinel rows and closets, decodes MemPalace's escaped
+  text, and refuses a palace on the default Chroma backend.
+
+- Offline `xerj sessions import --format codex` exports a documented subset
+  of one archived Codex rollout through the existing text redactor. It skips
+  tools and reasoning, retains physical source locations and archive event
+  identities, and refuses unsupported formats without publishing output.
+
+- Corpus Hub manifest `paths` entries may name regular files as well as
+  directories (#2486). A file selection checks out that file without its
+  siblings; symlinks and submodules are refused.
+
+- MCP `xerj_status` reports node reachability, cluster health and visible
+  indices before a search. It distinguishes a missing autoindex catalog from
+  other indexed data and preserves failed or malformed probes as errors
+  rather than reporting a successful empty node (#2515).
+
+- Empty autoindex maps now explain that managed corpus slugs and autoindex
+  dataset/index names belong to separate discovery surfaces. CLI diagnostics,
+  MCP empty responses and the `xerj_map` description point to corpus discovery
+  without claiming a corpus exists. Missing catalogs remain errors; auth
+  refusals and successful dataset maps retain their behavior (#2412).
+
+- Public Agent Skills Discovery v0.2.0 index and a documentation-routing skill
+  at `/.well-known/agent-skills/`. The index is generated from the published
+  skill's metadata and exact-byte SHA-256, with a CI drift check.
+
+- `xerj autoindex` reads an agent skill's `SKILL.md` frontmatter: every
+  passage of the file is titled with the skill's `name` and carries its
+  `description` as a field of its own, whether the file is read as prose or
+  as line windows. Before, a prose `SKILL.md` was titled by the first line
+  after its frontmatter and a line-window one had no title at all. Only files named exactly
+  `SKILL.md` change; the body, record ids and every other Markdown file index
+  as before. A frontmatter block strict YAML refuses, such as one with an
+  `argument-hint: [path] [--dry-run]` line, still gives its one-line `name`
+  and `description`. Unchanged files are not re-extracted, so an
+  existing index gains the fields as each skill changes, or all at once with
+  `xerj autoindex --fresh`. Part of #2644.
+
+- `xerj init` teaches agents to find an installed skill by task: index the
+  skills folder once with `xerj autoindex <skills folder> --prefix skills`, then
+  run `xerj search --prefix skills "<what you want to do>"`. The generated
+  `SKILL.md` and the `AGENTS.md` section it writes both say so, and say the
+  match is on words, not meaning. The init files version moves to 7, so a
+  re-run upgrades a `SKILL.md` (and `.cursor/rules/xerj.mdc`) that an earlier
+  init stamped and nobody edited. An existing `AGENTS.md` that already mentions
+  `xerj search` or `xerj def`, which includes every one an earlier init wrote,
+  is kept as it is, so only an `AGENTS.md` without XERJ text gets the new
+  lines. A new recipe, `docs/recipes/find-a-skill.md`, walks the loop with
+  measured output.
+  Part of #2644.
+
+- `xerj autoindex --skills` finds the folders agents keep installed skills
+  in (`.claude/skills`, `.codex/skills` and `.agents/skills` in the home
+  directory, and `.claude/skills` in the current folder), skips the ones that
+  do not exist, and indexes each under its own prefix below one stem
+  (`skills-claude`, `skills-codex`, `skills-agents`, `skills-project`; pick
+  the stem with `--prefix`). `xerj search --prefix skills "<what you want to
+  do>"` searches them all, and when the hits come from several folders each
+  prints its full path. `--watch` watches every folder. One prefix still owns
+  one folder. `xerj init` writes teaching files version 8, which name
+  `--skills`, and the recipe `docs/recipes/find-a-skill.md` uses it. Part of
+  #2644.
+
+- `bash scripts/bench/skills-intent.sh` is the eval #2644 asks for: it installs
+  388 skills from a pinned MIT library into a throwaway home, runs
+  `xerj autoindex --skills`, and ranks the right skill for 26 labelled task
+  queries written blind. On 2026-10-31 the right skill was first for 13 and in
+  the top 3 for 22; every rank, misses included, is in
+  `benchmarks/skills-intent/results/`. Part of #2644.
+
+#### Public pull requests merged since rc.100
+
+- Add --exclude <glob> to leave paths out of the index (#2682)
+- Index a SKILL.md's name and description as fields (#2741)
+- Teach agents to find an installed skill by task (#2748)
+- Add opt-in Claude Code session handoff hooks (#2849)
+- Add version-pinned byte-span citation and RFC 8785 JCS trace-evidence core (#2857)
+- Add opt-in Claude Code search hints (#2869)
+- Add opt-in Gemini CLI search hints (#2879)
+- Import a claude-mem store with --format claude-mem (#2883)
+- Add Herdr integration (#2891)
+- Wire opt-in pinned answer evidence receipts (#2932)
+- Add fail-closed cyber scope guard (#2933)
+
+### Changed
+
+- Stored text columns are 64 KiB row blocks with a per-column trained 112 KiB
+  zstd dictionary (codec 8), level 3 on flush, 9 on merge, 19 on `_forcemerge`,
+  and a page of results reads only its rows. Older builds refuse such segments.
+  Opt out: `XERJ_STORED_ROW_BLOCKS=0`, `XERJ_STORED_BLOCK_DICT=0`,
+  `XERJ_STORED_ROW_SELECT=0`.
+- New segments write postings as ZPS4, with no per-posting position count. The
+  data-directory format goes to 4 at the first such flush and older builds
+  refuse the directory at open. Opt out: `XERJ_FTS_POST_CODEC=packed`.
+- Text fields may be mapped `index_options: docs` or `freqs` to store no
+  positions. Phrase, phrase-prefix, interval, span and `multi_match` phrase
+  queries on such a field are refused with HTTP 400 ("indexed without position
+  data"); term frequencies are still stored, so BM25 scores do not change. On a
+  one-million-passage benchmark corpus the on-disk postings for such a field
+  were about 53% smaller — positions are the largest posting class — with p95
+  query latency within about 2% (paired, same cores). This is opt-in, never a
+  default. The postings use a new codec family (ZPA); an index that uses it
+  moves the data-directory format to 5, and older builds refuse such a
+  directory at open. See [`docs/STORAGE_COMPACTION.md`](docs/STORAGE_COMPACTION.md).
+- BM25 search walks block-max trees, shares a live floor across segments and
+  opens segments in parallel by default; threads default to min(4, cores/2).
+  Each switch remains an opt-out with identical results.
+- Autoindex sends several bulks of one file at once, with a window that starts
+  at 2, grows while clean and honours `Retry-After`; progress moves inside one
+  large file.
+
+#### Public pull requests merged since rc.100
+
+- Autoindex remove: --uncataloged cleans up a build that never reached finalize (#2663)
+- Read the child's errno portably so the lib-test target builds off Linux (#2679)
+- Say corpora do not follow git remotes, and how to refresh one (#2704)
+- Publish explicit-id index actions as one batch (#2717)
+- Compact version-map keys and report the map's heap (#2726)
+- Plan HNSW inserts under a shared lock, in parallel per batch (#2728)
+- Stream HNSW graph and ids.json snapshots to disk (no whole-graph buffer per flush) (#2809)
+- Stream the HNSW graph file on load instead of reading it whole (#2812)
+- Node.lock: readable holder pid on Windows via node.lock.pid (#2820)
+- Exact compound identifier ranks its definition first, or warns (#2821)
+- Calibrate the neural pre-run estimate to steady-state ingest (#2825)
+- Reserve the memtable flush build working set and purge freed pages after a build (#2826)
+- Store HNSW graph vectors as scaled binary16 to halve resident vector_graph memory (#2827)
+- Xerj def / xerj_def: carry the index_stale hint like search (#2829)
+- Poll the request deadline inside per-segment loops (#2834)
+- Align Docker builder and runtime images (#2847)
+- Bump candle to 0.11.1 to drop zip 7.2.0 (RUSTSEC-2026-0429) (#2881)
+
+### Fixed
+
+- A newly elected cluster leader now commits an uncommitted log tail left by
+  the previous term by appending an entry of its own term, so a metadata write
+  interrupted by a leader election commits promptly instead of timing out after
+  five seconds. This removes a cluster-metadata replication flake.
+- Large autoindex builds fsync once for a batch of publication intents and
+  group file-completion records, instead of one fsync per file; files stay
+  crash-safe, because a lost completion is republished. Flushes start earlier
+  and smaller under a small process memory cap, and the finalize-correlate
+  phase and wide sparse-segment decodes are bounded, so a one-gigabyte build no
+  longer trips the memory watermark.
+- `_update` and `_update_by_query` re-embed changed `semantic_text`, so a stale
+  vector no longer stays stored.
+- Fields scored by passage no longer build an HNSW graph nobody can read.
+- The autoindex semantic cap counts past the first 1,024 rows of a file, and a
+  sender parked on a full wire no longer hangs the run.
+- Multi-index composite aggregation pages now use the requested global source
+  order and page size, combine duplicate bucket counts, and set the cursor from
+  the retained page. Internal typed keys preserve formatted-date ordering.
+- A top-level `terms` aggregation over several indices now picks its buckets
+  after merging every index's candidates, so a term that wins only in total
+  (9 + 9 = 18 against two local 10s) is no longer lost, and `_key` order is
+  applied globally (#2935). Each index returns `shard_size` candidates
+  (default `size * 1.5 + 10`); when an index cuts terms, the cut documents
+  count in `sum_other_doc_count` and `doc_count_error_upper_bound` reports the
+  bound instead of a false 0.
+
+- A plain debug `cargo test --workspace` no longer aborts on a stack overflow,
+  and the `127.0.0.2` loopback test names the missing macOS alias (#2903). Five
+  tests that run the ES-compat router on multi-thread workers overflowed tokio's
+  2 MiB worker stack in a debug build, killing their whole test binary: one in
+  `xerj-mcp`'s `local_def`, one in `xerj-api`'s
+  `autoindex_changed_file_drops_stale_symbols`, and three in `hub_api`. They now
+  use the server's 4 MiB, as the other in-process router tests do. On a host without `127.0.0.2`,
+  `loopback_proxy` fails up front with
+  `sudo ifconfig lo0 alias 127.0.0.2 up` instead of a bare connection error,
+  through the new `xerj_common::loopback_test::require_loopback_alias`.
+  CONTRIBUTING documents both, and that CI runs `--profile ci-test`.
+- `_bulk` refuses a malformed action line the way Elasticsearch 8 does: the
+  whole request is a 400 `illegal_argument_exception` naming the line
+  (`Malformed action/metadata line [3], expected FIELD_NAME but found
+  [END_OBJECT]`, `Action/metadata line [1] contains an unknown parameter
+  [_type]`), and nothing in the body is written. XERJ answered 200 with a
+  per-item error for that line and wrote every other action. An unknown
+  parameter (`_type`, `_version`, `_routing`, a typo) used to be ignored and
+  is now refused, as in ES 8; a client sending the 7.x REST compatibility
+  header (`compatible-with=7`) may still send `_type`, as ES 8 allows. A line
+  the check cannot read with confidence (JSON ES's own parser rejects, an
+  escaped key, a byte order mark) stops the check there, and the rest of the
+  body is answered as before.
+
+- `_reindex` accepts `source.index` as a string or array, splits comma lists,
+  and expands wildcards over concrete indices only (a pattern is expanded only
+  when it contains `*` or is `_all`; alias names are not matched and `?` is
+  literal). An exact alias contributes its per-member filter; several aliases
+  on one index are ORed, while naming the concrete index (or an unfiltered
+  alias) copies the whole index once. A source containing the destination is
+  refused before any copy; a wildcard matching nothing is a 404. Previously an
+  array was rejected at deserialization and comma/wildcard names were looked
+  up as literal indices.
+
+- Data-stream `_rollover` honours `dry_run` and its `conditions` instead of
+  ignoring the body: `max_docs`/`max_age` are ORed and reported in
+  `conditions`, and a dry run or an unmet condition creates no backing index.
+  The response names the real old/new backing indices, and the new backing is
+  marked as the write index so writes through the stream continue after a
+  rollover. Size-based conditions and alias-rollover body fields are refused
+  rather than silently ignored.
+
+- `_search` refuses the parameter values Elasticsearch 8 refuses, with its
+  reasons, instead of running the search: a negative `size` (URL or body) now
+  names itself, a negative `terminate_after` (URL or body) and a
+  `track_total_hits` below -1 are refused, and `track_total_hits: -1` turns
+  total tracking off as `false` does. `rest_total_hits_as_int=true` now counts
+  exactly when no limit is set (it reported 10000 for 10,001 matches) and
+  refuses a limit that would make the integer a lower bound.
+  `terminate_after` is still not applied. On a multi-node index the search
+  now takes `size` and `from` from the URL: the fan-out read only the body,
+  so `?size=1` returned every hit and `?size=-5` ran. A window over the
+  index's `index.max_result_window` now gets ES's "Result window is too
+  large" there too, in place of the fan-out's own refusal.
+- A hub catalogue already on disk is verified against its sibling signature
+  before it is served, including a fresh cache and a `304 Not Modified`
+  (#2904). Replacing `catalogue.json` used to be enough: `load_catalogue`
+  parsed it with no signature check, and a future mtime kept that file
+  fresh. A `304` then re-touched the replacement. The cache is dropped and
+  refetched when the sibling signature does not verify.
+
+- A negative `track_total_hits` in a search body now means what it means in
+  Elasticsearch 8; it used to be read as `true`. `-1` turns total tracking
+  off, as `false` does, and a value below `-1` is refused with a 400. In
+  `_msearch` the refusal is ES's `illegal_argument_exception` ("[track_total_hits]
+  parameter must be positive or equals to -1, got N") for the whole request,
+  before any item runs. An `_msearch`, `_search/template` or
+  `_msearch/template` item with tracking off now leaves `hits.total` out, as
+  `_search` does; `_msearch` used to print a total capped at `size`, and the
+  template paths labelled that capped count `eq`. The native and gRPC
+  surfaces read `-1` as tracking off too.
+
+- A search with `track_total_hits: true` no longer reports the capped total
+  of the same search run earlier with `track_total_hits: false`. The query
+  cache could not tell the two modes apart (both serialized as `null`), so
+  any search that sent both (`_search`, `_msearch`, `_async_search`, the
+  template paths, and the native and gRPC APIs) could answer the second one
+  with, for example, `{"value": 1, "relation": "gte"}` for 3 matches until the
+  next write.
+
+- `xerj mcp` no longer answers a JSON-RPC notification, and runs every
+  `tools/call` off the stdio read loop (#2898). A `tools/call` with no `id`, or
+  with `id: null`, used to be awaited on the read loop, so a stalled search held
+  up `ping` and every later request as in #2390; the id-less one was also
+  answered with `id: null`. Now both run on their own task, the notification
+  gets no reply, and `initialize`, `ping` and `tools/list` sent as
+  notifications get none either.
+- Tests name the cause when loopback networking is unavailable (#2886). Every
+  test that binds an ephemeral 127.0.0.1 port, in all crates, goes through
+  `xerj_common::loopback_test::expect_loopback`, so a sandbox that denies the
+  bind fails with "this test starts a fake server on 127.0.0.1 and needs
+  loopback networking" instead of hundreds of bare `PermissionDenied` panics.
+
+- `PUT /_template/{name}`, `PUT /_index_template/{name}` and
+  `PUT /_component_template/{name}` honour `?create=true`: a name that is
+  already taken is refused with a 400 `illegal_argument_exception` (ES's own
+  reasons, `index_template [n] already exists`, `index template [n] already
+  exists` and `component template [n] already exists`) and the stored template
+  is left alone. The flag used to be dropped, so the request answered 200 and
+  overwrote. The check and the insert are one step in the engine, so two
+  concurrent creates of one name cannot both win. A bare `?create` means true,
+  any value but `true` or `false` is a 400, and without the flag a PUT still
+  creates or replaces as before.
+- `/lead` rejects non-string email values with HTTP 400 before storage.
+  Arrays no longer become accepted addresses through string coercion, and
+  objects with a non-callable `toString` no longer cause HTTP 500.
+
+- `xerj autoindex` now records Dart `extension` and `extension type`
+  declarations as `class` definitions, so `xerj def <ExtensionName>` finds
+  them. Methods inside an extension were already indexed; the extension's own
+  name was not, because the Dart query adapted from tree-sitter-dart's
+  `tags.scm` had dropped both forms.
+
+- `xerj autoindex` now says how to recover when its finalize check finds a
+  live record count that disagrees with what it published (#2669). The abort already named the counts
+  and the indices; a resume checks the same indices, so rerunning stopped there
+  again. It now ends with the `xerj autoindex remove --prefix ... --root ...
+  --yes` command for that folder (adding `--url` and `--state-dir` when the run
+  set them), then says to rerun; a `--watch` session is told to stop the
+  watcher first. `--fresh` is not offered because it is refused once a durable
+  generation exists.
+- The field-report HTTP fallback now enforces its 16 KiB body limit on raw
+  bytes before decoding or storage access. Multibyte JSON without a reliable
+  `Content-Length` no longer bypasses the limit by having fewer characters.
+
+- `xerj autoindex` no longer stalls near the end of a run at high
+  `--workers`. When all 8 bulk slots were busy, a worker whose chunk crossed
+  the flush size parked; if another worker then shipped the shared buffer,
+  that chunk included, the first one woke to an empty buffer and parked again
+  every 30 s for good, so the run never finished. It now returns once the
+  bulk carrying its chunk has landed. The same loop could also return while
+  that bulk was still on the wire, so a file could be journaled complete
+  before, or even though, one of its bulks failed; it now waits. On a
+  26-file, 28 MB scientific CSV folder, rc.100 stalled at 21 of 26 files with
+  `--workers 32` and 19 of 26 with `--workers 16`; both now finish all 26
+  files and 179,374 records (#2841).
+
+- Template GET and DELETE now take the names Elasticsearch takes, on legacy
+  (`/_template`), composable (`/_index_template`) and component
+  (`/_component_template`) templates. A GET with no name lists every template
+  and is 200 even when there are none (it was a 400
+  `invalid_index_name_exception`). A `*` pattern such as `logs-*` selects the
+  matching templates on GET and DELETE (it was a 404 unless the name was
+  exactly `*`), a legacy GET takes a comma list, and a composable or component
+  DELETE takes an all-or-nothing comma list. A pattern that matches nothing is
+  a 404, except that deleting `*` from an empty store is acknowledged, as in
+  ES 8.13.
+- `weighted_avg` now executes field-based requests (`value` / `weight`, each
+  with a `field` and optional numeric `missing`) instead of returning HTTP 200
+  with an `unsupported aggregation type` error in the aggregations body. A
+  `script` on either side, a malformed side, a missing `field`, and a
+  non-numeric `missing` return a 400 naming the side. Multi-index searches
+  recombine by weighted sum, not by averaging the per-index values. A
+  multi-valued weight field is skipped rather than refused, because the
+  aggregation evaluator has no error channel; that case stays in
+  `catch-lenient.txt` (#204).
+
+- Re-indexing the same doc ids no longer grows `hnsw/graph.bin` without
+  bound. Each overwrite tombstoned the old graph node and nothing ever
+  removed one, so the graph (on disk and in memory) kept every vector ever
+  written: 87.7 MB for 1,000 live vectors. The graph save now compacts the
+  graph once dead nodes reach the live count (and at least 1,024): it
+  rebuilds from the live vectors off-lock, replays writes that land during
+  the rebuild, and swaps the result in, so the graph stays within about
+  twice the live set. (#2796)
+
+- Code-extraction size skips now report exact file/limit byte counts and
+  explain that `--max-file-gb` / `--max-file-mb` / `--max-file-bytes` do not
+  raise the separate fixed 2 MiB AST source-file cap. The reason no longer
+  assumes that an oversized file must be generated. Help and Perl boundary
+  regressions cover this diagnostic follow-up to #2666 (Refs #2745); the cap
+  and skipped-file outcomes are unchanged.
+
+- The version map takes about 23% less memory per document (#2427). A
+  32-character lowercase hex id (what `xerj autoindex` writes) or a lowercase
+  UUID is now packed into 16 bytes inside its bucket instead of paying a
+  separate 48 B heap allocation, other ids up to 24 bytes are stored inline,
+  and the tombstone flag shares the version word. On the 2.46 M-entry perf-gate
+  corpus the map drops from about 347 MB to 268 MB.
+- A `_delete_by_query` whose matches fit in one scroll page no longer flushes
+  the whole memtable before deleting. `autoindex --fresh` sends one such
+  delete-before-replace per file, and each one used to cut a new tiny segment
+  out of every other worker's pending bulks (about 1,050 segments on the
+  #2640 corpus). Larger deletes keep the flush-then-page path (#2640).
+- A search no longer hangs forever when a cold segment's stored fields are
+  being warmed in the background. A search-pool thread that waited for the
+  warm's decode could block the decode it waited for, so every later search
+  of that segment timed out at 30 s after ingest stopped. Search-pool threads
+  now wait at most 200 ms and then decode the segment themselves (#2427).
+- A small merge write admitted after a run of merge yields is now checked
+  against the memory watermark instead of the process limit, so it can no
+  longer take a node from below the watermark into the parent breaker band and
+  turn ingest into HTTP 429s. The relief for a search node resting between the
+  merge-pool ceiling and the watermark is kept (#2427).
+- The HNSW doc-id maps now share one allocation per graphed document between
+  the forward and reverse maps, instead of storing every id as two `String`s,
+  and their bucket arrays and id bytes count toward the `vector_graph` ingest
+  memory category, so the breaker budget sees them. On the cap-2048 ingest
+  run these maps held about 110 MB of live heap that no category reported
+  (Refs #2427).
+- `xerj autoindex` no longer stalls for up to 10 minutes per large dataset in
+  `finalize-count`. The dataset time range was read with `min`/`max`
+  aggregations, which make the node copy every document first; on a
+  393 k-record dataset that priced at 768 MB against the 512 MB
+  `limits.max_query_memory_mb` default and the client re-asked for its full
+  600 s patience. The bounds now come from two sorted size-1 searches, and a
+  429 from the per-query memory guard is no longer retried, since the same
+  query is refused again (#2427).
+- The `xerj-autoindex` corpus-lock tests no longer fail at random in CI
+  (#2520, Refs #2427). One test put `-c core.fsmonitor=false` after the git
+  subcommand, so git exited 129 at once and the test only passed by winning a
+  race against that exit; and under the test harness a lock another test just
+  released can stay held for 10-30 ms by a sibling test's forked child until it
+  execs. Test builds now wait out a busy lock for up to 500 ms; a real
+  `corpus add` still refuses at once.
+- A search that decodes a segment's doc-values sidecar the segment cache has
+  no room to keep now reserves the decoded size in the read transient budget
+  before decoding, and holds it until the query drops the columns. Before,
+  such decodes were neither cached nor reserved, so concurrent searches during
+  heavy ingest could stack decoded sidecars (about 100 MB late in the
+  cap-2048 run) that no memory budget counted (Refs #2427).
+- **A memory-pressure drain no longer spikes RSS past the cap while it
+  flushes** (#2427). The breaker drain and the cache-release path
+  flushed each index with every non-empty memtable shard building its
+  segment at once, and that working set (parsed documents, columns,
+  postings, stored blocks) is not charged to the memtable budget. On a
+  1,536 MB-capped node one drain took RSS from 1,460 MB to 2,323 MB in
+  about a second. Memory-release flushes now build one shard at a time;
+  ordinary flushes still run in parallel.
+
+- The per-index document version map is smaller and now visible in the
+  ingest memory trace. Its keys are `Box<str>` instead of `String`, which
+  saves 8 of 64 bytes per hash bucket and drops any spare capacity carried
+  in from the incoming id. The map's estimated heap (hash tables plus key
+  bytes) is reported as the new `version_map` category. On the 1 GB gate's
+  search node the map held ~0.5 GB that no budget saw. (#2427)
+- `xerj autoindex`: Vue (`.vue`) and Svelte (`.svelte`) single-file components are indexed as code instead of being junk-filed as malformed XML. Their `<script>` blocks are parsed with the TypeScript or JavaScript grammar (by `lang`), so their declarations are symbols on the component's own lines, and the record's `language` is `vue` or `svelte`. (#2732)
+- The alias APIs reject an update that would leave more than one
+  `is_write_index: true` member (`POST /_aliases` and
+  `PUT /{index}/_alias/{name}`), including a wildcard add that expands to
+  several indices. The check is on the final state of a batch, so an atomic
+  switch (add the new writer, clear the old one) still works; a rejected
+  update changes nothing instead of leaving an alias whose every write
+  answers 400.
+
+- `_reindex` applies `source._source` field filtering to the documents it
+  copies, so an excluded secret or large field no longer reaches the
+  destination. `_source:false` is refused with ES's sentence, and a `script`
+  body is refused before any work instead of silently copying the
+  untransformed document (this build has no reindex script context).
+- A document written through the per-document path (single-doc index and the
+  `_bulk` per-document path) is now held once in memory until the next flush
+  instead of twice: the storage memtable and the full-text memtable share one
+  parsed `_source` rather than each keeping its own deep copy. On a 1 GB
+  `_bulk` load a late heap profile had the two copies at ~470 MB of ~1.75 GB
+  in use (#2427).
+
+- Publishing a flushed or merged segment no longer decompresses its whole
+  stored section when the result cannot be kept. The publish-time warm now
+  sizes the stored slices from the section framing first and skips the warm
+  when the segment hydration cache has no room for them, or when keeping them
+  would carry the node to the memory watermark. Before, a merged segment's
+  section (hundreds of MB on the 1 GB autoindex gate) was decoded and then
+  refused, a transient spike that pushed ingesting nodes over the breaker.
+  Queries hydrate such a segment on demand, as before (#2427).
+
+- The in-memory HNSW graph no longer stores every vector in one contiguous
+  buffer. That buffer doubled on growth, so near ~393K 384-dim vectors a
+  single 384 MiB -> 768 MiB realloc kept both copies live (~1.15 GB
+  transient) outside any memory accounting. Vectors now live in 4 MiB
+  chunks (no realloc copy, at most one chunk of slack), and the graph's
+  estimated heap is reported as the new `vector_graph` category in the
+  ingest memory trace. (#2427)
+
+- A node near its memory cap no longer warms flushed and merged segments into
+  the segment-hydration cache. Publish-time warming used to stop only while
+  the memory breaker was engaged. It now stops once RSS reaches the breaker's
+  release level (85% of the watermark by default), so warming no longer
+  spends the headroom the breaker has just won back. On the 1 GiB release
+  gate (cap 3072 MB) the ingest node only received `_bulk`, yet it held
+  200-580 MB of warmed stored slices between 40 breaker engages. Queries
+  still hydrate a segment on first read. (Refs #2427)
+
+- A cold full-text query no longer starts one background whole-section
+  stored decode per cold segment at once (refs #2427). On the 1 GB gate's
+  `pg-docs` (54 cold segments) one 5-hit query drove anon RSS from ~1.0 to
+  ~4.7 GB after it had returned, with most decodes refused by the hydration
+  budget at publish and thrown away. One background warm per index now runs
+  at a time and the others are skipped. Query answers are unchanged.
+
+- `simple_query_string` with `"fields": ["*"]` is answered from the inverted
+  index instead of a stored-document scan of every segment (refs #2427). The
+  bare `*` pattern lowered to a literal `"*"` field that has no index
+  projection, so each query parsed every flushed document; on the 1 GB
+  autoindex release gate a 5-hit query walked ~1.2M stored docs and ran into
+  the 30 s request deadline (raw-surface p95 ≈ 30 s). `["*"]` now lowers like
+  an absent `fields` list, which is what ES means by it: unquoted terms are
+  matched over every mapped searchable text field. A boost on the bare
+  pattern (`"*^2"`) is dropped, and quoted phrases are unchanged. On a
+  flushed segment this also applies the searchable-field rule, so `["*"]` no
+  longer matches through an `index: false` field. `query_string` with
+  `["*"]` is unchanged.
+
+- A restarted node that receives no writes no longer runs catch-up merges
+  when its indexes open. Inherited merge debt is now paid at the first
+  segment-set change (a flush, refresh or delete) or on `_forcemerge`. Before,
+  a search-only node in the 1 GB gate started merging straight after the
+  restart, while it was serving reads under the memory breaker. This
+  supersedes the 120 s open quiet period in #2492, which only delayed the
+  same merges (Refs #2427).
+
+- Vector ingest no longer runs on one core per index: the HNSW construction
+  search (greedy descent, `ef_construction` beam and neighbour selection) now
+  runs under a shared lock, and only the link writes take the graph's write
+  lock. A bulk batch plans its inserts in parallel on the ingest pool, and
+  concurrent batches into one index no longer queue behind each other's
+  inserts (#2427).
+
+- `_bulk` requests of ordinary text and code are no longer refused with a
+  429 while the node has memory to spare. Each raw bulk reserved 28 bytes
+  per input byte for analysis, a rate sized for the densest text, so a bulk
+  of prose reserved about 3x and a bulk of code about 4x what parsing and
+  analyzing it allocates. The reservation now follows the estimated token
+  count of each document, and dense text keeps the old rate (Refs #2427).
+- `_bulk` admission no longer counts analysis memory twice. A held analyze reservation was added on top of live RSS even after its batch had allocated most of it, so a node with several bulks mid-analysis refused writes at about half its watermark. Held reservations are now counted from the RSS they were admitted at (Refs #2427).
+- A node whose resting memory sits between the merge-pool ceiling and the
+  memory watermark merges again. Every background merge's output write was
+  refused there, so small batches were retried every 5 s without ever
+  completing, and each retry decoded its inputs again. After three yields in
+  a row with nothing merged, a batch of at most 64 MB now checks its write
+  against the process memory limit instead of the merge-pool ceiling.
+  (Refs #2427)
+- `_bulk` throughput with explicit `_id`s: `index` actions that carry an `_id`
+  (and prepared `semantic_text` documents) are now published as one batch per
+  index instead of one `index_document` call each, which took the WAL lock,
+  copied the source into the storage memtable and opened a publication bracket
+  per document. Per-item results are unchanged: `created`/`updated`, `_version`,
+  and per-item date and size errors that keep their `_id`. (Refs #2427)
+- `xerj autoindex --fresh` over an already-indexed folder no longer pays one
+  edges-index search, bulk and refresh per replaced file (and again per
+  superseded anchor) to soft-invalidate prior relationship edges. The graph
+  phase now invalidates them in batched, terms-sliced sweeps with one refresh
+  per sweep. On a 1,050-file markdown corpus with 14,724 prior edges the
+  `--fresh` run went from 152.0 s to 26.7 s (edges refreshes 1,052 → 3), with
+  the same 14,724 edges invalidated (#2640).
+- A background merge no longer starts alone when its own memory reservation
+  would carry the node past the merge-pool ceiling. It waits (at most 30 s)
+  while the next batches are planned small enough to fit, so merging still
+  makes progress without the overshoot behind the 1 GB gate's 3.5 GB ingest
+  peak on a 3,072 MB cap (Refs #2427).
+- Search under a memory cap: when the segment hydration cache is full, a query that has to build a segment's stored slices or FTS reader outside the cache now reserves that memory from a separate read budget (`XERJ_READ_TRANSIENT_MB`, default a tenth of `XERJ_MAX_PROCESS_MEMORY_MB`). It waits up to `XERJ_READ_TRANSIENT_WAIT_MS` (default 5 s) for room instead of stacking whole decompressed sections on top of each other. Background cache warms that the full cache would refuse are skipped. While the memory breaker is engaged, its drain still flushes and purges on every tick but releases the read caches at most once per `XERJ_BREAKER_CACHE_RELEASE_SECS` (default 30 s), so queries no longer re-hydrate cold every two seconds. `GET /_nodes/stats` reports the budget under `indices.read_transient_budget`. (Refs #2427, #1122)
+- Opt-in lexical `judge` now matches CJK characters and adjacent pairs inside
+  uninterrupted Chinese/Japanese/Korean text instead of treating the whole
+  run as one word (refs #2580). Single-character evidence is retained, pairs
+  add adjacency evidence, and non-CJK word tokenization stays unchanged.
+  This changes judged CJK scores/threshold outcomes; it does not change the
+  first-stage analyzer or recover candidates absent from its result page.
+
+- `xerj corpus --help`, `xerj autoindex --help` (`--watch`) and the XERJ.code README now say that corpora and folders do not follow their git remotes, and give the refresh recipe: `git pull` in each checkout, re-run `xerj corpus add` so `corpus.json` records the new commit, then `xerj corpus index`. (#2416)
+- `xerj_batch_search` (and `xerj batch-search`): a batch whose combined `_msearch` response passes the 32 MiB cap no longer fails every item. The request is retried in halves, and only an item whose own response is over the cap fails, with `response_too_large`. (#2694)
+- `xerj autoindex` and `xerj autoindex map`: when the node is unreachable at a `localhost` URL, the error now also suggests the same URL with `127.0.0.1`, since the node binds the IPv4 loopback by default and `localhost` can resolve to `::1` first (seen on Windows). (#2688)
+- The node binds its ES-compat and REST listeners before it opens its
+  indices, and on plain-HTTP ports answers every request with
+  `503 node_starting_exception` (with `Retry-After: 1`) until the engine is
+  up. `/health/live` answers 200 `{"status":"starting"}` and `/health/ready`
+  answers 503, so a health check during a long startup no longer sees
+  "connection refused" and takes the node for dead. TLS ports bind early and
+  queue connections until the node is ready (#2575).
+
+- A body sent without a JSON `Content-Type` (the `curl -d` default,
+  `application/x-www-form-urlencoded`) is still refused with 415, as
+  Elasticsearch 8 does, but the reason now names the fix:
+  `-H 'Content-Type: application/json'`. The curl recipes that left the
+  header out now send it (#2575).
+
+- `xerj autoindex` now says why a source file over the 2 MiB code cap is
+  skipped (#2483). Such a file (generated stubs, minified bundles) used to be
+  reported as "no records extracted (code candidate family, 1 junk lines)",
+  which read like a parse failure. The reason now names the cap, the file
+  size, and `.xerjignore` as the way to leave it out of the plan.
+
+- `_reindex` honours `dest.op_type: create`, `conflicts`, and `max_docs`
+  instead of silently dropping them. `create` no longer overwrites an
+  existing destination document: the default abort returns 409 with ES's
+  version-conflict failure, and `conflicts: proceed` skips and counts it.
+  `max_docs` caps successful writes (the query-parameter form is accepted
+  too); invalid values are refused before any source or destination work.
+
+- Boolean text queries with one `must` match now keep `filter` and `must_not`
+  clauses non-scoring before a flush and on mixed memory/segment indices.
+  Their retained hits use the same BM25 scores as the bare match (#2403).
+
+- Reindex preflights every source alias member before creating or writing the
+  destination. Aliases cannot hide a source/destination overlap; a missing
+  source, invalid query or source flush failure leaves destination data intact.
+  An alias with `is_write_index: false` refuses writes even with one member.
+
+- TS/JS factory constants exported by a separate local export clause or
+  default identifier now get definition records at their declaration lines
+  (refs #2579). Inline `export const` stays supported; private constants,
+  function-local bindings, type-only exports and remote re-exports stay out.
+  Existing unchanged files need re-extraction to gain these definitions.
+
+- Corpus cloning validates existing checkouts and serializes writers (#2453).
+  New checkouts are staged before publication. Ambiguous existing directories
+  are preserved for recovery rather than deleted or reset automatically.
+
+- MCP `xerj_search` advertises plain text in `query` and structured clauses
+  in `query_dsl`. Legacy object-valued `query` and omitted-query browsing
+  remain supported; conflicting fields fail before HTTP requests (#2549).
+- Search payloads and batch retrieval default to 8,000 UAX #29 words when
+  `max_tokens` is absent or null (#2491). This is not a byte or model-token
+  cap. Explicit larger budgets remain available; errors and mandatory
+  search staleness hints stay outside the payload budget.
+- GitHub field-report submission uses the supported explicit-repository
+  `gh repo fork --clone=false` invocation and adds the fork remote itself
+  (#2596). The rollback test now verifies that the report was committed
+  before a failed push, rather than passing after an earlier fork failure.
+- Local admin-key discovery reports the source of the selected key and warns
+  when its directory is outside the working tree (#2578). Packaged installs
+  have their own provenance, and MCP guidance names `XERJ_AUTH`. Discovery
+  priority and explicit credential overrides are unchanged.
+
+- `xerj autoindex` fails a run when one dataset index holds no documents
+  although the journal says records were written to it, even when the other
+  datasets are live (#2407, defect 2). The check summed live documents over
+  every dataset, so a populated `-json` index let a re-run print `ok: indexed
+  and searchable` over an empty `-docs` index. The error names each empty
+  index and its contributing files; record totals are reported only when
+  those files target that dataset alone. Unknown sibling counts do not hide
+  independently confirmed missing data.
+- SQL source extraction no longer slices statement heads inside a UTF-8
+  character, so unrecognized CJK statement/comment heads do not panic (#2547).
+- Short Markdown files with YAML frontmatter retain their prose body even
+  when bullets or `Key: value` lines also parse as YAML (#2447). Existing
+  frontmatter-title behavior and structured CSV/JSON body detection remain.
+- Empty files keep separate inventory identities instead of being reported
+  as content duplicates of unrelated paths (#2449). Non-empty byte-identical
+  files still deduplicate.
+- A search with both `query` and a top-level `knn` returns `size` hits, not
+  `k` (#2561). The page was widened to `k`, so `size: 5, k: 20` returned
+  20 hits. `k` still sets how many nearest neighbours join the candidate
+  set, and `from`/`size` page through the union, as in Elasticsearch.
+- Index deletion no longer waits for unrelated index statistics while
+  resolving its selectors. Index listings and health checks also release
+  their index-map locks before awaiting statistics, so a stalled schema
+  update does not hold those locks against DELETE (part of #2405; extracted
+  from #2489). Merge/flush cancellation and the process memory cap remain
+  separate follow-ups.
+- `xerj autoindex` compresses per-file phase-B stages with zstd level 1 and
+  uses temporary files cleaned up by the operating system when the client
+  exits (#2493, part of #2427). It finishes buffered compression before
+  deleting previous records, so a stage finalization error preserves the old
+  records and an ordinary resume can complete the replacement. Compression
+  savings depend on the data; this does not impose a disk or server-memory cap.
+- `autoindex` bulk back-pressure patience is now measured since the last
+  progress, not since the first round. A window the server drains a few
+  records at a time (per-item 429 `resource_exhausted` on an embedding
+  deadline or admission refusal) used to abort with `bulk backend failed`
+  once the rounds together passed the 600 s `THROTTLE_PATIENCE`, even though
+  every round settled records. Each round that settles at least one item now
+  restarts the patience clock and the backoff; rounds that settle nothing
+  still count, so a server that answers 429 forever fails at the same limits
+  as before.
+- `xerj autoindex` titles a prose file that opens with YAML frontmatter from
+  its `title:` key, or from the first line after the closing `---` when there
+  is none (#2556). Every such file (Jekyll, Hugo, Obsidian) used to be titled
+  `---`, its opening fence. A leading `---` block that is not parseable
+  frontmatter (unclosed, not a YAML mapping, over 64 KiB) takes the first line
+  that is not a bare `---`; the body, the frontmatter text in it and
+  `start_line` are unchanged. An unchanged file is not re-extracted, so re-index
+  with `xerj autoindex --fresh` to retitle documents already in an index.
+
+- A `--no-graph` re-index whose options differ from the committed generation
+  (for example `--sample` or `--follow-symlinks`) is refused before anything
+  is copied, and the error names the option. It used to copy and prepare the
+  whole folder, then report "could not derive generation N; the durable
+  generation state is not internally consistent", although the state was
+  intact and the original options still updated the corpus (#2577).
+
+- `xerj autoindex --no-graph --dry-run` now refuses a changed option the way
+  the real run does, naming the option, instead of printing a plan and exiting
+  0 for a run that would then be refused. The `--max-minutes` note on this
+  route recommends `--dry-run` as the way to check a plan first (#2684).
+
+- `xerj search` and `xerj def` with no hits on a prefix whose autoindex
+  indices exist but whose first run has not finished now say so: search again
+  once the run finishes, or rerun the same command if it stopped. They used to
+  print the node's other indices and "the catalog lists no prefixes; --prefix
+  is the index name before the dataset slug", which read as a wrong `--prefix`
+  (#2670).
+
+- `xerj autoindex` reads a spreadsheet sheet with no header row and no text,
+  such as an all-numbers export, as a table: one record per row, columns named
+  `col_A`, `col_B` and so on, values keeping their cell types. It
+  used to index such a sheet as one text document, which the 4,096-section cap
+  cut off: in the #2720 reproduction a 200,000-row sheet kept rows up to
+  72,724. A sheet whose first 20 rows hold a text cell, uneven rows, one column
+  or only one row is still indexed as a document (#2720).
+- A `--no-graph` rerun no longer aborts when a file gains a part the committed
+  generation has no dataset for, for example a new or renamed spreadsheet
+  sheet, or a sheet that gains a header row and moves from the document
+  reading to the table reading. The file is set aside with a rebuild message
+  (exit 3) and every other file is still indexed. It used to stop the whole
+  run with "frozen assignment has 0 matches for group" (#2720).
+- `xerj autoindex` indexes HTML partials and template files instead of
+  junk-filing them as malformed XML. A file that opens with markup and has
+  closing tags was read as XML, so a folder of 16 or more such files became an
+  XML dataset and every file was junked at its first `<%`, `&&` or unclosed
+  tag, with the text after that point lost. `.html` and `.htm` are now read as
+  HTML, and `.hbs`, `.handlebars`, `.mustache`, `.ejs`, `.erb`, `.jsp`,
+  `.aspx`, `.cshtml`, `.razor`, `.twig`, `.jinja`, `.jinja2`, `.j2`, `.njk`,
+  `.liquid`, `.astro`, `.marko` and `.riot` as text, also when gzipped. Real
+  XML, including `.xml`, `.xaml` and `.svg`, is unchanged. An index built
+  before this fix keeps its junked files until each one changes or the folder
+  is indexed again with `--fresh` (#2740).
+- When the server refuses a record or a graph edge, `xerj autoindex` now
+  names the file it came from and does not mark that file done. It used to
+  mark every file in the same bulk done, so the rerun the abort message asks
+  for resumed past the file, reported success and never sent the refused
+  record (#2807).
+- A file whose record the server refuses as over its 8 MiB per-document
+  limit is now set aside as junk, with its file name and the server's reason,
+  and the run completes with exit 3. Its other records are removed and it is
+  retried on the next run. It used to abort the whole run, every rerun, until
+  `--fresh`. On a `semantic_text` field the vectors the server adds count
+  toward that limit: a 2 MB generated `.d.ts` file grew to 16.6 MB this way.
+  `--no-semantic` may index such a file (#2807).
+- `xerj corpus index` and `xerj autoindex --no-graph` now name the file a
+  refused record came from, and for a size refusal they say how to index the
+  rest: under a new `--prefix` and `--state-dir`, with the file left out
+  (`--exclude`) or with `--no-semantic`. That route fixes its file list before
+  it sends anything, so it cannot set a refused file aside. It used to say
+  only "prepared bulk contained 1 rejected items" (#2807).
+- `xerj corpus index` and `xerj autoindex --no-graph` now size each record
+  with the vectors the server will add, before they fix the file list, and
+  set aside a record that would not fit as a junk record. The run completes
+  with exit 3, the file's other records are indexed, and reruns complete too.
+  The 2 MB generated `.d.ts` file from #2807 loses only its whole-file record;
+  its type records are still indexed. That route used to stop on the server's
+  refusal, and every rerun stopped on the same record. A run that an earlier
+  version already stopped this way replays the list it fixed and stops again;
+  index that folder under a new `--prefix` and `--state-dir` (#2807).
+
+#### Public pull requests merged since rc.100
+
+- Reject null JSON payloads as client errors (#2330)
+- Size a bare semantic_text at the backend's confirmed width (#2476)
+- Accept a Windows path in corpus add (#2501)
+- Accept plain query strings in xerj_batch_search (#2502)
+- Name an unknown flag instead of dumping usage (#2516)
+- Complete rc.100 staging and back-pressure follow-ups (#2551)
+- Unblock index deletion behind stalled statistics (#2558)
+- Refuse a partial clone by name instead of reporting "could not clone" (#2599)
+- Preserve MCP search compatibility, default budgets and honest node status (#2613)
+- Preserve corpus checkouts and verify autoindex completion (#2616)
+- Preserve usable partial clones and import archived sessions (#2618)
+- Preserve reindex aliases, Boolean scores and exported definitions (#2625)
+- Score CJK evidence inside continuous text (#2635)
+- Apply items that share an _id in request order (#2650)
+- Bound hdr number_of_significant_value_digits; one request hung a search thread (#2651)
+- Validate slice before running a search; a slice.max of 2^32 aborted the node (#2652)
+- _reindex honours op_type, conflicts and max_docs (#2653)
+- Count only memory the node can release on Linux (#2656)
+- Keep a nested constant_score boost after flush (#2658)
+- Say which data dir to restart when the node behind a port died (#2660)
+- Cite the live name of a deduplicated file, not its backup copy (#2665)
+- Match a numeric term by value in the memtable and _source paths (#2667)
+- Keep every line when the text chunker hits its byte cap (#2668)
+- Show live/expected record counts and indices when the group count verify aborts (#2671)
+- Retry a crossed capture in the exact kNN scan instead of failing the run (#2678)
+- Say a prefix's first run has not finished on a search miss (#2696)
+- Batch prior-edge invalidation so --fresh stops refreshing per file (#2703)
+- A lone background merge waits until its reservation fits (#2709)
+- A reopened index runs no catch-up merge until it changes (#2710)
+- Give query-time reads their own memory budget and stop breaker cache thrash (#2712)
+- Answer simple_query_string fields ["*"] from the inverted index (#2714)
+- Run at most one background cold stored warm per index (#2715)
+- Stop warming published segments once RSS passes the release level (#2718)
+- _reindex applies source filtering and refuses scripts (#2719)
+- Let a small merge write run after a yield streak below the watermark (#2722)
+- Chunk HNSW vector storage and account for the graph in the ingest trace (#2724)
+- Size the bulk analyze reservation by token count (#2730)
+- Read the root licence from the pin when a paths harvest leaves it unchecked-out (#2733)
+- Share one parsed _source between storage and FTS memtables (#2734)
+- Size the publish-time stored warm before decoding it (#2737)
+- Trust the OS certificate store alongside bundled roots (#2747)
+- Finalize-count reads time bounds by sort, not min/max aggs (#2750)
+- Cap a streak merge write at the memory watermark (#2751)
+- Flush one shard at a time when draining for memory pressure (#2753)
+- Share HNSW doc ids between the id maps and ledger them (#2777)
+- Reserve read budget for uncached doc_values decodes (#2778)
+- Stop a search deadlocking on a cold segment's stored-section lock (#2780)
+- Store common doc ids inline in the version map (#2781)
+- Delete a one-page _delete_by_query match set without a flush (#2782)
+- Report exact code size-limit skips (#2789)
+- Execute weighted_avg and fail loud on unsupported shapes (#2805)
+- Don't hold the turbo-ingest analyze reservation across schema and WAL waits (#2813)
+- Never journal a file past a record the server refused (#2816)
+- Name the flags when symlinks are skipped (#2824)
+- Stop the memtable scan at the search deadline (#2830)
+- Enforce the raw request byte limit (#2845)
+- Reject non-string email inputs (#2854)
+- Index Dart extension and extension type declarations (#2865)
+- Refuse more than one alias write index at update time (#2876)
+- Index INSERT-only seed migrations instead of junking them (#2878)
+- Data-stream rollover honours dry_run, conditions and write routing (#2900)
+- Calamine 0.38.0 for RUSTSEC-2026-0436 (cargo-audit red on every PR) (#2912)
+- Reject avg/sum/min/max/stats on a non-numeric field like ES (#2913)
+- Validate scroll searches the way SearchRequest#validate does (#2915)
+- Enforce index.max_terms_count on terms queries (#2936)
+- Enforce the search.max_keep_alive cluster setting (#2937)
+- Refuse a malformed _bulk action line for the whole request (#2938)
+- Keep composite missing order consistent across pages (#2944)
 
 ## [1.0.0-rc.100] - 2026-10-26
 
@@ -51,8 +2217,9 @@ return (#2443, #2434, #2454, #2465). Search keeps its own share of the memory
 budget while merges run (#2484, #2485), autoindex plans large folders in
 bounded memory with fewer, larger datasets (#2417, #2430), and a
 `semantic_text` test segment shrinks from 20.1 MB to 1.8 MB on disk
-(#2471). Every release candidate now passes a performance gate with autoindex and search budgets
-and an Elasticsearch floor before it ships (#2432). Thank you to everyone
+(#2471). A local performance harness adds autoindex and search budgets and an
+Elasticsearch floor (#2432); release-workflow integration remains open in
+#2433. Thank you to everyone
 who filed a field report: they shaped this release. The memory-ceiling work
 continues in #2427 and #1122, which stay open.
 
@@ -160,9 +2327,9 @@ continues in #2427 and #1122, which stay open.
 
 - **Release performance gate** for autoindex and search. It adds
   `gen_corpus.py`, `autoindex_release_gate.sh` and `gate.py`, with per-phase
-  budgets, an Elasticsearch floor and an rc.99 comparison harness, and it
-  runs before a release is cut (#2432). The live-tree memory follow-up is
-  tracked in #2433, which stays open.
+  budgets, an Elasticsearch floor and an rc.99 comparison harness (#2432).
+  Release-workflow wiring and the live-tree memory follow-up remain pending
+  in #2433; the harness is currently available for local runs.
 
 - `xerj init` prints the Kimi CLI MCP config path (`~/.kimi-code/mcp.json`),
   and the README marks the Kimi CLI row as tested (#2386).
@@ -187,6 +2354,37 @@ continues in #2427 and #1122, which stay open.
   [#2433](https://github.com/xerj-org/xerj/issues/2433)).
 
 ### Fixed
+
+- A `semantic_text` field declared without `dimensions` is now sized at the
+  width the server's embedding backend actually produces, when that width is
+  confirmed (#2407, defect 1). It used to be always 384, so behind a `proxy`
+  returning another width (768, 1024, …) every document failed ingest with
+  "embedding backend returned width N, mapping requires 384", and the new
+  index stayed green with no semantic documents. Index creation,
+  `PUT _mapping` and templates (including indices that `_bulk` creates
+  automatically) write the width into the mapping, so `GET _mapping` shows it.
+  An explicit `dimensions` still wins. Indices created before this change keep
+  their stored 384 mapping. Re-declaring a bare `semantic_text` on one of them
+  while running a backend of another width is now refused by the immutable
+  embedding contract. When the width cannot be confirmed, the field is still
+  sized at 384, and the server logs a warning.
+
+- `xerj search` names an unknown flag on one line and exits 2 instead of
+  following "unexpected argument" with the whole usage text (#2458). An
+  agent that guessed `--index` and `--max-hits` read the help dump as the
+  answer and gave up on the CLI. Those guesses, and `--size`, `--limit`,
+  `--top`, `--top-k`, `-n` and `-i`, now point at `--prefix <P>` or
+  `-k <N>`.
+- `xerj_batch_search` (and `xerj batch-search`) accept a plain string in
+  `queries` as shorthand for `{"query": <string>}` (#2497). A string item
+  used to fail alone with "arguments must be a JSON object", so an agent
+  that sent `["a", "b"]` lost a call; the advertised schema now allows it.
+- `_reindex` follows aliases on both sides: a source alias is searched across
+  every backing index and each member's alias filter is applied, and a
+  destination alias writes to its single write index (an ambiguous alias is
+  refused with `illegal_argument_exception`). Previously only the first
+  backing index was read or written and filters were ignored, so the call
+  reported success over the wrong data.
 
 - `xerj corpus add` accepts a local Windows path such as
   `F:\Projects\Foo` (#2472). The repo name was the text after the last `/`,

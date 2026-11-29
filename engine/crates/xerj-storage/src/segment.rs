@@ -480,12 +480,11 @@ impl SegmentWriter {
         let seg_filename = format!("{}.seg", self.id);
         let seg_path = self.dir.join(&seg_filename);
         let seg_tmp = seg_path.with_extension("tmp");
-        {
+        let seg_file = {
             let mut f = File::create(&seg_tmp)?;
             f.write_all(&buf)?;
-            f.sync_all()?;
-        }
-        std::fs::rename(&seg_tmp, &seg_path)?;
+            f
+        };
 
         // Write .sidx side-car (simple: N*(doc_ordinal:u64, offset:u64) pairs).
         // NOTE: emitted for format completeness only — the read path does NOT
@@ -495,7 +494,9 @@ impl SegmentWriter {
         // `stored_slices_cache`, so no reader ever opens this file.
         let sidx_filename = format!("{}.sidx", self.id);
         let sidx_path = self.dir.join(&sidx_filename);
-        let sidx_tmp = sidx_path.with_extension("tmp");
+        // Not `with_extension("tmp")`: that is `<id>.tmp`, the name the
+        // `.seg` temp still holds until both are synced and renamed.
+        let sidx_tmp = self.dir.join(format!("{}.sidx.tmp", self.id));
         {
             let mut f = BufWriter::new(File::create(&sidx_tmp)?);
             // Minimal skip index: one entry pointing to the stored section
@@ -507,8 +508,23 @@ impl SegmentWriter {
                 f.write_u64::<LittleEndian>(stored.offset)?; // file offset
             }
             f.flush()?;
-            f.get_ref().sync_all()?;
+            let sidx_file = f.into_inner().map_err(|e| e.into_error())?;
+            // #3324: sync both temps at once. Two concurrent fsyncs on ext4
+            // join one journal commit; back to back they waited for two, and
+            // the flush finalize holds its gate permit across both. Both are
+            // still durable before either rename.
+            // #1122: a helper the OS refuses (or a std scoped spawn whose
+            // child panics on signal-stack ENOMEM, which aborts the node)
+            // must not take the flush down. `map_on_threads_with` syncs the
+            // `.sidx` on the calling thread instead; both are still durable
+            // before either rename. Not gated on the memory watermark: a
+            // flush is how the node sheds memory.
+            sync_files_concurrently(
+                &xerj_common::thread_spawn::StdSpawn,
+                &[&seg_file, &sidx_file],
+            )?;
         }
+        std::fs::rename(&seg_tmp, &seg_path)?;
         std::fs::rename(&sidx_tmp, &sidx_path)?;
 
         // RC4 W1 #10 — make the renames themselves power-loss durable.
@@ -705,11 +721,59 @@ impl SegmentReader {
     }
 }
 
+/// `sync_all` every file, the first on the calling thread and the rest
+/// concurrently on helper threads (#3324: two concurrent fsyncs on ext4 join
+/// one journal commit). A helper that cannot be started syncs on the
+/// calling thread (#1122). Returns the first error in file order.
+fn sync_files_concurrently<S>(spawner: &S, files: &[&File]) -> std::io::Result<()>
+where
+    S: xerj_common::thread_spawn::Spawn + ?Sized,
+{
+    let outcomes = xerj_common::thread_spawn::map_on_threads_with(
+        spawner,
+        true,
+        "xerj-seg-sync",
+        files,
+        |file| file.sync_all(),
+    );
+    outcomes.into_iter().try_for_each(|outcome| {
+        outcome.unwrap_or_else(|_| Err(std::io::Error::other("segment sync thread panicked")))
+    })
+}
+
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Refuses every helper thread, as `pthread_create` does at the thread
+    /// limit.
+    struct RefuseAllSpawns;
+
+    impl xerj_common::thread_spawn::Spawn for RefuseAllSpawns {
+        fn spawn(
+            &self,
+            _name: &str,
+            job: xerj_common::thread_spawn::BoxedJob,
+        ) -> std::io::Result<xerj_common::thread_spawn::SpawnedThread> {
+            drop(job);
+            Err(std::io::Error::from_raw_os_error(11))
+        }
+    }
+
+    /// #1122: the `.seg` + `.sidx` sync must not need a second thread. With
+    /// the helper refused both files are synced on the calling thread.
+    #[test]
+    fn segment_sync_with_the_helper_refused_syncs_both_files_inline() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = File::create(dir.path().join("a.seg.tmp")).unwrap();
+        let b = File::create(dir.path().join("a.sidx.tmp")).unwrap();
+        sync_files_concurrently(&RefuseAllSpawns, &[&a, &b])
+            .expect("a refused helper degrades to an inline sync");
+        sync_files_concurrently(&xerj_common::thread_spawn::StdSpawn, &[&a, &b])
+            .expect("the concurrent path still works");
+    }
 
     #[test]
     fn write_and_read_segment() {

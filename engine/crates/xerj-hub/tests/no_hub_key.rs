@@ -7,6 +7,10 @@
 //! cannot help.
 //!
 //! One test in its own binary: it owns the process environment.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "integration test; the #1122 rule (engine/clippy.toml) guards the shipped node"
+)]
 
 use xerj_hub::ask::{self, EXIT_NO_KEY};
 use xerj_hub::cli::{run_ask, run_hub_cli};
@@ -22,7 +26,8 @@ fn every_hub_surface_says_the_build_has_no_key() {
     std::env::set_var("XERJ_HUB_HOME", home.path());
     // A hub that serves a 200 HTML page for every path, like hub.xerj.org's
     // site fallback does for the unpublished API — the case that misled.
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener =
+        xerj_common::loopback_test::expect_loopback(std::net::TcpListener::bind("127.0.0.1:0"));
     let hub_url = format!("http://{}", listener.local_addr().unwrap());
     std::thread::spawn(move || {
         use std::io::{Read, Write};

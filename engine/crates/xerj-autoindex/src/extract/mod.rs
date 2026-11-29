@@ -4,6 +4,7 @@
 
 pub mod bvh;
 pub mod code;
+mod code_regex;
 pub mod csv_x;
 pub mod doc;
 pub mod docx;
@@ -37,7 +38,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
-use std::sync::{Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// Where a record's FIELD NAMES came from — the input to dataset clustering.
@@ -107,6 +109,24 @@ pub type Sink<'a> = &'a mut dyn FnMut(RawRecord) -> bool;
 
 pub const MAX_LINE: usize = 16 << 20; // 16MB line cap
 pub const MAX_WHOLE_FILE: u64 = 64 << 20; // whole-file parse cap (json/html/yaml/txt)
+
+/// Hard cap on one CSV record, in decoded bytes (#3201).
+///
+/// The `csv` crate offers no record or field size option (`ReaderBuilder`
+/// has none), and a quoted field may span newlines, so one record can be as
+/// large as the whole input stream: the parser buffers it all before
+/// returning it, then each field is copied into a `String` and a JSON map.
+/// Same 16 MiB per-unit convention as [`MAX_LINE`] (JSONL) and the YAML
+/// whole-file cap, so a record over it is refused at read time, before the
+/// allocation happens. A record over the 8 MiB indexed-document ceiling
+/// would be refused downstream anyway; the read cap is the memory bound.
+///
+/// Enforced on decoded bytes consumed since the last completed record, so
+/// up to one buffered fill (the 256 KiB `BufReader` below, plus the `csv`
+/// crate's own read chunk) of read-ahead may be attributed to the record in
+/// flight. The enforced threshold is therefore the cap minus at most that
+/// much, and the error is always fail-closed, never late by more than it.
+pub const MAX_CSV_RECORD_BYTES: usize = 16 << 20;
 /// Target characters per document section.
 ///
 /// Was 32 KB, which is a *storage* granularity, not a *retrieval* one: BM25
@@ -144,6 +164,95 @@ const WORD_SNAP_BYTES: usize = 64;
 /// Open a (possibly gzipped) file as a buffered reader of DECODED-transparent
 /// bytes, optionally capped at `limit` decoded bytes (sampling).
 pub fn open_reader(path: &Path, gzip: bool, limit: Option<u64>) -> Result<Box<dyn BufRead + Send>> {
+    open_reader_with_cap(path, gzip, limit, None)
+}
+
+/// Shared per-record byte budget for the CSV extractor (#3201).
+///
+/// The `csv` crate reads records through the `Read` it is given and cannot
+/// be told to stop inside a record, so the budget lives in the reader: the
+/// extractor holds the other end of the `Arc` and calls [`reset`] after each
+/// completed record (and after the header). Bytes already pulled into the
+/// parser's buffers are counted at read time, so [`tripped`] may fire while
+/// the parser still holds up to one buffered fill past the cap; the
+/// allocation it guards stays bounded at the cap plus that fill.
+pub struct RecordByteCap {
+    cap: u64,
+    used: AtomicU64,
+    tripped: AtomicBool,
+}
+
+impl RecordByteCap {
+    pub fn new(cap: u64) -> Self {
+        Self {
+            cap,
+            used: AtomicU64::new(0),
+            tripped: AtomicBool::new(false),
+        }
+    }
+
+    /// Start the budget for the next record. Call after each record the
+    /// parser returns, including the header row.
+    pub fn reset(&self) {
+        self.used.store(0, Ordering::Relaxed);
+    }
+
+    /// True once a record has consumed more than the cap. Latched: the
+    /// parser is mid-record inside the oversize field and cannot resume, so
+    /// the caller must stop extraction, never reset and continue.
+    pub fn tripped(&self) -> bool {
+        self.tripped.load(Ordering::Relaxed)
+    }
+}
+
+/// A `Read` that errors once the shared [`RecordByteCap`] is spent. The
+/// bytes that pushed it over are consumed and dropped: the caller is
+/// aborting the file anyway, and handing them to the parser would only grow
+/// the record the cap exists to bound.
+struct CappedReader<R: Read> {
+    inner: R,
+    cap: Arc<RecordByteCap>,
+}
+
+impl<R: Read> Read for CappedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.cap.tripped() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "CSV record exceeds the {}-byte per-record cap",
+                    self.cap.cap
+                ),
+            ));
+        }
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            let used = self.cap.used.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
+            if used > self.cap.cap {
+                self.cap.tripped.store(true, Ordering::Relaxed);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "CSV record exceeds the {}-byte per-record cap",
+                        self.cap.cap
+                    ),
+                ));
+            }
+        }
+        Ok(n)
+    }
+}
+
+/// [`open_reader`], plus an optional per-record byte budget enforced by a
+/// [`RecordByteCap`] the caller holds. The budget counts decoded bytes
+/// (post-gzip, post-sampling-`take`), which is what the parser allocates
+/// from. `None` keeps the old uncapped behaviour for the other extractors.
+pub fn open_reader_with_cap(
+    path: &Path,
+    gzip: bool,
+    limit: Option<u64>,
+    cap: Option<&Arc<RecordByteCap>>,
+) -> Result<Box<dyn BufRead + Send>> {
     let f = std::fs::File::open(path)?;
     let inner: Box<dyn Read + Send> = if gzip {
         Box::new(flate2::read::MultiGzDecoder::new(f))
@@ -155,6 +264,13 @@ pub fn open_reader(path: &Path, gzip: bool, limit: Option<u64>) -> Result<Box<dy
     let inner: Box<dyn Read + Send> = match limit {
         Some(n) => Box::new(inner.take(n)),
         None => Box::new(inner),
+    };
+    let inner: Box<dyn Read + Send> = match cap {
+        Some(c) => Box::new(CappedReader {
+            inner,
+            cap: Arc::clone(c),
+        }),
+        None => inner,
     };
     Ok(Box::new(BufReader::with_capacity(256 << 10, inner)))
 }
@@ -352,8 +468,14 @@ pub fn extract(
         Family::Xml => xml_x::extract(path, sn.gzip, sink),
         Family::Html => html::extract(path, sn.gzip, sink),
         Family::Yaml => yaml_x::extract(path, sn.gzip, sink),
-        Family::TxtProse => txt::extract_prose(path, sn.gzip, sink),
-        Family::TxtLines => txt::extract_lines(path, sn.gzip, limit_bytes, sink),
+        Family::TxtProse => txt::extract_prose(path, sn.gzip, txt::is_skill_file(logical), sink),
+        Family::TxtLines => txt::extract_lines(
+            path,
+            sn.gzip,
+            limit_bytes,
+            txt::is_skill_file(logical),
+            sink,
+        ),
         Family::Pdf => pdf::extract(path, sink),
         Family::Eml => eml::extract(path, sn.gzip, sink),
         Family::Mbox => mbox::extract(path, sn.gzip, limit_bytes, sink),
@@ -429,6 +551,12 @@ pub fn extract(
                 .unwrap_or("file")
                 .to_string();
             fields.insert("title".into(), Value::String(title));
+            // #2439: a stubbed lockfile is still findable by what it weighs.
+            // `metadata` reads the inode, not the bytes, so the file stays
+            // unopened; a durable blob has the same length as its source.
+            if let Ok(meta) = std::fs::metadata(path) {
+                fields.insert("bytes".into(), Value::from(meta.len()));
+            }
             stats.records += 1;
             sink(RawRecord {
                 fields,
@@ -493,7 +621,14 @@ fn flatten_into(key: &str, v: Value, depth: usize, out: &mut Map<String, Value>)
         }
         Value::Array(a) => {
             if a.iter().all(|e| !e.is_object() && !e.is_array()) {
-                out.insert(key.to_string(), Value::Array(a));
+                let bounded_a = a
+                    .into_iter()
+                    .map(|e| match e {
+                        Value::String(s) => Value::String(bounded_string(s)),
+                        other => other,
+                    })
+                    .collect();
+                out.insert(key.to_string(), Value::Array(bounded_a));
             } else if is_numeric_series(&a) {
                 // #2422/#2423: a flight trace, coordinate ring or sample
                 // matrix. As a JSON string it became a ~72 KB `text` field per
@@ -504,6 +639,9 @@ fn flatten_into(key: &str, v: Value, depth: usize, out: &mut Map<String, Value>)
             } else {
                 out.insert(key.to_string(), Value::String(bounded_json(&a)));
             }
+        }
+        Value::String(s) => {
+            out.insert(key.to_string(), Value::String(bounded_string(s)));
         }
         other => {
             out.insert(key.to_string(), other);
@@ -567,15 +705,21 @@ fn is_numeric_series(a: &[Value]) -> bool {
 /// round-trips.
 fn bounded_json(value: &impl serde::Serialize) -> String {
     let full = serde_json::to_string(value).unwrap_or_default();
-    if full.len() <= NESTED_JSON_FIELD_MAX {
-        return full;
+    bounded_string(full)
+}
+
+/// Bound a string field to at most `NESTED_JSON_FIELD_MAX` bytes, truncating
+/// on a UTF-8 char boundary and appending `…[truncated]`.
+fn bounded_string(s: String) -> String {
+    if s.len() <= NESTED_JSON_FIELD_MAX {
+        return s;
     }
-    let mut end = NESTED_JSON_FIELD_MAX.min(full.len());
-    while end > 0 && !full.is_char_boundary(end) {
+    let mut end = NESTED_JSON_FIELD_MAX.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
         end -= 1;
     }
     let mut cut = String::with_capacity(end + 16);
-    cut.push_str(&full[..end]);
+    cut.push_str(&s[..end]);
     cut.push_str("…[truncated]");
     cut
 }
@@ -989,12 +1133,13 @@ pub fn split_sections(text: &str) -> Vec<String> {
 fn section_record(
     title: &str,
     headings: &[String],
+    extra: &Map<String, Value>,
     i: usize,
     multi: bool,
     section: String,
     start_line: Option<u64>,
 ) -> RawRecord {
-    let mut fields = Map::new();
+    let mut fields = extra.clone();
     fields.insert("title".into(), Value::String(title.to_string()));
     if !headings.is_empty() {
         fields.insert(
@@ -1044,6 +1189,33 @@ pub fn emit_document(
     sink: Sink,
     stats: &mut ExtractStats,
 ) -> bool {
+    emit_document_extra(
+        title,
+        headings,
+        &Map::new(),
+        body,
+        base_line,
+        max_records,
+        sink,
+        stats,
+    )
+}
+
+/// [`emit_document`] with `extra` fields stamped on every section record (a
+/// SKILL.md's `description`, #2644). The section's own `title`/`body`/... win
+/// over a key of the same name, and the locators are the same `s{i}`, so a
+/// file's record ids do not change when it gains fields.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_document_extra(
+    title: &str,
+    headings: &[String],
+    extra: &Map<String, Value>,
+    body: &str,
+    base_line: Option<u64>,
+    max_records: usize,
+    sink: Sink,
+    stats: &mut ExtractStats,
+) -> bool {
     // One section of lookahead: the `section` field is only present when the
     // document actually splits, which is not known until a second one arrives.
     let mut pending: Option<String> = None;
@@ -1070,6 +1242,7 @@ pub fn emit_document(
         alive = sink(section_record(
             title,
             headings,
+            extra,
             i,
             true,
             prev,
@@ -1097,6 +1270,7 @@ pub fn emit_document(
             sink(section_record(
                 title,
                 headings,
+                extra,
                 next,
                 next > 0,
                 last,
@@ -1269,6 +1443,92 @@ mod section_tests {
             .and_then(Value::as_str)
             .is_some_and(|s| s.starts_with("[[\"alpha0\"")));
         assert!(!flat.contains_key("ring_count") && !flat.contains_key("pairs_count"));
+    }
+
+    #[test]
+    fn a_large_scalar_string_is_capped() {
+        let big = "x".repeat(12 * 1024 * 1024);
+        // An array of objects is serialized as one field and goes through bounded_json.
+        let nested = serde_json::json!([{"k": "y".repeat(12 * 1024 * 1024)}]);
+        let obj = serde_json::json!({"body": big, "nested": nested});
+        let flat = flatten_object(obj.as_object().unwrap().clone());
+        let body = flat.get("body").and_then(|v| v.as_str()).unwrap();
+        let nested = flat.get("nested").and_then(|v| v.as_str()).unwrap();
+        assert!(
+            nested.len() <= NESTED_JSON_FIELD_MAX + 16,
+            "nested was {} bytes",
+            nested.len()
+        );
+        assert!(
+            body.len() <= NESTED_JSON_FIELD_MAX + 16,
+            "body was {} bytes",
+            body.len()
+        );
+        let Value::String(body_str) = flat.get("body").unwrap() else {
+            panic!("expected body string");
+        };
+        assert!(
+            body_str.capacity() <= NESTED_JSON_FIELD_MAX + 64,
+            "heap capacity was not released, was {} bytes",
+            body_str.capacity()
+        );
+    }
+
+    #[test]
+    fn edge_3058_multibyte_utf8_char_boundary_truncation() {
+        let mut text = "a".to_string(); // 1 byte offset
+        text.push_str(&"🦀".repeat(20_000)); // 80,000 bytes
+        let obj = serde_json::json!({"crab": text});
+        let flat = flatten_object(obj.as_object().unwrap().clone());
+        let crab = flat.get("crab").and_then(|v| v.as_str()).unwrap();
+        assert!(crab.ends_with("…[truncated]"));
+        assert!(crab.len() <= NESTED_JSON_FIELD_MAX + 16);
+        let prefix = crab.strip_suffix("…[truncated]").unwrap();
+        assert!(prefix.starts_with("a🦀"));
+    }
+
+    #[test]
+    fn edge_3058_boundary_exact_sizes() {
+        let exact = "a".repeat(NESTED_JSON_FIELD_MAX);
+        let obj = serde_json::json!({"exact": exact});
+        let flat = flatten_object(obj.as_object().unwrap().clone());
+        let val = flat.get("exact").and_then(|v| v.as_str()).unwrap();
+        assert_eq!(val.len(), NESTED_JSON_FIELD_MAX);
+        assert!(!val.contains("truncated"));
+
+        let over = "a".repeat(NESTED_JSON_FIELD_MAX + 1);
+        let obj2 = serde_json::json!({"over": over});
+        let flat2 = flatten_object(obj2.as_object().unwrap().clone());
+        let val2 = flat2.get("over").and_then(|v| v.as_str()).unwrap();
+        assert!(val2.ends_with("…[truncated]"));
+        assert_eq!(val2.len(), NESTED_JSON_FIELD_MAX + "…[truncated]".len());
+    }
+
+    #[test]
+    fn edge_3058_array_of_scalar_strings_is_capped() {
+        let big = "z".repeat(12 * 1024 * 1024);
+        let obj = serde_json::json!({"tags": ["normal", big, "short"]});
+        let flat = flatten_object(obj.as_object().unwrap().clone());
+        let tags = flat.get("tags").and_then(|v| v.as_array()).unwrap();
+        assert_eq!(tags.len(), 3);
+        assert_eq!(tags[0], serde_json::json!("normal"));
+        let big_tag = tags[1].as_str().unwrap();
+        assert!(big_tag.ends_with("…[truncated]"));
+        assert!(big_tag.len() <= NESTED_JSON_FIELD_MAX + 16);
+        assert_eq!(tags[2], serde_json::json!("short"));
+    }
+
+    #[test]
+    fn edge_3058_nested_flattened_scalar_string_is_capped() {
+        let big = "w".repeat(12 * 1024 * 1024);
+        let obj = serde_json::json!({"meta": {"description": big}});
+        let flat = flatten_object(obj.as_object().unwrap().clone());
+        let desc = flat
+            .get("meta_description")
+            .and_then(|v| v.as_str())
+            .unwrap();
+        assert!(desc.ends_with("…[truncated]"));
+        assert!(desc.len() <= NESTED_JSON_FIELD_MAX + 16);
     }
 
     fn doc(paras: usize, para_chars: usize) -> String {
@@ -1924,6 +2184,192 @@ mod phrase_skip_tests {
             .filter_map(|v| v.as_str())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// Every record `extract` emits for `bytes`, read from a content path named
+    /// `blob` so only the logical name can say what the file is (#294).
+    fn records_for(logical: &str, family: Family, bytes: &str) -> Vec<RawRecord> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blob");
+        std::fs::write(&path, bytes).unwrap();
+        let mut recs = Vec::new();
+        extract(&path, &sniffed(family, logical), None, &mut |r| {
+            recs.push(r);
+            true
+        })
+        .unwrap();
+        recs
+    }
+
+    /// #2439: a stubbed lockfile's card carries its name and size and none of
+    /// its content.
+    #[test]
+    fn a_stub_card_carries_the_name_and_size_but_no_content() {
+        let body = r#"{"name":"web","lockfileVersion":3,"packages":{"node_modules/left-pad":{}}}"#;
+        let recs = records_for("web/package-lock.json", Family::Stub, body);
+        assert_eq!(recs.len(), 1);
+        let fields = &recs[0].fields;
+        assert_eq!(fields["title"], "package-lock.json");
+        assert_eq!(fields["bytes"], body.len() as u64);
+        assert_eq!(fields.len(), 2, "{fields:?}");
+        assert_eq!(recs[0].locator, "stub");
+    }
+
+    const SKILL_FRONT: &str = "---\nname: pdf\ndescription: Fill in PDF forms, merge PDF files and extract their text.\nlicense: Proprietary\n---\n";
+
+    /// #2644: an agent skill is found by what it is for, and its frontmatter
+    /// already says that in two keys. A prose SKILL.md takes `name` as its
+    /// title and carries `description` as a field of its own; the body,
+    /// frontmatter included, is unchanged.
+    #[test]
+    fn a_prose_skill_md_takes_its_name_and_description() {
+        let text = format!(
+            "{SKILL_FRONT}\n# PDF processing\n\nOpen the file with pypdf, then fill each field by its name.\n"
+        );
+        let recs = records_for("skills/pdf/SKILL.md", Family::TxtProse, &text);
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].fields["title"], "pdf");
+        assert_eq!(
+            recs[0].fields["description"],
+            "Fill in PDF forms, merge PDF files and extract their text."
+        );
+        assert_eq!(recs[0].fields["body"], text.trim());
+        assert_eq!(recs[0].locator, "s0", "the record id is unchanged");
+    }
+
+    /// A SKILL.md with code blocks reads as line windows, which never looked at
+    /// frontmatter: no title, and the description only inside the first window.
+    /// Every window carries both, including those past a frontmatter block
+    /// longer than one window, and a folded `description` reads as one line.
+    #[test]
+    fn every_line_window_of_a_skill_md_carries_its_name_and_description() {
+        let mut text = String::from(
+            "---\nname: release-notes\ndescription: >-\n  Generate release notes\n  from git history.\n",
+        );
+        for i in 0..45 {
+            text.push_str(&format!("tag{i}: value {i}\n"));
+        }
+        text.push_str("---\n");
+        for i in 0..60 {
+            text.push_str(&format!("    git log --oneline v{i}..HEAD\n"));
+        }
+        let recs = records_for("skills/release-notes/SKILL.md", Family::TxtLines, &text);
+        assert!(recs.len() > 2, "the file spans several windows");
+        for r in &recs {
+            assert_eq!(r.fields["title"], "release-notes", "{}", r.locator);
+            assert_eq!(
+                r.fields["description"], "Generate release notes from git history.",
+                "{}",
+                r.locator
+            );
+            assert!(!r.fields["text"].as_str().unwrap().is_empty());
+        }
+    }
+
+    /// The fields come from the skill's own file name only. The same
+    /// frontmatter in any other Markdown file indexes exactly as before.
+    #[test]
+    fn only_a_file_named_skill_md_gets_skill_fields() {
+        let text = format!("{SKILL_FRONT}\n# PDF processing\n\nOpen the file with pypdf.\n");
+        let prose = records_for("docs/guide.md", Family::TxtProse, &text);
+        assert_eq!(prose[0].fields["title"], "# PDF processing");
+        assert!(!prose[0].fields.contains_key("description"));
+        let lines = records_for("docs/README.md", Family::TxtLines, &text);
+        assert!(!lines[0].fields.contains_key("title"));
+        assert!(!lines[0].fields.contains_key("description"));
+        let lower = records_for("skills/pdf/skill.md", Family::TxtProse, &text);
+        assert!(
+            !lower[0].fields.contains_key("description"),
+            "the loader name is SKILL.md"
+        );
+    }
+
+    /// Each key is used only when it is a non-blank string. A missing `name`
+    /// keeps the usual title; text that is not frontmatter adds nothing.
+    #[test]
+    fn a_skill_md_takes_only_the_keys_it_has() {
+        let no_name = "---\ndescription: Merge PDF files.\n---\n\n# PDF\n\nUse pypdf.\n";
+        let recs = records_for("s/SKILL.md", Family::TxtProse, no_name);
+        assert_eq!(recs[0].fields["title"], "# PDF");
+        assert_eq!(recs[0].fields["description"], "Merge PDF files.");
+
+        let list_name = "---\nname: [a, b]\ndescription: \"  \"\n---\n\n# PDF\n\nUse pypdf.\n";
+        let recs = records_for("s/SKILL.md", Family::TxtProse, list_name);
+        assert_eq!(recs[0].fields["title"], "# PDF");
+        assert!(!recs[0].fields.contains_key("description"));
+
+        let unclosed = "---\nname: pdf\n\n# PDF\n\nUse pypdf.\n";
+        let recs = records_for("s/SKILL.md", Family::TxtLines, unclosed);
+        assert!(!recs[0].fields.contains_key("title"));
+        assert!(!recs[0].fields.contains_key("description"));
+    }
+
+    /// Skill loaders read frontmatter that strict YAML refuses: an
+    /// `argument-hint: [path] [--dry-run]` line is two flow sequences on one
+    /// line, a YAML syntax error. Three of 78 skills in one real library have
+    /// that shape. Their single-line `name` and `description` are still read;
+    /// a block scalar is not guessed at.
+    #[test]
+    fn a_skill_md_with_loader_only_frontmatter_still_has_its_name() {
+        let text = "---\nname: repo-adopt\ndescription: 'Scaffold any repo for worktrees.'\nargument-hint: [repo path] [--dry-run]\n---\n\n# Repo adopt\n\nCopy the scripts.\n";
+        for family in [Family::TxtProse, Family::TxtLines] {
+            let recs = records_for("s/SKILL.md", family, text);
+            assert_eq!(recs[0].fields["title"], "repo-adopt", "{family:?}");
+            assert_eq!(
+                recs[0].fields["description"], "Scaffold any repo for worktrees.",
+                "{family:?}"
+            );
+        }
+        let folded = "---\nname: audit\ndescription: >-\n  Run an audit.\nargument-hint: [a] [b]\n---\n\n# Audit\n\nRun it.\n";
+        let recs = records_for("s/SKILL.md", Family::TxtProse, folded);
+        assert_eq!(recs[0].fields["title"], "audit");
+        assert!(!recs[0].fields.contains_key("description"));
+        // Not a skill: titled exactly as before this change, by the first line
+        // inside the block YAML refused.
+        let other = records_for("docs/guide.md", Family::TxtProse, text);
+        assert_eq!(other[0].fields["title"], "name: repo-adopt");
+        assert!(!other[0].fields.contains_key("description"));
+    }
+
+    /// Review of #2644: a long prose SKILL.md splits into several sections,
+    /// and every one carries the fields, not only the last.
+    #[test]
+    fn every_section_of_a_long_prose_skill_md_carries_its_fields() {
+        let para = "Open the file, read each form field by its name and fill it in.\n\n";
+        let text = format!(
+            "{SKILL_FRONT}\n# Forms\n\n{}\n# Merging\n\n{}",
+            para.repeat(600),
+            para.repeat(600)
+        );
+        let recs = records_for("skills/pdf/SKILL.md", Family::TxtProse, &text);
+        assert!(recs.len() > 1, "the body splits into sections");
+        for r in &recs {
+            assert_eq!(r.fields["title"], "pdf", "{}", r.locator);
+            assert!(r.fields.contains_key("description"), "{}", r.locator);
+        }
+    }
+
+    /// Review of #2644: gaining the fields does not move a line window. The
+    /// same CRLF bytes as SKILL.md and as README.md give the same locators,
+    /// lines and text.
+    #[test]
+    fn a_skill_md_line_window_keeps_its_locator_and_lines() {
+        let mut text = String::from("---\r\nname: pdf\r\ndescription: Fill forms.\r\n---\r\n");
+        for i in 0..70 {
+            text.push_str(&format!("    pdftk form.pdf fill_form f{i}.fdf\r\n"));
+        }
+        let skill = records_for("s/SKILL.md", Family::TxtLines, &text);
+        let plain = records_for("s/README.md", Family::TxtLines, &text);
+        assert_eq!(skill.len(), plain.len());
+        for (a, b) in skill.iter().zip(&plain) {
+            assert_eq!(a.locator, b.locator);
+            for key in ["start_line", "end_line", "text"] {
+                assert_eq!(a.fields[key], b.fields[key], "{key} at {}", a.locator);
+            }
+            assert_eq!(a.fields["title"], "pdf");
+            assert_eq!(a.fields["description"], "Fill forms.");
+            assert!(!b.fields.contains_key("description"));
+        }
     }
 
     /// #1504: a multilingual repo's catalogs contain every UI phrase once per

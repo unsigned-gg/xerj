@@ -7,6 +7,10 @@
 //!
 //! This is its own test binary because the proxy variables are process-global:
 //! set inside the library tests they would redirect every other HTTP client.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "integration test; the #1122 rule (engine/clippy.toml) guards the shipped node"
+)]
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -104,7 +108,7 @@ fn serve(
 }
 
 fn closed_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = xerj_common::loopback_test::expect_loopback(TcpListener::bind("127.0.0.1:0"));
     let port = listener.local_addr().unwrap().port();
     drop(listener);
     port
@@ -145,6 +149,9 @@ async fn tool(url: &str, msg: Value) -> (bool, String) {
 
 #[tokio::test]
 async fn loopback_ignores_an_unreachable_proxy_and_a_proxied_503_names_the_proxy() {
+    // Phase 3 connects to 127.0.0.2 directly. Stock macOS has no such alias,
+    // and the connection error alone does not say so (#2903).
+    xerj_common::loopback_test::require_loopback_alias(std::net::Ipv4Addr::new(127, 0, 0, 2));
     let _guard = EnvGuard::capture();
 
     let node_hits = Arc::new(AtomicUsize::new(0));
